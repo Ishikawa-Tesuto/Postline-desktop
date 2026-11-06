@@ -1,0 +1,975 @@
+use crate::locale::tr;
+mod spectrum;
+
+use gpui::prelude::*;
+use gpui::{div, px, AnyElement, AppContext, Context, Entity, Hsla, SharedString, Window};
+use gpui_component::{
+    button::{Button, ButtonVariants},
+    input::{Input, InputEvent, InputState},
+    switch::Switch,
+    Disableable, Selectable, Theme,
+};
+use lunarus_core::{Member, Role, RolePatch};
+
+use super::ServerSettings;
+use crate::workspace::{modals::ModalContent, render::parse_role_color, Workspace};
+
+fn permissions() -> [(&'static str, &'static str, &'static str); 11] {
+    [
+        (
+            "viewChannel",
+            tr("Видеть каналы", "View channels"),
+            tr("Открывать общедоступные каналы.", "Open public channels."),
+        ),
+        (
+            "sendMessages",
+            tr("Отправлять сообщения", "Send messages"),
+            tr(
+                "Писать в доступных каналах.",
+                "Write in accessible channels.",
+            ),
+        ),
+        (
+            "manageServer",
+            tr("Управлять сервером", "Manage server"),
+            tr(
+                "Менять настройки и управлять сервером.",
+                "Change settings and manage the server.",
+            ),
+        ),
+        (
+            "manageChannels",
+            tr("Управлять каналами", "Manage channels"),
+            tr(
+                "Создавать, изменять и удалять каналы.",
+                "Create, edit, and delete channels.",
+            ),
+        ),
+        (
+            "manageRoles",
+            tr("Управлять ролями", "Manage roles"),
+            tr(
+                "Редактировать и назначать доступные роли.",
+                "Edit and assign roles within your authority.",
+            ),
+        ),
+        (
+            "viewPrivateChannels",
+            tr("Видеть закрытые каналы", "View private channels"),
+            tr(
+                "Открывать закрытые каналы по умолчанию.",
+                "Open private channels by default.",
+            ),
+        ),
+        (
+            "createInvites",
+            tr("Создавать приглашения", "Create invites"),
+            tr("Приглашать новых участников.", "Invite new members."),
+        ),
+        (
+            "manageInvites",
+            tr("Управлять приглашениями", "Manage invites"),
+            tr(
+                "Просматривать и отзывать приглашения.",
+                "View and revoke invites.",
+            ),
+        ),
+        (
+            "manageMessages",
+            tr("Управлять сообщениями", "Manage messages"),
+            tr(
+                "Удалять чужие сообщения и управлять закреплениями.",
+                "Delete others’ messages and manage pins.",
+            ),
+        ),
+        (
+            "kickMembers",
+            tr("Исключать участников", "Kick members"),
+            tr(
+                "Удалять участника с сервера.",
+                "Remove a member from the server.",
+            ),
+        ),
+        (
+            "banMembers",
+            tr("Блокировать участников", "Ban members"),
+            tr(
+                "Запрещать повторный вход на сервер.",
+                "Prevent users from rejoining the server.",
+            ),
+        ),
+    ]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Display,
+    Permissions,
+    Members,
+}
+
+pub(super) struct RoleEditor {
+    original: Role,
+    tab: Tab,
+    name: Entity<InputState>,
+    color: Entity<InputState>,
+    member_search: Entity<InputState>,
+    permission_changes: std::collections::BTreeMap<String, bool>,
+    adding: bool,
+    picker_open: bool,
+    picker_hue: f32,
+}
+
+impl RoleEditor {
+    fn patch(&self, cx: &Context<Workspace>) -> RolePatch {
+        let name = self.name.read(cx).value().trim().to_owned();
+        let color = self.color.read(cx).value().trim().to_owned();
+        let color = (!color.is_empty()).then_some(color);
+        RolePatch {
+            name: (name != self.original.name).then_some(name),
+            color: (color != self.original.color).then_some(color),
+            permission_changes: self.permission_changes.clone(),
+        }
+    }
+}
+
+impl ServerSettings {
+    pub(super) fn has_unsaved_role(&self, cx: &Context<Workspace>) -> bool {
+        self.role_editor
+            .as_ref()
+            .is_some_and(|editor| !editor.patch(cx).is_empty())
+    }
+
+    fn base_role(&self, role: &Role) -> bool {
+        role.id == format!("r_{}_member", self.original.id)
+    }
+
+    fn implicit_membership(&self, role: &Role, member: &Member) -> bool {
+        self.base_role(role)
+            || (role.is_managed
+                && member.legacy_role.as_deref().is_some_and(|legacy| {
+                    matches!(legacy, "admin" | "moderator")
+                        && role.id == format!("r_{}_{legacy}", self.original.id)
+                }))
+    }
+
+    fn is_assigned(&self, role: &Role, member: &Member) -> bool {
+        self.implicit_membership(role, member) || member.role_ids.contains(&role.id)
+    }
+}
+
+enum RoleChange {
+    Save(RolePatch),
+    Member { id: String, assigned: bool },
+}
+
+enum Saved {
+    Role(Role),
+    Member { id: String, roles: Vec<String> },
+}
+
+impl Workspace {
+    fn role_settings_mut(&mut self) -> Option<&mut ServerSettings> {
+        match &mut self.modal.as_mut()?.content {
+            ModalContent::ServerSettings(settings) => Some(settings),
+            _ => None,
+        }
+    }
+
+    pub(super) fn open_role(
+        &mut self,
+        id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(settings) = self
+            .role_settings_mut()
+            .filter(|settings| !settings.pending)
+        else {
+            return;
+        };
+        if settings
+            .role_editor
+            .as_ref()
+            .map(|editor| &editor.original.id)
+            == id.as_ref()
+        {
+            return;
+        }
+        if settings.has_unsaved_role(cx) {
+            settings.error = Some(
+                tr(
+                    "Сохраните или сбросьте изменения роли.",
+                    "Save or reset the role changes.",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let selected = id.and_then(|id| settings.roles.iter().find(|role| role.id == id).cloned());
+        settings.error = None;
+        settings.role_editor = selected.map(|original| {
+            let name =
+                cx.new(|cx| InputState::new(window, cx).default_value(original.name.clone()));
+            let color = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("#A983C8")
+                    .default_value(original.color.clone().unwrap_or_default())
+            });
+            let member_search = cx.new(|cx| {
+                InputState::new(window, cx).placeholder(tr("Поиск участников", "Search members"))
+            });
+            for input in [&name, &color, &member_search] {
+                cx.subscribe(input, |_, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                })
+                .detach();
+            }
+            RoleEditor {
+                original,
+                tab: Tab::Display,
+                name,
+                color,
+                member_search,
+                permission_changes: Default::default(),
+                adding: false,
+                picker_open: false,
+                picker_hue: 0.75,
+            }
+        });
+        cx.notify();
+    }
+
+    pub(super) fn save_role(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(settings) = self.role_settings_mut() else {
+            return;
+        };
+        let Some(editor) = settings.role_editor.as_ref() else {
+            return;
+        };
+        let mut patch = editor.patch(cx);
+        if settings.base_role(&editor.original) {
+            patch.name = None;
+        }
+        if patch.is_empty() {
+            return;
+        }
+        if patch
+            .name
+            .as_ref()
+            .is_some_and(|name| name.is_empty() || name.encode_utf16().count() > 64)
+        {
+            settings.error = Some(
+                tr(
+                    "Введите название роли длиной до 64 символов.",
+                    "Enter a role name up to 64 characters.",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        if patch
+            .color
+            .as_ref()
+            .and_then(Option::as_deref)
+            .is_some_and(|value| parse_role_color(value).is_none())
+        {
+            settings.error = Some(
+                tr(
+                    "Укажите цвет в формате #RRGGBB.",
+                    "Enter a color in #RRGGBB format.",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        self.apply_role_change(RoleChange::Save(patch), window, cx);
+    }
+
+    fn reset_role(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(settings) = self.role_settings_mut() else {
+            return;
+        };
+        let Some(editor) = settings.role_editor.as_mut() else {
+            return;
+        };
+        editor.name.update(cx, |input, cx| {
+            input.set_value(editor.original.name.clone(), window, cx)
+        });
+        editor.color.update(cx, |input, cx| {
+            input.set_value(
+                editor.original.color.clone().unwrap_or_default(),
+                window,
+                cx,
+            )
+        });
+        editor.permission_changes.clear();
+        settings.error = None;
+        cx.notify();
+    }
+
+    fn apply_role_change(
+        &mut self,
+        change: RoleChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !(self.can_manage_server() || self.server_access.manage_roles) {
+            return;
+        }
+        let (Some(session), Some(modal)) = (self.session.clone(), self.modal.as_mut()) else {
+            return;
+        };
+        let ModalContent::ServerSettings(settings) = &mut modal.content else {
+            return;
+        };
+        let Some(editor) = settings.role_editor.as_ref().filter(|_| !settings.pending) else {
+            return;
+        };
+        let role = editor.original.id.clone();
+        let server = settings.original.id.clone();
+        let sequence = modal.sequence;
+        settings.pending = true;
+        settings.error = None;
+        let api = self.api.clone();
+        let task = self.runtime.spawn(async move {
+            match change {
+                RoleChange::Save(patch) => api
+                    .update_role(&session, &server, &role, &patch)
+                    .await
+                    .map(Saved::Role),
+                RoleChange::Member { id, assigned } => {
+                    let roles = api
+                        .set_member_role(&session, &server, &id, &role, assigned)
+                        .await?;
+                    Ok(Saved::Member { id, roles })
+                }
+            }
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result);
+            let _ = view.update_in(cx, |view, _, cx| {
+                if view.modal.as_ref().map(|modal| modal.sequence) != Some(sequence) {
+                    return;
+                }
+                let Some(settings) = view.role_settings_mut() else {
+                    return;
+                };
+                settings.pending = false;
+                let refresh_members = result.is_ok();
+                match result {
+                    Ok(Saved::Role(role)) => {
+                        if let Some(row) = settings.roles.iter_mut().find(|row| row.id == role.id) {
+                            *row = role.clone();
+                        }
+                        if let Some(editor) = settings.role_editor.as_mut() {
+                            editor.original = role;
+                            editor.permission_changes.clear();
+                        }
+                    }
+                    Ok(Saved::Member { id, roles }) => {
+                        if let Some(member) = settings
+                            .role_members
+                            .iter_mut()
+                            .find(|member| member.user_id == id)
+                        {
+                            member.role_ids = roles;
+                        }
+                    }
+                    Err(error) => settings.error = Some(error.to_string()),
+                }
+                if refresh_members {
+                    view.refresh_server_members(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn role_settings_body(
+        &self,
+        settings: &ServerSettings,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(editor) = &settings.role_editor {
+            return self
+                .role_editor_body(settings, editor, cx)
+                .into_any_element();
+        }
+        let colors = Theme::global(cx).colors;
+        let search = settings.role_search.read(cx).value().trim().to_lowercase();
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(tr("Роли", "Roles")),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(colors.muted_foreground)
+                    .child(tr(
+                        "Управляйте правами и назначайте роли участникам.",
+                        "Manage permissions and assign roles to members.",
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(Input::new(&settings.new_role).disabled(settings.pending)),
+                    )
+                    .child(
+                        Button::new("new-server-role")
+                            .primary()
+                            .label(tr("Создать", "Create"))
+                            .disabled(settings.pending)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.load_settings_roles(true, window, cx)
+                            })),
+                    ),
+            )
+            .child(Input::new(&settings.role_search));
+        if let Some(base) = settings.roles.iter().find(|role| settings.base_role(role)) {
+            content = content.child(self.role_list_row(settings, base, cx));
+        }
+        let matched: Vec<_> = settings
+            .roles
+            .iter()
+            .filter(|role| !settings.base_role(role) && role.name.to_lowercase().contains(&search))
+            .collect();
+        content
+            .when(settings.pending && settings.roles.is_empty(), |body| {
+                body.child(tr("Загрузка…", "Loading…"))
+            })
+            .when(!settings.pending && matched.is_empty(), |body| {
+                body.child(tr("Роли не найдены.", "No roles found."))
+            })
+            .children(
+                matched
+                    .into_iter()
+                    .map(|role| self.role_list_row(settings, role, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn role_list_row(
+        &self,
+        settings: &ServerSettings,
+        role: &Role,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = Theme::global(cx).colors;
+        let id = role.id.clone();
+        let count = settings
+            .role_members
+            .iter()
+            .filter(|member| settings.is_assigned(role, member))
+            .count();
+        let label = if settings.base_role(role) {
+            tr("Базовая роль · @everyone", "Default role · @everyone").into()
+        } else {
+            role.name.clone()
+        };
+        Button::new(SharedString::from(format!("open-role-{id}")))
+            .ghost()
+            .w_full()
+            .justify_start()
+            .disabled(settings.pending)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .child(role_dot(role.color.as_deref(), colors.muted_foreground))
+                    .child(div().flex_1().min_w(px(0.)).truncate().child(label))
+                    .child(div().text_xs().text_color(colors.muted_foreground).child(
+                        crate::locale::localized_format!(
+                            "{count} · участники",
+                            "{count} · members"
+                        ),
+                    )),
+            )
+            .on_click(
+                cx.listener(move |view, _, window, cx| {
+                    view.open_role(Some(id.clone()), window, cx)
+                }),
+            )
+    }
+
+    fn role_editor_body(
+        &self,
+        settings: &ServerSettings,
+        editor: &RoleEditor,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = Theme::global(cx).colors;
+        let base = settings.base_role(&editor.original);
+        let label = if base {
+            "@everyone".into()
+        } else {
+            editor.original.name.clone()
+        };
+        let title = div()
+            .text_lg()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .truncate()
+            .child(label);
+        let nav = div()
+            .id("role-editor-list")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w(px(146.))
+            .max_w(gpui::relative(0.32))
+            .flex_shrink_0()
+            .max_h(px(510.))
+            .overflow_y_scroll()
+            .child(
+                Button::new("back-to-roles")
+                    .ghost()
+                    .label(tr("← К ролям", "← Back to roles"))
+                    .disabled(settings.pending)
+                    .on_click(cx.listener(|view, _, window, cx| view.open_role(None, window, cx))),
+            )
+            .children(settings.roles.iter().map(|role| {
+                let id = role.id.clone();
+                let label = if settings.base_role(role) {
+                    "@everyone".into()
+                } else {
+                    role.name.clone()
+                };
+                Button::new(SharedString::from(format!("switch-role-{id}")))
+                    .ghost()
+                    .w_full()
+                    .justify_start()
+                    .selected(id == editor.original.id)
+                    .disabled(settings.pending)
+                    .child(role_dot(role.color.as_deref(), colors.muted_foreground))
+                    .child(div().min_w(px(0.)).truncate().child(label))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.open_role(Some(id.clone()), window, cx)
+                    }))
+            }));
+        let tabs = div().flex().flex_wrap().gap_1().children(
+            [
+                (Tab::Display, tr("Оформление", "Appearance")),
+                (Tab::Permissions, tr("Права", "Permissions")),
+                (Tab::Members, tr("Участники", "Members")),
+            ]
+            .into_iter()
+            .map(|(tab, label)| {
+                Button::new(label)
+                    .ghost()
+                    .label(label)
+                    .selected(tab == editor.tab)
+                    .disabled(settings.pending)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if let Some(editor) = view
+                            .role_settings_mut()
+                            .and_then(|settings| settings.role_editor.as_mut())
+                        {
+                            editor.tab = tab;
+                            cx.notify();
+                        }
+                    }))
+            }),
+        );
+        let body = match editor.tab {
+            Tab::Display => self.role_display(settings, editor, cx).into_any_element(),
+            Tab::Permissions => self
+                .role_permissions(settings, editor, cx)
+                .into_any_element(),
+            Tab::Members => self.role_members(settings, editor, cx).into_any_element(),
+        };
+        let dirty = settings.has_unsaved_role(cx);
+        div().flex().items_start().gap_3().child(nav).child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .border_l_1()
+                .border_color(colors.border)
+                .pl_3()
+                .child(title)
+                .child(tabs)
+                .when(
+                    settings.base_role(&editor.original) && editor.tab != Tab::Members,
+                    |body| {
+                        body.child(
+                            div()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(tr(
+                                    "Эта роль применяется ко всем участникам.",
+                                    "This role applies to all members.",
+                                )),
+                        )
+                    },
+                )
+                .child(body)
+                .when(dirty, |body| {
+                    body.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("reset-role")
+                                    .ghost()
+                                    .label(tr("Сбросить", "Reset"))
+                                    .disabled(settings.pending)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.reset_role(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("save-role")
+                                    .primary()
+                                    .label(tr("Сохранить", "Save"))
+                                    .disabled(settings.pending)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.save_role(window, cx)
+                                    })),
+                            ),
+                    )
+                }),
+        )
+    }
+
+    fn role_display(
+        &self,
+        settings: &ServerSettings,
+        editor: &RoleEditor,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let disabled = settings.pending
+            || (settings.base_role(&editor.original) && !self.owns_selected_server());
+        let colors = Theme::global(cx).colors;
+        let value = editor.color.read(cx).value();
+        let preview = parse_role_color(value.trim()).unwrap_or(colors.foreground);
+        let username = self
+            .session
+            .as_ref()
+            .map(|session| session.user.label().to_owned())
+            .unwrap_or_default();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_sm().child(tr("Название роли", "Role name")))
+            .child(
+                Input::new(&editor.name).disabled(disabled || settings.base_role(&editor.original)),
+            )
+            .child(div().text_sm().child(tr("Цвет роли", "Role color")))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(100.))
+                            .child(Input::new(&editor.color).disabled(disabled)),
+                    )
+                    .child(
+                        Button::new("role-picker")
+                            .ghost()
+                            .label(tr("Выбрать цвет", "Choose color"))
+                            .selected(editor.picker_open)
+                            .disabled(disabled)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if let Some(editor) = view
+                                    .role_settings_mut()
+                                    .and_then(|settings| settings.role_editor.as_mut())
+                                {
+                                    editor.picker_open = !editor.picker_open;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .when(editor.picker_open && !disabled, |body| {
+                body.child(self.role_spectrum(editor, cx))
+            })
+            .child(
+                div().flex().flex_wrap().gap_1().children(
+                    [
+                        "", "#CE89F5", "#79C3E5", "#61C8AC", "#E5AE57", "#E47880", "#99A4B2",
+                    ]
+                    .into_iter()
+                    .map(|value| {
+                        Button::new(SharedString::from(format!("role-color-{value}")))
+                            .ghost()
+                            .size(px(28.))
+                            .tooltip(if value.is_empty() {
+                                tr("Цвет по умолчанию", "Default color")
+                            } else {
+                                value
+                            })
+                            .disabled(disabled)
+                            .child(role_dot(Some(value), colors.muted_foreground))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if let Some(editor) = view
+                                    .role_settings_mut()
+                                    .and_then(|settings| settings.role_editor.as_mut())
+                                {
+                                    editor
+                                        .color
+                                        .update(cx, |input, cx| input.set_value(value, window, cx));
+                                    cx.notify();
+                                }
+                            }))
+                    }),
+                ),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .rounded(Theme::global(cx).radius)
+                    .bg(colors.sidebar)
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(preview)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(username),
+                    )
+                    .child(div().text_sm().child(tr(
+                        "Так выглядит имя с этим цветом.",
+                        "This is how a name looks in this color.",
+                    ))),
+            )
+    }
+
+    fn role_permissions(
+        &self,
+        settings: &ServerSettings,
+        editor: &RoleEditor,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = Theme::global(cx).colors;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(permissions().into_iter().map(|(key, label, description)| {
+                let original = editor.original.has_permission(key);
+                let checked = editor
+                    .permission_changes
+                    .get(key)
+                    .copied()
+                    .unwrap_or(original);
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().child(label))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child(description),
+                            ),
+                    )
+                    .child(
+                        Switch::new(key)
+                            .checked(checked)
+                            .disabled(
+                                settings.pending
+                                    || (settings.base_role(&editor.original)
+                                        && !self.owns_selected_server()),
+                            )
+                            .on_click(cx.listener(move |view, checked, _, cx| {
+                                if let Some(editor) = view
+                                    .role_settings_mut()
+                                    .and_then(|settings| settings.role_editor.as_mut())
+                                {
+                                    if *checked == original {
+                                        editor.permission_changes.remove(key);
+                                    } else {
+                                        editor.permission_changes.insert(key.into(), *checked);
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    )
+            }))
+    }
+
+    fn role_members(
+        &self,
+        settings: &ServerSettings,
+        editor: &RoleEditor,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = Theme::global(cx).colors;
+        let query = editor.member_search.read(cx).value().trim().to_lowercase();
+        let count = settings
+            .role_members
+            .iter()
+            .filter(|member| settings.is_assigned(&editor.original, member))
+            .count();
+        let matches: Vec<_> = settings
+            .role_members
+            .iter()
+            .filter(|member| settings.is_assigned(&editor.original, member) != editor.adding)
+            .filter(|member| {
+                member.label().to_lowercase().contains(&query)
+                    || member.username.to_lowercase().contains(&query)
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .flex_1()
+                            .child(crate::locale::localized_format!(
+                                "Участники · {count}",
+                                "Members · {count}"
+                            )),
+                    )
+                    .when(!settings.base_role(&editor.original), |row| {
+                        row.child(
+                            Button::new("role-add-mode")
+                                .ghost()
+                                .label(if editor.adding {
+                                    tr("К списку", "Back to list")
+                                } else {
+                                    tr("Добавить участников", "Add members")
+                                })
+                                .disabled(settings.pending)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    if let Some(editor) = view
+                                        .role_settings_mut()
+                                        .and_then(|settings| settings.role_editor.as_mut())
+                                    {
+                                        editor.adding = !editor.adding;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    }),
+            )
+            .child(Input::new(&editor.member_search))
+            .when(matches.is_empty(), |body| {
+                body.child(
+                    div()
+                        .text_sm()
+                        .text_color(colors.muted_foreground)
+                        .child(tr("Участники не найдены.", "No members found.")),
+                )
+            })
+            .children(matches.iter().take(60).map(|member| {
+                let member_id = member.user_id.clone();
+                let assigned = editor.adding;
+                let implicit = settings.implicit_membership(&editor.original, member);
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().truncate().child(member.label().to_owned()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(colors.muted_foreground)
+                                    .child(format!("@{}", member.username)),
+                            ),
+                    )
+                    .when(!implicit, |row| {
+                        row.child(
+                            Button::new(SharedString::from(format!("set-member-role-{member_id}")))
+                                .ghost()
+                                .label(if assigned {
+                                    tr("Добавить", "Add")
+                                } else {
+                                    tr("Убрать", "Remove")
+                                })
+                                .disabled(settings.pending)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.apply_role_change(
+                                        RoleChange::Member {
+                                            id: member_id.clone(),
+                                            assigned,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
+            }))
+            .when(matches.len() > 60, |body| {
+                body.child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(tr(
+                            "Уточните поиск, чтобы увидеть остальных.",
+                            "Refine your search to find more members.",
+                        )),
+                )
+            })
+    }
+}
+
+fn role_dot(color: Option<&str>, fallback: Hsla) -> impl IntoElement {
+    div()
+        .size(px(9.))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(color.and_then(parse_role_color).unwrap_or(fallback))
+}

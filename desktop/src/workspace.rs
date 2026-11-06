@@ -1,0 +1,743 @@
+use crate::locale::tr;
+mod artwork;
+mod channel_layout;
+mod channel_list;
+pub(crate) mod chat;
+mod home;
+mod members;
+pub(crate) mod modals;
+mod motion;
+mod panels;
+mod render;
+mod security;
+mod selection;
+mod server_settings;
+
+use std::{collections::HashMap, sync::Arc};
+
+use gpui::{
+    px, AppContext, ClipboardItem, Context, Entity, ListAlignment, ListState, RenderImage, Window,
+};
+use gpui_component::input::InputState;
+use lunarus_core::{
+    watch_channel, Api, Category, Channel, Delta, GatewayEvent, History, Member, Server,
+    ServerAccess, Session, Timeline, TimelineChange, PAGE_SIZE,
+};
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, Semaphore},
+    task::AbortHandle,
+};
+
+use crate::server_icons::decode_icon;
+
+struct PendingPage {
+    before: u64,
+    replay: Vec<Delta>,
+}
+
+#[derive(Clone, Copy)]
+enum ServerAction {
+    Create,
+    Join,
+}
+
+impl ServerAction {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Create => tr("Создать сервер", "Create server"),
+            Self::Join => tr("Вступить по коду", "Join by code"),
+        }
+    }
+
+    fn confirmation(self) -> &'static str {
+        match self {
+            Self::Create => tr("Создать", "Create"),
+            Self::Join => tr("Вступить", "Join"),
+        }
+    }
+
+    fn placeholder(self) -> &'static str {
+        match self {
+            Self::Create => tr("Название сервера", "Server name"),
+            Self::Join => tr("Код приглашения", "Invite code"),
+        }
+    }
+}
+
+pub struct Workspace {
+    history_surface: Entity<render::WorkspaceSurface>,
+    modal_surface: Entity<render::WorkspaceSurface>,
+    menu_surface: Entity<render::WorkspaceSurface>,
+    api: Api,
+    runtime: Handle,
+    email: Entity<InputState>,
+    password: Entity<InputState>,
+    draft: Entity<InputState>,
+    home: home::Home,
+    chat_focus: gpui::FocusHandle,
+    selection: Option<selection::Selection>,
+    editing: Option<chat::EditingMessage>,
+    context_menu: Option<chat::ContextMenu>,
+    delete_pending: bool,
+    delete_error: Option<String>,
+    modal: Option<modals::OpenModal>,
+    modal_sequence: usize,
+    artwork: Option<artwork::ArtworkEditor>,
+    artwork_loading: bool,
+    artwork_error: Option<String>,
+    server_entry: Entity<InputState>,
+    server_action: Option<ServerAction>,
+    server_action_pending: bool,
+    server_action_error: Option<String>,
+    account_revision: u64,
+    invite_pending: bool,
+    invite_result: Option<Result<String, String>>,
+    session: Option<Session>,
+    security: security::SecurityState,
+    restore_pending: bool,
+    restore_retry: bool,
+    account_avatar: Option<Arc<RenderImage>>,
+    servers: Vec<Server>,
+    server_icons: HashMap<String, Arc<RenderImage>>,
+    icon_slots: Arc<Semaphore>,
+    server: Option<Server>,
+    server_access: ServerAccess,
+    server_banner: Option<Arc<RenderImage>>,
+    server_config_generation: u64,
+    channels: Vec<Channel>,
+    categories: Vec<Category>,
+    layout_generation: u64,
+    channel: Option<Channel>,
+    authors: HashMap<String, String>,
+    author_colors: HashMap<String, gpui::Hsla>,
+    server_members: Option<Result<Vec<Member>, String>>,
+    members_loading: bool,
+    member_panel: Option<bool>,
+    panel_drag: Option<panels::PanelDrag>,
+    timeline: Timeline,
+    list: ListState,
+    server_revision: u64,
+    channel_revision: u64,
+    stream_revision: u64,
+    watch: Option<AbortHandle>,
+    login_pending: bool,
+    channels_pending: bool,
+    send_pending: bool,
+    live: bool,
+    before: Option<u64>,
+    older: Option<PendingPage>,
+    connection: String,
+    notice: Option<String>,
+}
+
+impl Workspace {
+    pub fn new(api: Api, runtime: Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let workspace = cx.entity();
+        let handle = window.window_handle();
+        cx.observe_keystrokes(move |view, event, window, cx| {
+            if window.window_handle() == handle {
+                view.focus_composer_on_typing(event, window, cx);
+            }
+        })
+        .detach();
+        let weak = workspace.downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |view, cx| view.restore_login(window, cx));
+        });
+        Self {
+            history_surface: cx.new(|cx| {
+                cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+                render::WorkspaceSurface::History(workspace.downgrade())
+            }),
+            modal_surface: cx.new(|_| render::WorkspaceSurface::Modal(workspace.downgrade())),
+            menu_surface: cx.new(|_| render::WorkspaceSurface::Menu(workspace.downgrade())),
+            api,
+            runtime,
+            email: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(tr("Электронная почта", "Email"))
+            }),
+            password: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(tr("Пароль", "Password"))
+                    .masked(true)
+            }),
+            draft: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(tr("Написать сообщение", "Write a message"))
+                    .auto_grow(1, 5)
+            }),
+            home: home::Home::new(window, cx),
+            chat_focus: cx.focus_handle(),
+            selection: None,
+            editing: None,
+            context_menu: None,
+            delete_pending: false,
+            delete_error: None,
+            modal: None,
+            modal_sequence: 0,
+            artwork: None,
+            artwork_loading: false,
+            artwork_error: None,
+            server_entry: cx.new(|cx| InputState::new(window, cx)),
+            server_action: None,
+            server_action_pending: false,
+            server_action_error: None,
+            account_revision: 0,
+            invite_pending: false,
+            invite_result: None,
+            session: None,
+            security: security::SecurityState::default(),
+            restore_pending: false,
+            restore_retry: false,
+            account_avatar: None,
+            servers: Vec::new(),
+            server_icons: HashMap::new(),
+            icon_slots: Arc::new(Semaphore::new(4)),
+            server: None,
+            server_access: ServerAccess::default(),
+            server_banner: None,
+            server_config_generation: 0,
+            channels: Vec::new(),
+            categories: Vec::new(),
+            layout_generation: 0,
+            channel: None,
+            authors: HashMap::new(),
+            author_colors: HashMap::new(),
+            server_members: None,
+            members_loading: false,
+            member_panel: None,
+            panel_drag: None,
+            timeline: Timeline::default(),
+            list: ListState::new(0, ListAlignment::Bottom, px(850.0)),
+            server_revision: 0,
+            channel_revision: 0,
+            stream_revision: 0,
+            watch: None,
+            login_pending: false,
+            channels_pending: false,
+            send_pending: false,
+            live: false,
+            before: None,
+            older: None,
+            connection: String::new(),
+            notice: None,
+        }
+    }
+
+    fn request_icon(&self, source: String) -> tokio::task::JoinHandle<Option<Arc<RenderImage>>> {
+        self.request_image(source, decode_icon)
+    }
+
+    fn request_image(
+        &self,
+        source: String,
+        decode: fn(Vec<u8>) -> Option<Arc<RenderImage>>,
+    ) -> tokio::task::JoinHandle<Option<Arc<RenderImage>>> {
+        let api = self.api.clone();
+        let slots = self.icon_slots.clone();
+        self.runtime.spawn(async move {
+            let _slot = slots.acquire().await.ok()?;
+            let bytes = api.server_icon(&source).await.ok()?;
+            tokio::task::spawn_blocking(move || decode(bytes))
+                .await
+                .ok()?
+        })
+    }
+
+    fn load_account_avatar(&self, source: Option<String>, cx: &mut Context<Self>) {
+        let Some(source) = source.filter(|value| !value.trim().is_empty()) else {
+            return;
+        };
+        let revision = self.account_revision;
+        let request = self.request_icon(source);
+        cx.spawn(async move |view, cx| {
+            if let Ok(Some(avatar)) = request.await {
+                let _ = view.update(cx, |view, cx| {
+                    if revision == view.account_revision {
+                        view.account_avatar = Some(avatar);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn load_server_icon(&self, server: &Server, cx: &mut Context<Self>) {
+        let Some(source) = server.icon.clone().filter(|value| !value.trim().is_empty()) else {
+            return;
+        };
+        let id = server.id.clone();
+        let revision = self.account_revision;
+        let request = self.request_icon(source.clone());
+
+        cx.spawn(async move |view, cx| {
+            if let Ok(Some(icon)) = request.await {
+                let _ = view.update(cx, |view, cx| {
+                    if revision == view.account_revision
+                        && view
+                            .servers
+                            .iter()
+                            .any(|server| server.id == id && server.icon.as_ref() == Some(&source))
+                    {
+                        view.server_icons.insert(id, icon);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_server_action(
+        &mut self,
+        action: ServerAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.server_action_pending {
+            return;
+        }
+        self.server_entry =
+            cx.new(|cx| InputState::new(window, cx).placeholder(action.placeholder()));
+        self.server_action = Some(action);
+        self.server_action_error = None;
+        self.open_modal(modals::ModalContent::ServerAction, window, cx);
+        self.server_entry
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn submit_server_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(session), Some(action)) = (self.session.clone(), self.server_action) else {
+            return;
+        };
+        if self.server_action_pending {
+            return;
+        }
+
+        let input = self.server_entry.read(cx).value().trim().to_owned();
+        if input.is_empty() {
+            self.server_action_error = Some(crate::locale::localized_format!(
+                "Укажите: {}.",
+                "Enter {}.",
+                action.placeholder()
+            ));
+            window.refresh();
+            cx.notify();
+            return;
+        }
+
+        self.server_action_pending = true;
+        self.server_action_error = None;
+        let revision = self.account_revision;
+        let api = self.api.clone();
+        let request = self.runtime.spawn(async move {
+            match action {
+                ServerAction::Create => api.create_server(&session, &input).await,
+                ServerAction::Join => api.join_server(&session, &input).await,
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = request.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if revision != view.account_revision {
+                    return;
+                }
+                view.server_action_pending = false;
+                match result {
+                    Ok(Ok(server)) => {
+                        if let Some(existing) =
+                            view.servers.iter_mut().find(|item| item.id == server.id)
+                        {
+                            *existing = server.clone();
+                        } else {
+                            view.servers.push(server.clone());
+                        }
+                        view.close_modal(window, cx);
+                        view.server_icons.remove(&server.id);
+                        view.load_server_icon(&server, cx);
+                        view.select_server(server, window, cx);
+                    }
+                    Ok(Err(error)) => view.server_action_error = Some(error.to_string()),
+                    Err(error) => {
+                        view.server_action_error = Some(crate::locale::localized_format!(
+                            "Действие прервалось: {error}",
+                            "Action interrupted: {error}"
+                        ))
+                    }
+                }
+                window.refresh();
+                cx.notify();
+            });
+        })
+        .detach();
+        window.refresh();
+        cx.notify();
+    }
+
+    fn invite(&mut self, cx: &mut Context<Self>) {
+        let (Some(session), Some(server)) = (self.session.clone(), self.server.as_ref()) else {
+            return;
+        };
+        if self.invite_pending || !self.can_invite() {
+            return;
+        }
+
+        self.invite_pending = true;
+        self.invite_result = None;
+        let revision = self.server_revision;
+        let id = server.id.clone();
+        let api = self.api.clone();
+        let request = self
+            .runtime
+            .spawn(async move { api.create_invite(&session, &id).await });
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |view, cx| {
+                if revision != view.server_revision {
+                    return;
+                }
+                view.invite_pending = false;
+                view.invite_result = Some(match result {
+                    Ok(Ok(code)) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                        Ok(code)
+                    }
+                    Ok(Err(error)) => Err(error.to_string()),
+                    Err(error) => Err(crate::locale::localized_format!(
+                        "Приглашение прервалось: {error}",
+                        "Invite interrupted: {error}"
+                    )),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn clear_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.server_revision += 1;
+        self.dismiss_context_menu_now(window, cx);
+        self.invite_pending = false;
+        self.invite_result = None;
+        self.server = None;
+        self.server_banner = None;
+        self.server_access = ServerAccess::default();
+        self.channels.clear();
+        self.categories.clear();
+        self.authors.clear();
+        self.author_colors.clear();
+        self.server_members = None;
+        self.members_loading = false;
+        self.channels_pending = false;
+        self.clear_channel(window, cx);
+    }
+
+    fn clear_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(watch) = self.watch.take() {
+            watch.abort();
+        }
+        self.channel_revision += 1;
+        self.channel = None;
+        self.live = false;
+        self.send_pending = false;
+        self.editing = None;
+        self.selection = None;
+        if self
+            .context_menu
+            .as_ref()
+            .is_some_and(|menu| !menu.is_server())
+        {
+            self.dismiss_context_menu_now(window, cx);
+        }
+        self.delete_pending = false;
+        if self.deleting_message().is_some() {
+            self.dismiss_modal_now(window, cx);
+        }
+        self.before = None;
+        self.older = None;
+        self.timeline.replace(Vec::new());
+        self.list.reset(0);
+        self.connection.clear();
+        self.notice = None;
+        self.draft
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    fn select_server(&mut self, server: Server, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_none() {
+            return;
+        }
+        self.clear_server(window, cx);
+        self.server = Some(server);
+        self.load_server_banner(cx);
+        self.refresh_server_info(cx);
+        self.reload_layout(None, window, cx);
+        self.refresh_server_members(cx);
+    }
+
+    fn select_channel(&mut self, channel: Channel, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        self.clear_channel(window, cx);
+        let id = channel.id.clone();
+        self.channel = Some(channel);
+        self.connection = tr("Подключение…", "Connecting…").into();
+        let revision = self.channel_revision;
+        let (sender, mut receiver) = mpsc::channel(128);
+        let watch = self
+            .runtime
+            .spawn(watch_channel(self.api.clone(), session, id, sender));
+        self.watch = Some(watch.abort_handle());
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = receiver.recv().await {
+                let result = this.update_in(cx, |view, window, cx| {
+                    if revision != view.channel_revision {
+                        return false;
+                    }
+                    if matches!(event, GatewayEvent::SessionEnded) {
+                        view.invalidate_session(window, cx);
+                        return false;
+                    }
+                    if matches!(event, GatewayEvent::ChannelUnavailable) {
+                        if view.server.is_some() {
+                            view.clear_channel(window, cx);
+                            view.reload_layout(None, window, cx);
+                        } else {
+                            view.show_home(window, cx);
+                        }
+                        return false;
+                    }
+                    view.receive(event);
+                    cx.notify();
+                    true
+                });
+                if !matches!(result, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn receive(&mut self, event: GatewayEvent) {
+        match event {
+            GatewayEvent::Snapshot(history) => {
+                self.stream_revision += 1;
+                self.older = None;
+                self.before = page_cursor(&history);
+                self.timeline.replace(history.items);
+                self.list.reset(self.timeline.items().len());
+                self.connection = tr("В сети", "Online").into();
+                self.live = true;
+            }
+            GatewayEvent::Delta(delta) => {
+                if let Some(pending) = &mut self.older {
+                    if delta.id() < pending.before {
+                        pending.replay.push(delta.clone());
+                    }
+                }
+                if let Some(change) = self.timeline.apply(delta) {
+                    let next = match change {
+                        TimelineChange::Insert(index) => {
+                            self.list.splice(index..index, 1);
+                            index + 1
+                        }
+                        TimelineChange::Update(index) => {
+                            self.list.splice(index..index + 1, 1);
+                            index + 1
+                        }
+                        TimelineChange::Remove(index) => {
+                            self.list.splice(index..index + 1, 0);
+                            index
+                        }
+                    };
+                    self.refresh_message_row(next);
+                }
+            }
+            GatewayEvent::Retrying(reason) => {
+                self.stream_revision += 1;
+                self.older = None;
+                self.connection = crate::locale::localized_format!(
+                    "Переподключение · {reason}",
+                    "Reconnecting · {reason}"
+                );
+                self.live = false;
+            }
+            GatewayEvent::Stopped(reason) => {
+                self.stream_revision += 1;
+                self.older = None;
+                self.connection = reason;
+                self.live = false;
+            }
+            GatewayEvent::ChannelUnavailable | GatewayEvent::SessionEnded => {
+                unreachable!("handled with the window in select_channel")
+            }
+        }
+    }
+
+    fn load_older(&mut self, cx: &mut Context<Self>) {
+        let (Some(session), Some(channel), Some(before)) =
+            (self.session.clone(), self.channel.as_ref(), self.before)
+        else {
+            return;
+        };
+        if self.older.is_some() || !self.live {
+            return;
+        }
+        self.older = Some(PendingPage {
+            before,
+            replay: Vec::new(),
+        });
+        self.notice = None;
+        cx.notify();
+
+        let api = self.api.clone();
+        let id = channel.id.clone();
+        let revision = (self.channel_revision, self.stream_revision);
+        let request = self
+            .runtime
+            .spawn(async move { api.history(&session, &id, Some(before)).await });
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |view, cx| {
+                if revision != (view.channel_revision, view.stream_revision) {
+                    return;
+                }
+                let Some(pending) = view.older.take() else {
+                    return;
+                };
+                match result {
+                    Ok(Ok(history)) => {
+                        view.before = page_cursor(&history).filter(|cursor| *cursor < before);
+                        let mut next = None;
+                        for index in view.timeline.prepend(history.items, before, pending.replay) {
+                            if let Some(previous) = next.filter(|previous| *previous != index) {
+                                view.refresh_message_row(previous);
+                            }
+                            view.list.splice(index..index, 1);
+                            next = Some(index + 1);
+                        }
+                        if let Some(index) = next {
+                            view.refresh_message_row(index);
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        view.notice = Some(crate::locale::localized_format!(
+                            "История: {error}",
+                            "History: {error}"
+                        ))
+                    }
+                    Err(error) => {
+                        view.notice = Some(crate::locale::localized_format!(
+                            "Загрузка истории прервалась: {error}",
+                            "Loading history was interrupted: {error}"
+                        ))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_message_row(&self, index: usize) {
+        if index < self.list.item_count() {
+            self.list.splice(index..index + 1, 1);
+        }
+    }
+
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(session), Some(channel)) = (self.session.clone(), self.channel.as_ref()) else {
+            return;
+        };
+        if !self.live || self.send_pending {
+            return;
+        }
+        let edit_id = self.editing.as_ref().map(|edit| edit.id);
+        if let Some(id) = edit_id {
+            if !self
+                .own_message(id)
+                .is_some_and(|message| message.kind == "text")
+            {
+                self.notice = Some(
+                    tr(
+                        "Сообщение больше недоступно для редактирования.",
+                        "This message can no longer be edited.",
+                    )
+                    .into(),
+                );
+                cx.notify();
+                return;
+            }
+        }
+        let input = self.composer_input().clone();
+        let draft = input.read(cx).value().to_string();
+        if draft.trim().is_empty() {
+            return;
+        }
+
+        self.send_pending = true;
+        self.notice = None;
+        cx.notify();
+
+        let api = self.api.clone();
+        let id = channel.id.clone();
+        let content = draft.clone();
+        let revision = self.channel_revision;
+        let request = self.runtime.spawn(async move {
+            match edit_id {
+                Some(id) => api.edit_message(&session, id, &content).await,
+                None => api.send(&session, &id, &content).await,
+            }
+        });
+        let action = if edit_id.is_some() {
+            tr("Редактирование", "Editing")
+        } else {
+            tr("Отправка", "Sending")
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let result = request.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if revision != view.channel_revision {
+                    return;
+                }
+                view.send_pending = false;
+                match result {
+                    Ok(Ok(())) if edit_id.is_some() => {
+                        view.finish_edit(window, cx);
+                    }
+                    Ok(Ok(())) => {
+                        if input.read(cx).value().as_str() == draft.as_str() {
+                            input.update(cx, |input, cx| input.set_value("", window, cx));
+                        }
+                    }
+                    Ok(Err(error)) => view.notice = Some(format!("{action}: {error}")),
+                    Err(error) => view.notice = Some(format!("{action}: {error}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        if let Some(watch) = self.watch.take() {
+            watch.abort();
+        }
+    }
+}
+
+fn page_cursor(history: &History) -> Option<u64> {
+    if history.items.len() < PAGE_SIZE {
+        return None;
+    }
+    history.items.iter().map(|message| message.id).min()
+}

@@ -1,0 +1,191 @@
+use serde::{de, Deserialize, Deserializer};
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    #[serde(deserialize_with = "message_id")]
+    pub id: u64,
+    pub channel_id: String,
+    pub author_id: String,
+    pub content: String,
+    pub kind: String,
+    pub ts: Option<u64>,
+    pub edited_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovedMessage {
+    #[serde(deserialize_with = "message_id")]
+    pub id: u64,
+    pub channel_id: String,
+}
+
+fn message_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    String::deserialize(deserializer)?
+        .parse()
+        .map_err(de::Error::custom)
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "t", content = "d")]
+pub enum Delta {
+    #[serde(rename = "MESSAGE_CREATE")]
+    Create(Message),
+    #[serde(rename = "MESSAGE_UPDATE")]
+    Update(Message),
+    #[serde(rename = "MESSAGE_DELETE")]
+    Delete(RemovedMessage),
+}
+
+impl Delta {
+    pub fn channel_id(&self) -> &str {
+        match self {
+            Self::Create(message) | Self::Update(message) => &message.channel_id,
+            Self::Delete(message) => &message.channel_id,
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::Create(message) | Self::Update(message) => message.id,
+            Self::Delete(message) => message.id,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Timeline {
+    items: Vec<Message>,
+}
+
+pub enum TimelineChange {
+    Insert(usize),
+    Update(usize),
+    Remove(usize),
+}
+
+impl Timeline {
+    pub fn items(&self) -> &[Message] {
+        &self.items
+    }
+
+    pub fn replace(&mut self, mut items: Vec<Message>) {
+        items.sort_by_key(|message| message.id);
+        items.dedup_by_key(|message| message.id);
+        self.items = items;
+    }
+
+    pub fn prepend(
+        &mut self,
+        mut items: Vec<Message>,
+        before: u64,
+        replay: Vec<Delta>,
+    ) -> Vec<usize> {
+        let mut page = Self::default();
+        items.retain(|message| message.id < before);
+        page.replace(items);
+        for event in replay {
+            if event.id() < before {
+                page.apply(event);
+            }
+        }
+        page.items
+            .into_iter()
+            .filter_map(|message| match self.apply(Delta::Create(message)) {
+                Some(TimelineChange::Insert(index)) => Some(index),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn apply(&mut self, delta: Delta) -> Option<TimelineChange> {
+        let position = self
+            .items
+            .binary_search_by_key(&delta.id(), |message| message.id);
+        match (delta, position) {
+            (Delta::Create(message), Err(index)) => {
+                self.items.insert(index, message);
+                Some(TimelineChange::Insert(index))
+            }
+            (Delta::Update(message), Ok(index)) => {
+                self.items[index] = message;
+                Some(TimelineChange::Update(index))
+            }
+            (Delta::Delete(_), Ok(index)) => {
+                self.items.remove(index);
+                Some(TimelineChange::Remove(index))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(id: u64, content: &str) -> Message {
+        Message {
+            id,
+            channel_id: "channel".into(),
+            author_id: "author".into(),
+            content: content.into(),
+            kind: "text".into(),
+            ts: None,
+            edited_at: None,
+        }
+    }
+
+    #[test]
+    fn snapshot_and_gateway_create_do_not_duplicate_a_message() {
+        let mut timeline = Timeline::default();
+        timeline.replace(vec![message(9, "nine"), message(7, "seven")]);
+        assert!(timeline.apply(Delta::Create(message(9, "nine"))).is_none());
+        assert!(matches!(
+            timeline.apply(Delta::Create(message(8, "eight"))),
+            Some(TimelineChange::Insert(1))
+        ));
+        assert_eq!(
+            timeline
+                .items()
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            [7, 8, 9]
+        );
+    }
+
+    #[test]
+    fn history_uses_edits_and_deletions_received_during_loading() {
+        let mut timeline = Timeline::default();
+        timeline.replace(vec![message(9, "nine")]);
+        assert_eq!(
+            timeline.prepend(
+                vec![message(7, "deleted"), message(8, "old")],
+                9,
+                vec![
+                    Delta::Update(message(8, "new")),
+                    Delta::Delete(RemovedMessage {
+                        id: 7,
+                        channel_id: "channel".into()
+                    }),
+                ],
+            ),
+            [0],
+        );
+        assert_eq!(timeline.items()[0].id, 8);
+        assert_eq!(timeline.items()[0].content, "new");
+        assert_eq!(timeline.items()[1].id, 9);
+    }
+
+    #[test]
+    fn gateway_preserves_large_message_ids_from_the_server() {
+        let delta = serde_json::from_str::<Delta>(
+            r#"{"t":"MESSAGE_DELETE","d":{"id":"9007199254740993","channelId":"general"}}"#,
+        )
+        .unwrap();
+        assert_eq!(delta.id(), 9_007_199_254_740_993);
+        assert_eq!(delta.channel_id(), "general");
+    }
+}

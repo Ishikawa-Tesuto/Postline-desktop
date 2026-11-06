@@ -1,0 +1,953 @@
+use crate::locale::tr;
+use chrono::{DateTime, Local};
+use gpui::prelude::*;
+use gpui::{
+    actions, anchored, deferred, div, list, px, AnyElement, AnyView, App, ClipboardItem, Context,
+    DismissEvent, Entity, FocusHandle, Focusable, KeyBinding, MouseButton, Pixels, Point,
+    Subscription, Window,
+};
+use gpui_component::{
+    button::{Button, ButtonVariants},
+    input::{Enter, Input, InputState},
+    menu::{PopupMenu, PopupMenuItem},
+    tooltip::Tooltip,
+    Disableable, Theme,
+};
+use lunarus_core::Message;
+
+use super::{
+    modals::ModalContent,
+    motion::Motion,
+    render::{channel_title, icon_button, notice},
+    selection::{self, CopyChatSelection},
+    Workspace,
+};
+use crate::{
+    appearance::AppearancePreferences,
+    server_icons::{initial, HISTORY},
+};
+
+const COMPOSER_CONTEXT: &str = "PostlineComposer";
+const GROUP_INTERVAL_MS: u64 = 5 * 60 * 1000;
+
+actions!(postline_chat, [SubmitChat, CancelEdit]);
+
+pub(crate) fn init(cx: &mut App) {
+    selection::init(cx);
+    cx.bind_keys([
+        KeyBinding::new(
+            "enter",
+            SubmitChat,
+            Some("(PostlineComposer && EnterSends) > Input"),
+        ),
+        KeyBinding::new("ctrl-enter", SubmitChat, Some("PostlineComposer > Input")),
+        KeyBinding::new("cmd-enter", SubmitChat, Some("PostlineComposer > Input")),
+        KeyBinding::new(
+            "shift-enter",
+            Enter { secondary: true },
+            Some("PostlineComposer > Input"),
+        ),
+        KeyBinding::new("escape", CancelEdit, Some("PostlineComposer > Input")),
+    ]);
+}
+
+pub(super) struct EditingMessage {
+    pub(super) id: u64,
+    input: Entity<InputState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MenuKind {
+    Message,
+    Server,
+    ChannelList,
+}
+
+pub(super) struct ContextMenu {
+    kind: MenuKind,
+    position: Point<Pixels>,
+    popup: Entity<PopupMenu>,
+    motion: Motion,
+    restore_focus: Option<FocusHandle>,
+    _dismiss: Subscription,
+}
+
+impl ContextMenu {
+    pub(super) fn is_server(&self) -> bool {
+        self.kind == MenuKind::Server
+    }
+    pub(super) fn closing(&self) -> bool {
+        self.motion.closing()
+    }
+
+    fn restore_focus(&mut self, window: &mut Window, cx: &App) {
+        if self.popup.focus_handle(cx).contains_focused(window, cx)
+            || self.popup.focus_handle(cx).is_focused(window)
+        {
+            match self.restore_focus.take() {
+                Some(focus) => focus.focus(window),
+                None => window.blur(),
+            }
+        }
+    }
+}
+
+impl Workspace {
+    pub(super) fn focus_composer_on_typing(
+        &mut self,
+        event: &gpui::KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keys = &event.keystroke;
+        let modifiers = keys.modifiers;
+        if self.channel.is_none()
+            || self.modal.is_some()
+            || self
+                .context_menu
+                .as_ref()
+                .is_some_and(|menu| !menu.motion.closing())
+            || self.panel_drag.is_some()
+            || (self.editing.is_some() && self.send_pending)
+            || event.action.is_some()
+            || modifiers.control
+            || modifiers.alt
+            || modifiers.platform
+            || modifiers.function
+            || event
+                .context_stack
+                .iter()
+                .any(|context| context.contains("Input"))
+        {
+            return;
+        }
+        let Some(text) = keys
+            .key_char
+            .as_deref()
+            .filter(|text| !text.is_empty() && !text.chars().any(char::is_control))
+        else {
+            return;
+        };
+        self.composer_input().update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.replace(text.to_owned(), window, cx);
+        });
+        cx.stop_propagation();
+    }
+
+    pub(super) fn chat(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = Theme::global(cx).colors;
+        let area = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0));
+        let Some(channel) = &self.channel else {
+            let hint = if self.servers.is_empty() {
+                tr(
+                    "В аккаунте пока нет серверов.",
+                    "This account has no servers yet.",
+                )
+            } else if self.channels_pending {
+                tr("Загружаем каналы…", "Loading channels…")
+            } else {
+                tr(
+                    "Выберите сервер и текстовый канал.",
+                    "Select a server and a text channel.",
+                )
+            };
+            return area
+                .p_4()
+                .gap_3()
+                .child(div().text_color(colors.muted_foreground).child(hint))
+                .children(
+                    self.notice
+                        .iter()
+                        .cloned()
+                        .map(|text| notice(text, colors.danger)),
+                );
+        };
+
+        let header = div()
+            .id("channel-toolbar")
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_shrink_0()
+            .h(px(44.0))
+            .gap_2()
+            .px_3()
+            .border_b_1()
+            .border_color(colors.border)
+            .child(if self.server.is_some() {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .min_w(px(0.0))
+                    .child(channel_title(channel).font_weight(gpui::FontWeight::BOLD))
+                    .children(channel.topic.as_ref().map(|topic| {
+                        let text = topic.clone();
+                        div()
+                            .id("channel-topic")
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(text.clone())
+                                    .max_w(px(420.0))
+                                    .build(window, cx)
+                            })
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .border_l_1()
+                            .border_color(colors.border)
+                            .pl_3()
+                            .child(topic.lines().next().unwrap_or_default().to_owned())
+                    }))
+                    .into_any_element()
+            } else {
+                div()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(channel.name.clone())
+                    .into_any_element()
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .when(!self.live && !self.connection.is_empty(), |tools| {
+                        tools.child(
+                            div()
+                                .text_xs()
+                                .truncate()
+                                .max_w(px(150.0))
+                                .text_color(colors.muted_foreground)
+                                .child(self.connection.clone()),
+                        )
+                    })
+                    .when(self.before.is_some(), |tools| {
+                        tools.child(
+                            icon_button(
+                                "older",
+                                if self.older.is_some() {
+                                    tr("Загрузка истории…", "Loading history…")
+                                } else {
+                                    tr("Загрузить историю", "Load history")
+                                },
+                                HISTORY,
+                            )
+                            .disabled(self.older.is_some() || !self.live)
+                            .on_click(cx.listener(|view, _, _, cx| view.load_older(cx))),
+                        )
+                    }),
+            );
+
+        area.child(header)
+            .when(self.live && self.timeline.items().is_empty(), |area| {
+                area.child(
+                    div()
+                        .p_4()
+                        .text_sm()
+                        .text_color(colors.muted_foreground)
+                        .child(tr("Сообщений пока нет.", "No messages yet.")),
+                )
+            })
+            // The scrim blocks interaction with the history while its paint is
+            // reused on frames driven by the modal.
+            .child(if self.modal.is_some() {
+                AnyView::from(self.history_surface.clone())
+                    .cached(div().flex_1().min_h(px(0.0)).w_full().style().clone())
+                    .into_any_element()
+            } else {
+                self.chat_history(cx).into_any_element()
+            })
+            .children(
+                self.notice
+                    .iter()
+                    .cloned()
+                    .map(|text| notice(text, colors.danger)),
+            )
+            .child(self.composer(cx))
+    }
+
+    pub(super) fn chat_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let timeline = list(self.list.clone(), move |index, _, cx| {
+            view.upgrade()
+                .and_then(|handle| {
+                    let message = handle.read(cx).timeline.items().get(index)?;
+                    Some(message_row(&handle, message, index, cx))
+                })
+                .unwrap_or_else(|| div().into_any_element())
+        })
+        .flex_1()
+        .w_full();
+
+        div()
+            .id("chat-history")
+            .key_context(selection::CONTEXT)
+            .track_focus(&self.chat_focus)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .on_action(cx.listener(|view, _: &CopyChatSelection, _, cx| view.copy_selection(cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| {
+                    if view.selection.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _, _, _| {
+                    if let Some(selection) = &mut view.selection {
+                        selection.dragging = false;
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|view, _, _, _| {
+                    if let Some(selection) = &mut view.selection {
+                        selection.dragging = false;
+                    }
+                }),
+            )
+            .child(timeline)
+    }
+
+    pub(super) fn composer_input(&self) -> &Entity<InputState> {
+        self.editing
+            .as_ref()
+            .map_or(&self.draft, |edit| &edit.input)
+    }
+
+    fn composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::global(cx);
+        let colors = theme.colors;
+        let editing = self.editing.is_some();
+        let mut key_context = gpui::KeyContext::default();
+        key_context.add(COMPOSER_CONTEXT);
+        if cx.global::<AppearancePreferences>().options.enter_sends {
+            key_context.add("EnterSends");
+        }
+        div()
+            .id("chat-composer")
+            .key_context(key_context)
+            .on_action(cx.listener(|view, _: &SubmitChat, window, cx| {
+                view.send(window, cx);
+                cx.stop_propagation();
+            }))
+            .when(editing, |composer| {
+                composer.on_action(cx.listener(|view, _: &CancelEdit, window, cx| {
+                    view.finish_edit(window, cx);
+                    cx.stop_propagation();
+                }))
+            })
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .border_t_1()
+            .border_color(colors.border)
+            .when(editing, |composer| {
+                composer.child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .text_sm()
+                        .text_color(colors.muted_foreground)
+                        .child(tr("Редактирование сообщения", "Editing message"))
+                        .child(
+                            Button::new("cancel-message-edit")
+                                .ghost()
+                                .compact()
+                                .label(tr("Отмена", "Cancel"))
+                                .disabled(self.send_pending)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.finish_edit(window, cx);
+                                })),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap_2()
+                    .child(div().flex_1().min_w(px(0.0)).child(
+                        Input::new(self.composer_input()).disabled(editing && self.send_pending),
+                    ))
+                    .when(editing, |row| {
+                        row.child(
+                            Button::new("save-message-edit")
+                                .primary()
+                                .label(if self.send_pending {
+                                    tr("Сохраняем…", "Saving…")
+                                } else {
+                                    tr("Сохранить", "Save")
+                                })
+                                .disabled(self.send_pending || !self.live)
+                                .on_click(cx.listener(|view, _, window, cx| view.send(window, cx))),
+                        )
+                    }),
+            )
+    }
+
+    fn message(&self, id: u64) -> Option<&Message> {
+        let items = self.timeline.items();
+        let index = items.binary_search_by_key(&id, |message| message.id).ok()?;
+        let message = &items[index];
+        let channel = self.channel.as_ref()?;
+        (message.channel_id == channel.id).then_some(message)
+    }
+
+    pub(super) fn own_message(&self, id: u64) -> Option<&Message> {
+        let user = &self.session.as_ref()?.user;
+        self.message(id)
+            .filter(|message| message.author_id == user.id)
+    }
+
+    fn open_message_menu(
+        &mut self,
+        id: u64,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal.is_some() {
+            return;
+        }
+        let Some(message) = self.message(id) else {
+            return;
+        };
+        let content = message.content.clone();
+        let own = self.own_message(id).is_some();
+        let can_edit = own && message.kind == "text";
+        let can_write = self.live && !self.send_pending;
+        let has_selection = self.has_selection();
+        let can_start_edit = can_write && self.editing.is_none();
+        let revision = self.channel_revision;
+        let view = cx.entity().downgrade();
+        let item =
+            |label: &'static str,
+             action: fn(&mut Workspace, u64, &mut Window, &mut Context<Self>)| {
+                let view = view.clone();
+                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    let view = view.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = view.update(cx, |view, cx| {
+                            if revision == view.channel_revision && view.modal.is_none() {
+                                view.close_context_menu(window, cx);
+                                action(view, id, window, cx);
+                            }
+                        });
+                    });
+                })
+            };
+
+        let popup = PopupMenu::build(window, cx, |menu, _, _| {
+            menu.min_w(px(208.0))
+                .when(has_selection, |menu| {
+                    menu.item(item(
+                        tr("Копировать выделенное", "Copy selection"),
+                        |view, _, _, cx| view.copy_selection(cx),
+                    ))
+                })
+                .when(!content.is_empty(), |menu| {
+                    menu.item(
+                        PopupMenuItem::new(tr("Копировать текст", "Copy text")).on_click(
+                            move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
+                            },
+                        ),
+                    )
+                })
+                .item(PopupMenuItem::new(tr("Копировать ID", "Copy ID")).on_click(
+                    move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(id.to_string()));
+                    },
+                ))
+                .item(item(
+                    tr("Профиль автора", "Author profile"),
+                    Self::show_message_author,
+                ))
+                .when(own, |menu| {
+                    menu.separator()
+                        .when(can_edit, |menu| {
+                            menu.item(
+                                item(tr("Редактировать", "Edit"), Self::start_edit)
+                                    .disabled(!can_start_edit),
+                            )
+                        })
+                        .item(
+                            item(tr("Удалить…", "Delete…"), Self::confirm_delete_message)
+                                .disabled(!can_write),
+                        )
+                })
+        });
+
+        self.show_context_menu(MenuKind::Message, popup, position, window, cx);
+    }
+
+    pub(super) fn show_context_menu(
+        &mut self,
+        kind: MenuKind,
+        popup: Entity<PopupMenu>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_context_menu_now(window, cx);
+        let restore_focus = window.focused(cx);
+        popup.focus_handle(cx).focus(window);
+        let view = cx.entity().downgrade();
+        let dismiss = window.subscribe(&popup, cx, move |popup, _: &DismissEvent, window, cx| {
+            let _ = view.update(cx, |view, cx| {
+                if view
+                    .context_menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.popup == popup)
+                {
+                    view.close_context_menu(window, cx);
+                }
+            });
+        });
+        self.context_menu = Some(ContextMenu {
+            kind,
+            position,
+            popup,
+            motion: Motion::new(
+                cx.global::<AppearancePreferences>().options.animate_modals,
+                120,
+                100,
+            ),
+            restore_focus,
+            _dismiss: dismiss,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.context_menu.as_mut() else {
+            return;
+        };
+        if menu.motion.closing() {
+            return;
+        }
+        let animated = cx.global::<AppearancePreferences>().options.animate_modals;
+        let Some(duration) = menu.motion.close(animated) else {
+            self.dismiss_context_menu_now(window, cx);
+            return;
+        };
+        menu.restore_focus(window, cx);
+        let popup_id = menu.popup.entity_id();
+        let timer = cx.background_executor().timer(duration);
+        cx.spawn_in(window, async move |view, cx| {
+            timer.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view
+                    .context_menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.popup.entity_id() == popup_id)
+                {
+                    view.dismiss_context_menu_now(window, cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn dismiss_context_menu_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mut menu) = self.context_menu.take() {
+            menu.restore_focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn context_menu_layer(
+        &self,
+        window: &Window,
+        surface: gpui::EntityId,
+    ) -> Option<AnyElement> {
+        let menu = self.context_menu.as_ref()?;
+        let progress = menu.motion.frame(window, surface);
+        let position = menu.position - gpui::point(px(0.0), px(5.0 * (1.0 - progress)));
+        Some(
+            deferred(
+                anchored()
+                    .position(position)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(
+                        div()
+                            .relative()
+                            .occlude()
+                            .opacity(progress)
+                            .child(menu.popup.clone())
+                            .when(menu.motion.closing(), |body| {
+                                body.child(div().absolute().inset_0().occlude())
+                            }),
+                    ),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
+    fn show_message_author(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(message) = self.message(id) {
+            self.show_profile(message.author_id.clone(), window, cx);
+        }
+    }
+
+    fn start_edit(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.live || self.send_pending || self.editing.is_some() {
+            return;
+        }
+        let Some(message) = self
+            .own_message(id)
+            .filter(|message| message.kind == "text")
+        else {
+            return;
+        };
+        let content = message.content.clone();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(content)
+                .auto_grow(1, 5)
+        });
+        input.focus_handle(cx).focus(window);
+        self.editing = Some(EditingMessage { id, input });
+        self.notice = None;
+        cx.notify();
+    }
+
+    pub(super) fn finish_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.send_pending && self.editing.take().is_some() {
+            self.draft.focus_handle(cx).focus(window);
+            self.notice = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn deleting_message(&self) -> Option<u64> {
+        match self.modal.as_ref()?.content {
+            ModalContent::DeleteMessage(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn confirm_delete_message(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live && !self.send_pending && self.own_message(id).is_some() {
+            self.open_modal(ModalContent::DeleteMessage(id), window, cx);
+        }
+    }
+
+    fn delete_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(id), Some(session)) = (self.deleting_message(), self.session.clone()) else {
+            return;
+        };
+        if !self.live || self.delete_pending {
+            return;
+        }
+        if self.own_message(id).is_none() {
+            self.close_modal(window, cx);
+            return;
+        }
+        self.delete_pending = true;
+        self.delete_error = None;
+        cx.notify();
+
+        let api = self.api.clone();
+        let revision = self.channel_revision;
+        let request = self
+            .runtime
+            .spawn(async move { api.delete_message(&session, id).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = request.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if revision != view.channel_revision {
+                    return;
+                }
+                view.delete_pending = false;
+                match result {
+                    Ok(Ok(())) => {
+                        view.close_modal(window, cx);
+                        if view.editing.as_ref().is_some_and(|edit| edit.id == id) {
+                            view.finish_edit(window, cx);
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        view.delete_error = Some(crate::locale::localized_format!(
+                            "Удаление: {error}",
+                            "Delete: {error}"
+                        ))
+                    }
+                    Err(error) => {
+                        view.delete_error = Some(crate::locale::localized_format!(
+                            "Удаление: {error}",
+                            "Delete: {error}"
+                        ))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn delete_message_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = Theme::global(cx).colors;
+        let pending = self.delete_pending;
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .children(
+                self.delete_error
+                    .iter()
+                    .cloned()
+                    .map(|text| div().text_sm().text_color(colors.danger).child(text)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("cancel-message-delete")
+                            .label(tr("Отмена", "Cancel"))
+                            .disabled(pending)
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.close_modal(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("confirm-message-delete")
+                            .danger()
+                            .label(if pending {
+                                tr("Удаляем…", "Deleting…")
+                            } else {
+                                tr("Удалить", "Delete")
+                            })
+                            .disabled(pending || !self.live)
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.delete_message(window, cx)),
+                            ),
+                    ),
+            )
+    }
+}
+
+fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &App) -> AnyElement {
+    let theme = Theme::global(cx);
+    let colors = theme.colors;
+    let workspace = view.read(cx);
+    let previous = index
+        .checked_sub(1)
+        .and_then(|index| workspace.timeline.items().get(index));
+    let time = message_time(message);
+    let grouped = previous.is_some_and(|previous| {
+        previous.author_id == message.author_id
+            && previous
+                .ts
+                .zip(message.ts)
+                .is_some_and(|(previous, current)| {
+                    current
+                        .checked_sub(previous)
+                        .is_some_and(|gap| gap < GROUP_INTERVAL_MS)
+                })
+            && message_time(previous)
+                .zip(time)
+                .is_some_and(|(previous, current)| previous.date_naive() == current.date_naive())
+    });
+    let name = author_name(workspace, message);
+    let selectable = !message.content.is_empty();
+    let (text, text_layout) = selection::message_text(view, message, cx);
+    let drag_view = view.downgrade();
+    let id = message.id;
+    let author_id = message.author_id.clone();
+    let menu_view = view.downgrade();
+    let row_view = menu_view.clone();
+    let profile_view = menu_view.clone();
+    let active = workspace.editing.as_ref().is_some_and(|edit| edit.id == id);
+    let timestamp = time.map(|time| {
+        let format = if time.date_naive() == Local::now().date_naive() {
+            "%H:%M"
+        } else {
+            "%d.%m.%Y · %H:%M"
+        };
+        time.format(format).to_string()
+    });
+
+    div()
+        .id(("message", id))
+        .group("message-row")
+        .relative()
+        .flex()
+        .items_start()
+        .gap_2()
+        .w_full()
+        .pl_4()
+        .pr(px(54.0))
+        .pt(px(if grouped { 2.0 } else { 10.0 }))
+        .pb(px(3.0))
+        .when(active, |row| row.bg(colors.accent))
+        .hover(|row| row.bg(colors.list_hover))
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            cx.stop_propagation();
+            let _ = row_view.update(cx, |view, cx| {
+                view.open_message_menu(id, event.position, window, cx);
+            });
+        })
+        .when(selectable, |row| {
+            row.on_mouse_move(move |event, _, cx| {
+                let _ = drag_view.update(cx, |view, cx| {
+                    selection::extend_selection(view, id, &text_layout, event, cx)
+                });
+            })
+        })
+        .child(div().w(px(32.0)).flex_shrink_0().when(!grouped, |avatar| {
+            avatar
+                .h(px(32.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(theme.radius)
+                .bg(colors.accent)
+                .text_color(colors.accent_foreground)
+                .text_sm()
+                .child(initial(name))
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .when(!grouped, |body| {
+                    body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new(("message-author", id))
+                                    .link()
+                                    .compact()
+                                    .p_0()
+                                    .min_w(px(0.0))
+                                    .h_auto()
+                                    .child(
+                                        div()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .when_some(
+                                                workspace
+                                                    .author_colors
+                                                    .get(&message.author_id)
+                                                    .copied(),
+                                                |name, color| name.text_color(color),
+                                            )
+                                            .child(name.to_owned()),
+                                    )
+                                    .tooltip(tr("Профиль", "Profile"))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = profile_view.update(cx, |view, cx| {
+                                            view.show_profile(author_id.clone(), window, cx);
+                                        });
+                                    }),
+                            )
+                            .children(timestamp.map(|time| {
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child(time)
+                            })),
+                    )
+                })
+                .when(selectable, |body| body.child(text))
+                .when(message.kind != "text", |body| {
+                    body.child(div().text_sm().text_color(colors.muted_foreground).child(
+                        crate::locale::localized_format!(
+                            "Вложение · {}",
+                            "Attachment · {}",
+                            message.kind
+                        ),
+                    ))
+                })
+                .when(message.edited_at.is_some(), |body| {
+                    body.child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child(tr("изменено", "edited")),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .absolute()
+                .right_4()
+                .top(px(1.0))
+                .invisible()
+                .group_hover("message-row", |style| style.visible())
+                .child(
+                    Button::new(("message-actions", id))
+                        .ghost()
+                        .compact()
+                        .h(px(24.0))
+                        .label("⋯")
+                        .tooltip(tr("Действия", "Actions"))
+                        .on_click(move |_, window, cx| {
+                            let _ = menu_view.update(cx, |view, cx| {
+                                let position = view
+                                    .list
+                                    .bounds_for_item(index)
+                                    .map(|row| gpui::point(row.right() - px(20.0), row.bottom()))
+                                    .unwrap_or_else(|| window.mouse_position());
+                                view.open_message_menu(id, position, window, cx);
+                            });
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
+pub(super) fn author_name<'a>(workspace: &'a Workspace, message: &'a Message) -> &'a str {
+    workspace
+        .session
+        .as_ref()
+        .filter(|session| session.user.id == message.author_id)
+        .map(|session| session.user.label())
+        .or_else(|| {
+            workspace
+                .active_group()?
+                .recipients
+                .iter()
+                .find(|recipient| recipient.id == message.author_id)
+                .map(|recipient| recipient.label())
+        })
+        .or_else(|| {
+            workspace
+                .authors
+                .get(&message.author_id)
+                .map(String::as_str)
+        })
+        .unwrap_or(&message.author_id)
+}
+
+pub(super) fn message_time(message: &Message) -> Option<DateTime<Local>> {
+    let ts = i64::try_from(message.ts?).ok()?;
+    DateTime::from_timestamp_millis(ts).map(|time| time.with_timezone(&Local))
+}

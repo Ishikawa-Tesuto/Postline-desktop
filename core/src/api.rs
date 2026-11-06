@@ -1,0 +1,1129 @@
+use crate::locale::tr;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::{ensure, Context, Result};
+use reqwest::{Client, RequestBuilder};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::Mutex;
+use url::{Host, Url};
+
+use crate::Message;
+
+pub const PAGE_SIZE: usize = 50;
+const DEFAULT_API: &str = "https://lunarus.tesutoidclub.ru";
+
+pub struct Config {
+    api: Url,
+    gateway: Url,
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self> {
+        let api = endpoint(
+            &std::env::var("LUNARUS_API_BASE_URL").unwrap_or_else(|_| DEFAULT_API.into()),
+            "https",
+            "http",
+        )
+        .context("LUNARUS_API_BASE_URL")?;
+        let gateway_base = match std::env::var("LUNARUS_WS_BASE_URL") {
+            Ok(value) => endpoint(&value, "wss", "ws").context("LUNARUS_WS_BASE_URL")?,
+            Err(_) => {
+                let mut url = api.clone();
+                let scheme = if api.scheme() == "https" { "wss" } else { "ws" };
+                url.set_scheme(scheme)
+                    .expect("HTTP and WS are compatible URL schemes");
+                url
+            }
+        };
+        let mut gateway = append(&gateway_base, &["gateway"]);
+        gateway.query_pairs_mut().append_pair("subscribe", "none");
+        Ok(Self { api, gateway })
+    }
+}
+
+fn endpoint(value: &str, secure: &str, insecure: &str) -> Result<Url> {
+    let url = Url::parse(value).context(tr("неверный адрес", "invalid address"))?;
+    let loopback = match url.host() {
+        Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    ensure!(
+        url.host().is_some()
+            && (url.scheme() == secure || (url.scheme() == insecure && loopback))
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "нужен адрес {secure}:// без логина, запроса и фрагмента ({insecure}:// разрешён для localhost)"
+    );
+    Ok(url)
+}
+
+fn append(base: &Url, parts: &[&str]) -> Url {
+    let mut url = base.clone();
+    url.path_segments_mut()
+        .expect("endpoint supports path segments")
+        .pop_if_empty()
+        .extend(parts.iter().copied());
+    url
+}
+
+#[derive(Clone)]
+pub struct Api {
+    client: Client,
+    base: Url,
+    pub(crate) gateway: Url,
+}
+
+#[derive(Clone)]
+pub struct Session {
+    pub user: User,
+    pub details: SessionDetails,
+    refresh_token: Arc<str>,
+    access: Arc<Mutex<AccessToken>>,
+}
+
+struct AccessToken {
+    value: String,
+    renew_at: Instant,
+}
+
+impl Session {
+    pub fn refresh_token(&self) -> &str {
+        &self.refresh_token
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDetails {
+    pub id: String,
+    pub user_agent: Option<String>,
+    pub ip: Option<String>,
+    pub created_at: i64,
+    pub last_used_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct User {
+    pub id: String,
+    pub username: String,
+    pub global_name: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
+impl User {
+    pub fn label(&self) -> &str {
+        self.global_name.as_deref().unwrap_or(&self.username)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Profile {
+    #[serde(alias = "userId")]
+    pub id: Option<String>,
+    pub username: String,
+    #[serde(alias = "displayName")]
+    pub global_name: Option<String>,
+    pub discriminator: Option<String>,
+    pub online: Option<bool>,
+    pub avatar_url: Option<String>,
+    pub banner_url: Option<String>,
+    pub accent_color: Option<String>,
+    pub bio: Option<String>,
+    pub created_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct ProfileReply {
+    user: Profile,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Relationship {
+    pub user_id: String,
+    pub username: String,
+    pub discriminator: String,
+    pub display_name: Option<String>,
+    pub status: String,
+    pub relationship_type: RelationshipType,
+}
+
+impl Relationship {
+    pub fn label(&self) -> &str {
+        self.display_name.as_deref().unwrap_or(&self.username)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelationshipType {
+    Friend,
+    PendingSent,
+    PendingReceived,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectMessage {
+    pub id: String,
+    #[serde(default)]
+    pub is_group: bool,
+    pub owner_id: Option<String>,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub recipients: Vec<Recipient>,
+    pub recipient_id: Option<String>,
+    pub recipient_username: Option<String>,
+    pub recipient_display_name: Option<String>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Recipient {
+    pub id: String,
+    pub username: String,
+    pub display_name: Option<String>,
+}
+
+impl DirectMessage {
+    pub fn channel(&self) -> Channel {
+        let name = self
+            .name
+            .clone()
+            .or_else(|| {
+                (!self.recipients.is_empty()).then(|| {
+                    self.recipients
+                        .iter()
+                        .map(Recipient::label)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+            })
+            .or_else(|| self.recipient_display_name.clone())
+            .or_else(|| self.recipient_username.clone())
+            .unwrap_or_else(|| tr("Переписка", "Conversation").into());
+        Channel {
+            id: self.id.clone(),
+            name,
+            icon: None,
+            topic: None,
+            kind: "text".into(),
+            category_id: None,
+            position: 0,
+            is_private: false,
+        }
+    }
+}
+
+impl Recipient {
+    pub fn label(&self) -> &str {
+        self.display_name.as_deref().unwrap_or(&self.username)
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Server {
+    pub id: String,
+    pub name: String,
+    pub owner_id: Option<String>,
+    pub icon: Option<String>,
+    pub banner_url: Option<String>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ServerAccess {
+    pub manage_server: bool,
+    pub create_invites: bool,
+    pub manage_invites: bool,
+    pub manage_channels: bool,
+    pub manage_roles: bool,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub banner_url: Option<Option<String>>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Channel {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<String>,
+    pub topic: Option<String>,
+    #[serde(rename = "type")]
+    kind: String,
+    pub category_id: Option<String>,
+    #[serde(default)]
+    pub position: i32,
+    #[serde(default)]
+    pub is_private: bool,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Category {
+    pub id: String,
+    pub name: String,
+    pub position: i32,
+}
+
+pub struct ChannelDraft<'a> {
+    pub name: &'a str,
+    pub icon: Option<&'a str>,
+    pub topic: Option<&'a str>,
+    pub category: Option<&'a str>,
+    pub private: bool,
+    pub visible_roles: &'a [String],
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Role {
+    pub id: String,
+    pub name: String,
+    pub color: Option<String>,
+    #[serde(default)]
+    pub position: i32,
+    #[serde(default)]
+    pub is_managed: bool,
+    #[serde(default)]
+    pub permissions: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Role {
+    pub fn has_permission(&self, key: &str) -> bool {
+        self.permissions
+            .get(key)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RolePatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<Option<String>>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub permission_changes: std::collections::BTreeMap<String, bool>,
+}
+
+impl RolePatch {
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none() && self.color.is_none() && self.permission_changes.is_empty()
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelOverwrite {
+    pub target_type: String,
+    pub target_id: String,
+    pub allow: serde_json::Map<String, serde_json::Value>,
+    pub deny: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+pub struct History {
+    pub items: Vec<Message>,
+}
+
+#[derive(Deserialize)]
+struct Items<T> {
+    items: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct Item<T> {
+    item: T,
+}
+
+#[derive(Deserialize)]
+struct Invite {
+    code: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoginReply {
+    user: User,
+    token: String,
+    expires_in: u64,
+    refresh_token: Option<String>,
+    session: SessionDetails,
+}
+
+#[derive(Deserialize)]
+struct SessionsReply {
+    sessions: Vec<SessionDetails>,
+}
+
+impl LoginReply {
+    fn into_session(self, refresh_token: String, requested_at: Instant) -> Session {
+        let renew_at = self.renew_at(requested_at);
+        Session {
+            user: self.user,
+            details: self.session,
+            refresh_token: refresh_token.into(),
+            access: Arc::new(Mutex::new(AccessToken {
+                value: self.token,
+                renew_at,
+            })),
+        }
+    }
+
+    fn renew_at(&self, requested_at: Instant) -> Instant {
+        let early = (self.expires_in / 5).clamp(1, 30);
+        requested_at + Duration::from_secs(self.expires_in.saturating_sub(early).max(1))
+    }
+}
+
+#[derive(Debug)]
+struct ApiError {
+    status: reqwest::StatusCode,
+    code: Option<String>,
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "HTTP {}", self.status.as_u16())?;
+        if let Some(code) = &self.code {
+            write!(formatter, " — {code}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+pub fn is_unauthorized(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ApiError>()
+        .is_some_and(|error| error.status == reqwest::StatusCode::UNAUTHORIZED)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Member {
+    pub user_id: String,
+    pub username: String,
+    pub legacy_role: Option<String>,
+    #[serde(default)]
+    pub role_ids: Vec<String>,
+    pub role_color: Option<String>,
+    display_name: Option<String>,
+    nickname: Option<String>,
+}
+
+impl Member {
+    pub fn label(&self) -> &str {
+        self.display_name
+            .as_deref()
+            .or(self.nickname.as_deref())
+            .unwrap_or(&self.username)
+    }
+}
+
+impl Api {
+    pub fn new(config: Config) -> Result<Self> {
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self {
+            client,
+            base: config.api,
+            gateway: config.gateway,
+        })
+    }
+
+    pub fn credential_key(&self) -> String {
+        let mut base = self.base.clone();
+        let path = format!("{}/", base.path().trim_end_matches('/'));
+        base.set_path(&path);
+        format!("Postline session · {base}")
+    }
+
+    pub async fn login(&self, email: &str, password: &str) -> Result<Session> {
+        let requested_at = Instant::now();
+        let mut reply: LoginReply = response(
+            self.client
+                .post(append(&self.base, &["auth", "login"]))
+                .header(
+                    reqwest::header::USER_AGENT,
+                    format!("Postline Desktop ({})", std::env::consts::OS),
+                )
+                .json(&json!({ "email": email, "password": password })),
+        )
+        .await?;
+        let refresh_token = reply.refresh_token.take().context(tr(
+            "сервер не выдал токен восстановления",
+            "the server did not issue a refresh token",
+        ))?;
+        Ok(reply.into_session(refresh_token, requested_at))
+    }
+
+    async fn refresh(&self, refresh_token: &str) -> Result<LoginReply> {
+        response(
+            self.client
+                .post(append(&self.base, &["auth", "refresh"]))
+                .json(&json!({ "refreshToken": refresh_token })),
+        )
+        .await
+    }
+
+    pub async fn restore_session(&self, refresh_token: String) -> Result<Session> {
+        let requested_at = Instant::now();
+        let reply = self.refresh(&refresh_token).await?;
+        Ok(reply.into_session(refresh_token, requested_at))
+    }
+
+    pub(crate) async fn access_token(&self, session: &Session) -> Result<String> {
+        let mut access = session.access.lock().await;
+        let now = Instant::now();
+        if now >= access.renew_at {
+            let reply = self.refresh(session.refresh_token()).await?;
+            access.renew_at = reply.renew_at(now);
+            access.value = reply.token;
+        }
+        Ok(access.value.clone())
+    }
+
+    pub async fn logout(&self, session: &Session) -> Result<()> {
+        let _: serde_json::Value = response(
+            self.client
+                .post(append(&self.base, &["auth", "logout"]))
+                .json(&json!({ "refreshToken": session.refresh_token() })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn sessions(&self, session: &Session) -> Result<Vec<SessionDetails>> {
+        let reply: SessionsReply = response(self.get(session, &["me", "sessions"]).await?).await?;
+        Ok(reply.sessions)
+    }
+
+    pub async fn revoke_session(&self, session: &Session, id: &str) -> Result<()> {
+        let _: serde_json::Value = response(
+            self.client
+                .delete(append(&self.base, &["me", "sessions", id]))
+                .bearer_auth(self.access_token(session).await?),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn profile(&self, session: &Session, user_id: &str) -> Result<Profile> {
+        let reply: ProfileReply = response(self.get(session, &["users", user_id]).await?).await?;
+        Ok(reply.user)
+    }
+
+    pub async fn friends(&self, session: &Session) -> Result<Vec<Relationship>> {
+        let data: Items<Relationship> =
+            response(self.get(session, &["me", "friends"]).await?).await?;
+        Ok(data.items)
+    }
+
+    pub async fn direct_messages(&self, session: &Session) -> Result<Vec<DirectMessage>> {
+        let data: Items<DirectMessage> = response(self.get(session, &["me", "dms"]).await?).await?;
+        Ok(data.items)
+    }
+
+    pub async fn request_friend(
+        &self,
+        session: &Session,
+        username: &str,
+        tag: &str,
+    ) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Reply {
+            accepted: bool,
+        }
+        let profile: ProfileReply = response(
+            self.get(session, &["users", "by-tag", username, tag])
+                .await?,
+        )
+        .await?;
+        let id = profile.user.id.context(tr(
+            "сервер не вернул ID пользователя",
+            "the server did not return a user ID",
+        ))?;
+        ensure!(
+            id != session.user.id,
+            tr("Нельзя добавить себя.", "You cannot add yourself.")
+        );
+        let reply: Reply = response(
+            self.client
+                .post(append(&self.base, &["me", "friends"]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&json!({ "userId": id })),
+        )
+        .await?;
+        Ok(reply.accepted)
+    }
+
+    pub async fn accept_friend(&self, session: &Session, id: &str) -> Result<()> {
+        let _: serde_json::Value = response(
+            self.client
+                .put(append(&self.base, &["me", "friends", id, "accept"]))
+                .bearer_auth(self.access_token(session).await?),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn remove_friend_request(&self, session: &Session, id: &str) -> Result<()> {
+        let _: serde_json::Value = response(
+            self.client
+                .delete(append(&self.base, &["me", "friends", id]))
+                .bearer_auth(self.access_token(session).await?),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn open_dm(&self, session: &Session, id: &str) -> Result<DirectMessage> {
+        let data: Item<DirectMessage> = response(
+            self.client
+                .post(append(&self.base, &["me", "dms"]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&json!({ "userId": id })),
+        )
+        .await?;
+        Ok(data.item)
+    }
+
+    pub async fn servers(&self, session: &Session) -> Result<Vec<Server>> {
+        let data: Items<Server> = response(self.get(session, &["servers"]).await?).await?;
+        Ok(data.items)
+    }
+
+    pub async fn server_info(&self, session: &Session, id: &str) -> Result<Server> {
+        let reply: Item<Server> = response(self.get(session, &["servers", id]).await?).await?;
+        Ok(reply.item)
+    }
+
+    pub async fn server_access(&self, session: &Session, id: &str) -> Result<ServerAccess> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MemberAccess {
+            effective_permissions: ServerAccess,
+        }
+        let reply: Item<MemberAccess> =
+            response(self.get(session, &["servers", id, "me"]).await?).await?;
+        Ok(reply.item.effective_permissions)
+    }
+
+    pub async fn update_server(
+        &self,
+        session: &Session,
+        id: &str,
+        patch: &ServerPatch,
+    ) -> Result<Server> {
+        let reply: Item<Server> = response(
+            self.client
+                .patch(append(&self.base, &["servers", id]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(patch),
+        )
+        .await?;
+        Ok(reply.item)
+    }
+
+    pub async fn upload_artwork(
+        &self,
+        session: &Session,
+        kind: &str,
+        bytes: Vec<u8>,
+    ) -> Result<String> {
+        let (path, field, result) = match kind {
+            "avatar" => (vec!["me", "avatar"], "avatar", "avatarUrl"),
+            "banner" => (vec!["me", "banner"], "banner", "bannerUrl"),
+            _ => (vec!["upload"], "file", "rel"),
+        };
+        let part = reqwest::multipart::Part::bytes(bytes)
+            .file_name("artwork.png")
+            .mime_str("image/png")?;
+        let reply: serde_json::Value = response(
+            self.client
+                .post(append(&self.base, &path))
+                .bearer_auth(self.access_token(session).await?)
+                .multipart(reqwest::multipart::Form::new().part(field, part)),
+        )
+        .await?;
+        let value = if field == "file" {
+            &reply["media"][result]
+        } else {
+            &reply[result]
+        };
+        let url = value.as_str().context(tr(
+            "сервер не вернул адрес изображения",
+            "the server did not return an image URL",
+        ))?;
+        ensure!(
+            url.starts_with("/uploads/"),
+            tr("неверный адрес изображения", "invalid image URL")
+        );
+        Ok(url.to_owned())
+    }
+
+    pub async fn server_icon(&self, source: &str) -> Result<Vec<u8>> {
+        const MAX_ICON_BYTES: usize = 2 * 1024 * 1024;
+        let url = self.base.join(source.trim())?;
+        ensure!(
+            (url.scheme() == "https" || url.origin() == self.base.origin())
+                && url.username().is_empty()
+                && url.password().is_none(),
+            tr("неподдерживаемый адрес иконки", "unsupported image URL")
+        );
+
+        let mut reply = self.client.get(url).send().await?.error_for_status()?;
+        ensure!(
+            reply.content_length().unwrap_or(0) <= MAX_ICON_BYTES as u64,
+            tr("иконка слишком большая", "the image is too large")
+        );
+        let mut bytes = Vec::new();
+        while let Some(chunk) = reply.chunk().await? {
+            ensure!(
+                bytes.len() + chunk.len() <= MAX_ICON_BYTES,
+                tr("иконка слишком большая", "the image is too large")
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
+    pub async fn create_server(&self, session: &Session, name: &str) -> Result<Server> {
+        let reply: Item<Server> = response(
+            self.client
+                .post(append(&self.base, &["servers"]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&json!({ "name": name })),
+        )
+        .await?;
+        Ok(reply.item)
+    }
+
+    pub async fn join_server(&self, session: &Session, code: &str) -> Result<Server> {
+        let reply: Item<Server> = response(
+            self.client
+                .post(append(&self.base, &["invites", code, "join"]))
+                .bearer_auth(self.access_token(session).await?),
+        )
+        .await?;
+        Ok(reply.item)
+    }
+
+    pub async fn create_invite(&self, session: &Session, server_id: &str) -> Result<String> {
+        let reply: Item<Invite> = response(
+            self.client
+                .post(append(&self.base, &["servers", server_id, "invites"]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&json!({ "maxUses": 1 })),
+        )
+        .await?;
+        Ok(reply.item.code)
+    }
+
+    pub async fn channels(&self, session: &Session, server_id: &str) -> Result<Vec<Channel>> {
+        let data: Items<Channel> = response(
+            self.get(session, &["servers", server_id, "channels"])
+                .await?,
+        )
+        .await?;
+        Ok(data
+            .items
+            .into_iter()
+            .filter(|channel| channel.kind == "text")
+            .collect())
+    }
+
+    pub async fn categories(&self, session: &Session, server_id: &str) -> Result<Vec<Category>> {
+        let reply: Items<Category> = response(
+            self.get(session, &["servers", server_id, "categories"])
+                .await?,
+        )
+        .await?;
+        Ok(reply.items)
+    }
+
+    pub async fn server_roles(&self, session: &Session, server_id: &str) -> Result<Vec<Role>> {
+        let reply: Items<Role> =
+            response(self.get(session, &["servers", server_id, "roles"]).await?).await?;
+        Ok(reply.items)
+    }
+
+    pub async fn channel_overwrites(
+        &self,
+        session: &Session,
+        channel_id: &str,
+    ) -> Result<Vec<ChannelOverwrite>> {
+        let reply: Items<ChannelOverwrite> = response(
+            self.get(session, &["channels", channel_id, "permissions"])
+                .await?,
+        )
+        .await?;
+        Ok(reply.items)
+    }
+
+    pub async fn change_channel_role_permission(
+        &self,
+        session: &Session,
+        channel_id: &str,
+        role_id: &str,
+        permission: &str,
+        state: &str,
+    ) -> Result<()> {
+        self.write_layout(
+            session,
+            reqwest::Method::PUT,
+            &["channels", channel_id, "permissions", "role", role_id],
+            json!({ "rolePermission": permission, "state": state }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_channel_private(
+        &self,
+        session: &Session,
+        id: &str,
+        private: bool,
+    ) -> Result<()> {
+        self.write_layout(
+            session,
+            reqwest::Method::PATCH,
+            &["channels", id],
+            json!({ "isPrivate": private }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn save_channel(
+        &self,
+        session: &Session,
+        server_id: &str,
+        original: Option<&Channel>,
+        draft: ChannelDraft<'_>,
+    ) -> Result<Channel> {
+        let ChannelDraft {
+            name,
+            icon,
+            topic,
+            category,
+            private,
+            visible_roles,
+        } = draft;
+        let (method, path) = match original {
+            Some(channel) => (
+                reqwest::Method::PATCH,
+                vec!["channels", channel.id.as_str()],
+            ),
+            None => (
+                reqwest::Method::POST,
+                vec!["servers", server_id, "channels"],
+            ),
+        };
+        let mut body = json!({ "name": name, "icon": icon, "topic": topic, "categoryId": category, "isPrivate": private });
+        if original.is_none() && private {
+            body["visibleRoleIds"] = json!(visible_roles);
+        }
+        if let Some(original) = original {
+            let fields = body.as_object_mut().unwrap();
+            if original.name == name {
+                fields.remove("name");
+            }
+            if original.category_id.as_deref() == category {
+                fields.remove("categoryId");
+            }
+            if original.is_private == private {
+                fields.remove("isPrivate");
+            }
+            if original.icon.as_deref() == icon {
+                fields.remove("icon");
+            }
+            if original.topic.as_deref() == topic {
+                fields.remove("topic");
+            }
+            if fields.is_empty() {
+                return Ok(original.clone());
+            }
+        }
+        let reply: Item<Channel> =
+            serde_json::from_value(self.write_layout(session, method, &path, body).await?)?;
+        Ok(reply.item)
+    }
+
+    pub async fn move_layout_item(
+        &self,
+        session: &Session,
+        server_id: &str,
+        kind: &str,
+        id: &str,
+        category: Option<&str>,
+        before: Option<&str>,
+    ) -> Result<()> {
+        self.write_layout(
+            session,
+            reqwest::Method::PATCH,
+            &["servers", server_id, "channel-order"],
+            json!({ "kind": kind, "id": id, "categoryId": category, "beforeId": before }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn create_role(
+        &self,
+        session: &Session,
+        server_id: &str,
+        name: &str,
+    ) -> Result<Role> {
+        let result = self
+            .write_layout(
+                session,
+                reqwest::Method::POST,
+                &["servers", server_id, "roles"],
+                json!({ "name": name }),
+            )
+            .await?;
+        Ok(serde_json::from_value(result["role"].clone())?)
+    }
+
+    pub async fn update_role(
+        &self,
+        session: &Session,
+        server: &str,
+        role: &str,
+        patch: &RolePatch,
+    ) -> Result<Role> {
+        let result = self
+            .write_layout(
+                session,
+                reqwest::Method::PATCH,
+                &["servers", server, "roles", role],
+                serde_json::to_value(patch)?,
+            )
+            .await?;
+        Ok(serde_json::from_value(result["role"].clone())?)
+    }
+
+    pub async fn set_member_role(
+        &self,
+        session: &Session,
+        server: &str,
+        member: &str,
+        role: &str,
+        assigned: bool,
+    ) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Reply {
+            role_ids: Vec<String>,
+        }
+        let result = self
+            .write_layout(
+                session,
+                reqwest::Method::PUT,
+                &["servers", server, "members", member, "roles"],
+                json!({ "roleId": role, "assigned": assigned }),
+            )
+            .await?;
+        Ok(serde_json::from_value::<Reply>(result)?.role_ids)
+    }
+
+    pub async fn save_category(
+        &self,
+        session: &Session,
+        server_id: &str,
+        id: Option<&str>,
+        name: &str,
+        position: Option<i32>,
+    ) -> Result<()> {
+        let (method, path) = match id {
+            Some(id) => (reqwest::Method::PATCH, vec!["categories", id]),
+            None => (
+                reqwest::Method::POST,
+                vec!["servers", server_id, "categories"],
+            ),
+        };
+        let mut body = json!({ "name": name });
+        if let Some(position) = position {
+            body["position"] = position.into();
+        }
+        self.write_layout(session, method, &path, body).await?;
+        Ok(())
+    }
+
+    pub async fn delete_layout_item(
+        &self,
+        session: &Session,
+        category: bool,
+        id: &str,
+    ) -> Result<()> {
+        self.write_layout(
+            session,
+            reqwest::Method::DELETE,
+            &[if category { "categories" } else { "channels" }, id],
+            serde_json::Value::Null,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn write_layout(
+        &self,
+        session: &Session,
+        method: reqwest::Method,
+        path: &[&str],
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let request = self
+            .client
+            .request(method, append(&self.base, path))
+            .bearer_auth(self.access_token(session).await?);
+        response(if body.is_null() {
+            request
+        } else {
+            request.json(&body)
+        })
+        .await
+    }
+
+    pub async fn server_members(&self, session: &Session, server_id: &str) -> Result<Vec<Member>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Page {
+            items: Vec<Member>,
+            next_cursor: Option<String>,
+        }
+        let mut members = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let page: Page = response(
+                self.get(session, &["servers", server_id, "members"])
+                    .await?
+                    .query(&[("limit", "500"), ("after", cursor.as_str())]),
+            )
+            .await?;
+            members.extend(page.items);
+            let Some(next) = page.next_cursor else {
+                return Ok(members);
+            };
+            ensure!(
+                !next.is_empty() && next != cursor,
+                tr(
+                    "неверный курсор списка участников",
+                    "invalid member list cursor"
+                )
+            );
+            cursor = next;
+        }
+    }
+
+    pub async fn history(
+        &self,
+        session: &Session,
+        channel_id: &str,
+        before: Option<u64>,
+    ) -> Result<History> {
+        let mut request = self
+            .get(session, &["channels", channel_id, "messages"])
+            .await?
+            .query(&[("limit", PAGE_SIZE)]);
+        if let Some(before) = before {
+            request = request.query(&[("beforeId", before)]);
+        }
+        response(request).await
+    }
+
+    pub async fn send(&self, session: &Session, channel_id: &str, content: &str) -> Result<()> {
+        let _: serde_json::Value = response(
+            self.client
+                .post(append(&self.base, &["channels", channel_id, "messages"]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&json!({ "content": content })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn edit_message(&self, session: &Session, id: u64, content: &str) -> Result<()> {
+        let _: serde_json::Value = response(
+            self.client
+                .patch(append(&self.base, &["messages", &id.to_string()]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&json!({ "content": content })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_message(&self, session: &Session, id: u64) -> Result<()> {
+        let _: serde_json::Value = response(
+            self.client
+                .delete(append(&self.base, &["messages", &id.to_string()]))
+                .bearer_auth(self.access_token(session).await?),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn get(&self, session: &Session, parts: &[&str]) -> Result<RequestBuilder> {
+        Ok(self
+            .client
+            .get(append(&self.base, parts))
+            .bearer_auth(self.access_token(session).await?))
+    }
+}
+
+async fn response<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
+    let reply = request
+        .send()
+        .await
+        .context(tr("сервер недоступен", "server unavailable"))?;
+    let status = reply.status();
+    if !status.is_success() {
+        let payload = reply.json::<serde_json::Value>().await.unwrap_or_default();
+        let code = payload.get("error").and_then(|value| {
+            value
+                .as_str()
+                .or_else(|| value.get("code").and_then(|code| code.as_str()))
+        });
+        return Err(ApiError {
+            status,
+            code: code.map(str::to_owned),
+        }
+        .into());
+    }
+    reply.json().await.context(tr(
+        "неожиданный ответ Lunarus",
+        "unexpected server response",
+    ))
+}
