@@ -1,0 +1,256 @@
+use gpui::prelude::*;
+use gpui::{
+    div, img, px, App, Context, Div, IntoElement, ObjectFit, Pixels, RenderImage, RenderOnce,
+    WeakEntity, Window,
+};
+use gpui_component::Theme;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::OnceCell;
+
+use super::Workspace;
+use crate::server_icons::{decode_icon, initial};
+
+type ImageKey = (String, usize);
+pub(super) type ImageCell = Arc<OnceCell<(Option<Arc<RenderImage>>, Instant)>>;
+
+#[derive(Default)]
+pub(super) struct ImageCache {
+    entries: HashMap<ImageKey, ImageCell>,
+    order: VecDeque<ImageKey>,
+}
+
+impl ImageCache {
+    pub(super) fn cell(
+        &mut self,
+        source: String,
+        decoder: fn(Vec<u8>) -> Option<Arc<RenderImage>>,
+    ) -> ImageCell {
+        let key = (source, decoder as usize);
+        if let Some(cell) = self.entries.get(&key) {
+            let retry = cell.get().is_some_and(|(image, at)| {
+                image.is_none() && at.elapsed() > Duration::from_secs(30)
+            });
+            if !retry {
+                return cell.clone();
+            }
+            self.entries.remove(&key);
+            self.order.retain(|old| old != &key);
+        }
+        let cell = Arc::new(OnceCell::new());
+        self.order.push_back(key.clone());
+        self.entries.insert(key, cell.clone());
+        cell
+    }
+
+    pub(super) fn get(
+        &self,
+        source: &str,
+        decoder: fn(Vec<u8>) -> Option<Arc<RenderImage>>,
+    ) -> Option<Arc<RenderImage>> {
+        self.entries
+            .get(&(source.to_owned(), decoder as usize))?
+            .get()?
+            .0
+            .clone()
+    }
+
+    fn trim(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut removed = Vec::new();
+        while self.order.len() > 384 {
+            let Some(key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(cell) = self.entries.remove(&key) {
+                removed.extend(cell.get().and_then(|(image, _)| image.clone()));
+            }
+        }
+        removed
+    }
+}
+
+pub(super) fn new_cache() -> Arc<Mutex<ImageCache>> {
+    Arc::new(Mutex::new(ImageCache::default()))
+}
+
+pub(super) fn portrait_radius(size: Pixels, cx: &App) -> Pixels {
+    if rounded_portraits(cx) {
+        size / 2.
+    } else {
+        px(0.)
+    }
+}
+
+pub(super) fn rounded_portraits(cx: &App) -> bool {
+    Theme::global(cx).radius > px(0.)
+}
+
+pub(super) fn portrait(name: &str, size: Pixels, image: Option<Arc<RenderImage>>, cx: &App) -> Div {
+    let colors = Theme::global(cx).colors;
+    let radius = portrait_radius(size, cx);
+    div()
+        .size(size)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(radius)
+        .bg(colors.accent)
+        .text_color(colors.accent_foreground)
+        .text_sm()
+        .child(match image {
+            Some(image) => img(image)
+                .size_full()
+                .rounded(radius)
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
+            None => div().child(initial(name)).into_any_element(),
+        })
+}
+
+#[derive(IntoElement)]
+pub(super) struct PersonAvatar {
+    view: WeakEntity<Workspace>,
+    name: String,
+    source: Option<String>,
+    size: Pixels,
+}
+
+impl RenderOnce for PersonAvatar {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let image = self
+            .view
+            .update(cx, |view, cx| {
+                view.prefetch_avatars(self.source.clone(), cx);
+                self.source
+                    .as_deref()
+                    .and_then(|source| view.image_cache.lock().ok()?.get(source, decode_icon))
+            })
+            .ok()
+            .flatten();
+        portrait(&self.name, self.size, image, cx)
+    }
+}
+
+impl Workspace {
+    pub(super) fn person_avatar(
+        &self,
+        name: &str,
+        source: Option<&str>,
+        size: Pixels,
+        view: WeakEntity<Workspace>,
+    ) -> PersonAvatar {
+        PersonAvatar {
+            view,
+            name: name.to_owned(),
+            source: source.map(str::to_owned),
+            size,
+        }
+    }
+
+    pub(super) fn author_avatar_source<'a>(
+        &'a self,
+        user: &str,
+        fallback: Option<&'a str>,
+    ) -> Option<&'a str> {
+        if let Some(session) = self
+            .session
+            .as_ref()
+            .filter(|session| session.user.id == user)
+        {
+            return session.user.avatar_url.as_deref();
+        }
+        match self.author_avatars.get(user) {
+            Some(url) => url.as_deref(),
+            None => fallback,
+        }
+    }
+
+    pub(super) fn prefetch_avatars(
+        &self,
+        sources: impl IntoIterator<Item = String>,
+        cx: &mut Context<Self>,
+    ) {
+        let sources: std::collections::HashSet<_> = sources
+            .into_iter()
+            .filter(|source| !source.is_empty())
+            .collect();
+        let revision = self.account_revision;
+        for source in sources {
+            let should_request = self
+                .image_cache
+                .lock()
+                .map(|cache| {
+                    match cache
+                        .entries
+                        .get(&(source.clone(), decode_icon as *const () as usize))
+                        .and_then(|cell| cell.get())
+                    {
+                        Some((Some(_), _)) => false,
+                        Some((None, at)) => at.elapsed() > Duration::from_secs(30),
+                        None => !cache
+                            .entries
+                            .contains_key(&(source.clone(), decode_icon as *const () as usize)),
+                    }
+                })
+                .unwrap_or(false);
+            if !should_request {
+                continue;
+            }
+            let request = self.request_icon(source.clone());
+            cx.spawn(async move |view, cx| {
+                let _ = request.await;
+                let _ = view.update(cx, |view, cx| {
+                    if revision != view.account_revision {
+                        return;
+                    }
+                    let removed = view
+                        .image_cache
+                        .lock()
+                        .map(|mut cache| cache.trim())
+                        .unwrap_or_default();
+                    for image in removed {
+                        cx.drop_image(image, None);
+                    }
+                    for (index, message) in view.timeline.items().iter().enumerate() {
+                        if view.author_avatar_source(
+                            &message.author_id,
+                            message.author_avatar_url.as_deref(),
+                        ) == Some(&source)
+                        {
+                            view.refresh_message_row(index);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+}
+
+/// The same theme tokens are used by profile and compact friend badges.
+pub(super) fn presence_indicator(online: bool, size: Pixels, cx: &App) -> Div {
+    let style = crate::appearance::presence_style(size, cx);
+    let border = if size >= px(16.) { px(2.) } else { px(1.) };
+    div()
+        .size(size)
+        .rounded(style.radius)
+        .border(border)
+        .border_color(style.border)
+        .bg(if online { style.online } else { style.offline })
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(!online, |badge| {
+            badge.child(
+                div()
+                    .size(size * 0.4)
+                    .rounded(style.radius.min(size * 0.2))
+                    .bg(style.offline_symbol),
+            )
+        })
+}

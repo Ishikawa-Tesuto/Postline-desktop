@@ -13,7 +13,7 @@ use gpui_component::{
     tooltip::Tooltip,
     Disableable, Theme,
 };
-use lunarus_core::Message;
+use postline_core::Message;
 
 use super::{
     modals::ModalContent,
@@ -22,10 +22,7 @@ use super::{
     selection::{self, CopyChatSelection},
     Workspace,
 };
-use crate::{
-    appearance::AppearancePreferences,
-    server_icons::{initial, HISTORY},
-};
+use crate::{appearance::AppearancePreferences, server_icons::HISTORY};
 
 const COMPOSER_CONTEXT: &str = "PostlineComposer";
 const GROUP_INTERVAL_MS: u64 = 5 * 60 * 1000;
@@ -208,10 +205,17 @@ impl Workspace {
                     .into_any_element()
             } else {
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .min_w(px(0.0))
-                    .truncate()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .child(channel.name.clone())
+                    .children(self.conversation_portrait(cx))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(channel.name.clone()),
+                    )
                     .into_any_element()
             })
             .child(
@@ -334,6 +338,9 @@ impl Workspace {
         let theme = Theme::global(cx);
         let colors = theme.colors;
         let editing = self.editing.is_some();
+        let count = self.composer_input().read(cx).value().chars().count();
+        let limit = super::MESSAGE_LIMIT;
+        let over_limit = count > limit;
         let mut key_context = gpui::KeyContext::default();
         key_context.add(COMPOSER_CONTEXT);
         if cx.global::<AppearancePreferences>().options.enter_sends {
@@ -397,11 +404,23 @@ impl Workspace {
                                 } else {
                                     tr("Сохранить", "Save")
                                 })
-                                .disabled(self.send_pending || !self.live)
+                                .disabled(self.send_pending || !self.live || over_limit)
                                 .on_click(cx.listener(|view, _, window, cx| view.send(window, cx))),
                         )
                     }),
             )
+            .when(count >= 1800, |composer| {
+                composer.child(
+                    div()
+                        .text_xs()
+                        .text_color(if over_limit {
+                            colors.danger
+                        } else {
+                            colors.muted_foreground
+                        })
+                        .child(format!("{count} / {limit}")),
+                )
+            })
     }
 
     fn message(&self, id: u64) -> Option<&Message> {
@@ -627,6 +646,15 @@ impl Workspace {
                 .default_value(content)
                 .auto_grow(1, 5)
         });
+        cx.subscribe(
+            &input,
+            |_, _, event: &gpui_component::input::InputEvent, cx| {
+                if matches!(event, gpui_component::input::InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         input.focus_handle(cx).focus(window);
         self.editing = Some(EditingMessage { id, input });
         self.notice = None;
@@ -818,17 +846,18 @@ fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &A
                 });
             })
         })
-        .child(div().w(px(32.0)).flex_shrink_0().when(!grouped, |avatar| {
-            avatar
-                .h(px(32.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(theme.radius)
-                .bg(colors.accent)
-                .text_color(colors.accent_foreground)
-                .text_sm()
-                .child(initial(name))
+        .child(div().w(px(32.)).flex_shrink_0().when(!grouped, |avatar| {
+            avatar.child(
+                workspace.person_avatar(
+                    name,
+                    workspace.author_avatar_source(
+                        &message.author_id,
+                        message.author_avatar_url.as_deref(),
+                    ),
+                    px(32.),
+                    view.downgrade(),
+                ),
+            )
         }))
         .child(
             div()
@@ -926,10 +955,16 @@ fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &A
 
 pub(super) fn author_name<'a>(workspace: &'a Workspace, message: &'a Message) -> &'a str {
     workspace
-        .session
-        .as_ref()
-        .filter(|session| session.user.id == message.author_id)
-        .map(|session| session.user.label())
+        .authors
+        .get(&message.author_id)
+        .map(String::as_str)
+        .or_else(|| {
+            workspace
+                .session
+                .as_ref()
+                .filter(|session| session.user.id == message.author_id)
+                .map(|session| session.user.label())
+        })
         .or_else(|| {
             workspace
                 .active_group()?

@@ -1,8 +1,6 @@
 use crate::locale::tr;
 use std::sync::Arc;
 
-use chrono::{DateTime, Local};
-
 use gpui::prelude::*;
 use gpui::{
     actions, div, img, linear_color_stop, linear_gradient, point, px, rems, rgba, AnyElement, App,
@@ -15,7 +13,7 @@ use gpui_component::{
     input::Input,
     Disableable, Icon, IconName, Selectable, Theme,
 };
-use lunarus_core::Profile;
+use postline_core::Profile;
 
 use super::{
     channel_layout::LayoutDialog,
@@ -28,10 +26,10 @@ use crate::{
     server_icons::{decode_banner, initial},
 };
 
-const MODAL_CONTEXT: &str = "LunarusModal";
+const MODAL_CONTEXT: &str = "PostlineModal";
 
 actions!(
-    lunarus_modal,
+    postline_modal,
     [
         DismissModal,
         ConfirmModal,
@@ -41,6 +39,7 @@ actions!(
 );
 
 pub(crate) fn init(cx: &mut App) {
+    super::profiles::init(cx);
     cx.bind_keys([
         KeyBinding::new("escape", DismissModal, Some(MODAL_CONTEXT)),
         KeyBinding::new("enter", ConfirmModal, Some(MODAL_CONTEXT)),
@@ -67,6 +66,7 @@ pub(super) enum ModalContent {
         card: Entity<ProfileCard>,
         own: bool,
         user_id: String,
+        scope: super::profiles::ProfileScope,
     },
 }
 
@@ -92,15 +92,7 @@ impl SettingsTab {
 }
 
 pub(super) fn settings_nav_button(label: &'static str) -> Button {
-    Button::new(label)
-        .ghost()
-        .h_auto()
-        .min_h(px(32.))
-        .min_w(px(0.))
-        .px_2()
-        .py_1()
-        .justify_start()
-        .child(div().flex_1().min_w(px(0.)).child(label))
+    super::controls::navigation_row(label, label)
 }
 
 pub(super) fn entity_settings(
@@ -148,6 +140,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.close_context_menu(window, cx);
+        self.profile_popover = None;
+        self.profile_editor = None;
         self.discard_artwork_editor(window);
         self.artwork_loading = false;
         self.artwork_error = None;
@@ -184,10 +178,20 @@ impl Workspace {
             }
             return;
         }
+        if self.profile_popover.is_some() {
+            self.close_profile_popover(window, cx);
+            return;
+        }
+        if self.profile_editor.is_some() && !self.profile_busy() && self.artwork.is_none() {
+            self.profile_editor = None;
+            cx.notify();
+            return;
+        }
         if self.server_action_pending
             || self.delete_pending
             || self.server_settings_pending()
             || self.layout_dialog_pending()
+            || self.profile_busy()
         {
             return;
         }
@@ -222,6 +226,8 @@ impl Workspace {
     pub(super) fn dismiss_modal_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(modal) = self.modal.take() {
             self.discard_artwork_editor(window);
+            self.profile_popover = None;
+            self.profile_editor = None;
             self.artwork_loading = false;
             self.artwork_error = None;
             self.server_action = None;
@@ -246,6 +252,7 @@ impl Workspace {
             || self.delete_pending
             || self.server_settings_pending()
             || self.layout_dialog_pending()
+            || self.profile_busy()
         {
             return;
         }
@@ -334,15 +341,20 @@ impl Workspace {
                     145.0,
                     self.delete_message_body(cx).into_any_element(),
                 ),
-                ModalContent::Profile { card, own, user_id } => (
+                ModalContent::Profile {
+                    card,
+                    own,
+                    user_id,
+                    scope,
+                } => (
                     if *own {
                         tr("Мой профиль", "My profile")
                     } else {
                         tr("Профиль", "Profile")
                     },
-                    460.0,
-                    490.0,
-                    self.profile_body(card, *own, user_id, cx)
+                    700.0,
+                    660.0,
+                    self.profile_body(card, *own, user_id, scope, cx)
                         .into_any_element(),
                 ),
             }
@@ -365,7 +377,8 @@ impl Workspace {
         let can_dismiss = !self.server_action_pending
             && !self.delete_pending
             && !self.server_settings_pending()
-            && !self.layout_dialog_pending();
+            && !self.layout_dialog_pending()
+            && !self.profile_busy();
         let focus = modal.focus.clone();
         let (scrim_top, scrim_bottom) = if Theme::global(cx).mode.is_dark() {
             (rgba(0x151019a6), rgba(0x09070ddb))
@@ -374,7 +387,7 @@ impl Workspace {
         };
 
         let layer = div()
-            .id("lunarus-modal-layer")
+            .id("postline-modal-layer")
             .absolute()
             .inset_0()
             .flex()
@@ -608,6 +621,7 @@ impl Workspace {
             .children(SettingsTab::ALL.map(|tab| {
                 settings_nav_button(tab.label())
                     .selected(tab == selected)
+                    .disabled(self.profile_busy())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if let Some(OpenModal {
                             content: ModalContent::Settings(selected),
@@ -632,154 +646,154 @@ impl Workspace {
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(selected.label()),
         );
-        let content =
-            match selected {
-                SettingsTab::Appearance => content
+        let content = match selected {
+            SettingsTab::Appearance => content
+                .child(settings_section(
+                    tr("Язык", "Language"),
+                    colors.muted_foreground,
+                ))
+                .child(super::controls::segmented_control(
+                    "settings-language",
+                    crate::locale::Language::ALL
+                        .map(|language| (language.label(), options.language == language)),
+                    cx,
+                    |index, button| {
+                        let language = crate::locale::Language::ALL[index];
+                        button.on_click(cx.listener(move |view, _, window, cx| {
+                            language.activate();
+                            AppearancePreferences::set_options(cx, |options| {
+                                options.language = language
+                            });
+                            for (input, label) in [
+                                (&view.email, tr("Электронная почта", "Email")),
+                                (&view.password, tr("Пароль", "Password")),
+                                (&view.draft, tr("Написать сообщение", "Write a message")),
+                            ] {
+                                input.update(cx, |input, cx| {
+                                    input.set_placeholder(label, window, cx)
+                                });
+                            }
+                            view.home.update_language(window, cx);
+                            cx.notify();
+                        }))
+                    },
+                ))
+                .child(settings_section(
+                    tr("Тема клиента", "App theme"),
+                    colors.muted_foreground,
+                ))
+                .child(super::controls::segmented_control(
+                    "settings-theme",
+                    ThemeChoice::ALL.map(|choice| (choice.label(), choice == preferences.choice)),
+                    cx,
+                    |index, button| {
+                        let choice = ThemeChoice::ALL[index];
+                        button.on_click(cx.listener(move |_, _, window, cx| {
+                            AppearancePreferences::set(choice, window, cx);
+                            cx.notify();
+                        }))
+                    },
+                ))
+                .child(
+                    settings_toggle(
+                        "modal-motion",
+                        tr("Анимации интерфейса", "Interface animations"),
+                        options.animate_modals,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        AppearancePreferences::set_options(cx, |updated| {
+                            updated.animate_modals = !options.animate_modals
+                        });
+                        cx.notify();
+                    })),
+                ),
+            SettingsTab::Chat => content
+                .child(settings_section(
+                    tr("Ввод", "Input"),
+                    colors.muted_foreground,
+                ))
+                .child(
+                    settings_toggle(
+                        "enter-sends",
+                        tr("Отправлять по Enter", "Send on Enter"),
+                        options.enter_sends,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        AppearancePreferences::set_options(cx, |updated| {
+                            updated.enter_sends = !options.enter_sends
+                        });
+                        cx.notify();
+                    })),
+                )
+                .child(div().text_sm().text_color(colors.muted_foreground).child(
+                    if options.enter_sends {
+                        tr("Shift+Enter — новая строка", "Shift+Enter for a new line")
+                    } else {
+                        tr("Ctrl+Enter — отправить", "Ctrl+Enter to send")
+                    },
+                )),
+            SettingsTab::Security => content.child(self.security_body(cx)),
+            SettingsTab::Account => {
+                let Some(session) = &self.session else {
+                    return entity_settings(Some(tabs), content, cx).into_any_element();
+                };
+                let user_id = session.user.id.clone();
+                content
                     .child(settings_section(
-                        tr("Язык", "Language"),
-                        colors.muted_foreground,
-                    ))
-                    .child(div().flex().flex_wrap().gap_2().children(
-                        crate::locale::Language::ALL.map(|language| {
-                            Button::new(language.key())
-                                .label(language.label())
-                                .selected(options.language == language)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    language.activate();
-                                    AppearancePreferences::set_options(cx, |options| {
-                                        options.language = language
-                                    });
-                                    for (input, label) in [
-                                        (&view.email, tr("Электронная почта", "Email")),
-                                        (&view.password, tr("Пароль", "Password")),
-                                        (&view.draft, tr("Написать сообщение", "Write a message")),
-                                    ] {
-                                        input.update(cx, |input, cx| {
-                                            input.set_placeholder(label, window, cx)
-                                        });
-                                    }
-                                    view.home.update_language(window, cx);
-                                    cx.notify();
-                                }))
-                        }),
-                    ))
-                    .child(settings_section(
-                        tr("Тема клиента", "App theme"),
+                        tr("Текущий аккаунт", "Current account"),
                         colors.muted_foreground,
                     ))
                     .child(
                         div()
                             .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(session.user.label().to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(colors.muted_foreground)
+                                    .child(format!("@{}", session.user.username)),
+                            ),
+                    )
+                    .children(self.security.logout_error.as_ref().map(|error| {
+                        div()
+                            .text_sm()
+                            .text_color(colors.danger)
+                            .child(error.clone())
+                    }))
+                    .child(
+                        div()
+                            .flex()
                             .flex_wrap()
                             .gap_2()
-                            .children(ThemeChoice::ALL.map(|choice| {
-                                Button::new(choice.label())
-                                    .label(choice.label())
-                                    .selected(choice == preferences.choice)
-                                    .on_click(cx.listener(move |_, _, window, cx| {
-                                        AppearancePreferences::set(choice, window, cx);
-                                        cx.notify();
-                                    }))
-                            })),
-                    )
-                    .child(
-                        settings_toggle(
-                            "modal-motion",
-                            tr("Анимации интерфейса", "Interface animations"),
-                            options.animate_modals,
-                            cx,
-                        )
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            AppearancePreferences::set_options(cx, |updated| {
-                                updated.animate_modals = !options.animate_modals
-                            });
-                            cx.notify();
-                        })),
-                    ),
-                SettingsTab::Chat => content
-                    .child(settings_section(
-                        tr("Ввод", "Input"),
-                        colors.muted_foreground,
-                    ))
-                    .child(
-                        settings_toggle(
-                            "enter-sends",
-                            tr("Отправлять по Enter", "Send on Enter"),
-                            options.enter_sends,
-                            cx,
-                        )
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            AppearancePreferences::set_options(cx, |updated| {
-                                updated.enter_sends = !options.enter_sends
-                            });
-                            cx.notify();
-                        })),
-                    )
-                    .child(div().text_sm().text_color(colors.muted_foreground).child(
-                        if options.enter_sends {
-                            tr("Shift+Enter — новая строка", "Shift+Enter for a new line")
-                        } else {
-                            tr("Ctrl+Enter — отправить", "Ctrl+Enter to send")
-                        },
-                    )),
-                SettingsTab::Security => content.child(self.security_body(cx)),
-                SettingsTab::Account => {
-                    let Some(session) = &self.session else {
-                        return entity_settings(Some(tabs), content, cx).into_any_element();
-                    };
-                    let user_id = session.user.id.clone();
-                    content
-                        .child(settings_section(
-                            tr("Текущий аккаунт", "Current account"),
-                            colors.muted_foreground,
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(session.user.label().to_owned()),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(colors.muted_foreground)
-                                        .child(format!("@{}", session.user.username)),
-                                ),
-                        )
-                        .children(self.security.logout_error.as_ref().map(|error| {
-                            div()
-                                .text_sm()
-                                .text_color(colors.danger)
-                                .child(error.clone())
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(
-                                    Button::new("account-profile")
-                                        .label(tr("Открыть профиль", "Open profile"))
-                                        .on_click(cx.listener(move |view, _, window, cx| {
-                                            view.show_profile(user_id.clone(), window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("account-logout")
-                                        .danger()
-                                        .label(tr("Выйти из аккаунта", "Sign out"))
-                                        .disabled(self.security.logout_pending)
-                                        .on_click(cx.listener(|view, _, window, cx| {
+                            .child(
+                                Button::new("account-profile")
+                                    .label(tr("Открыть профиль", "Open profile"))
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.show_profile(user_id.clone(), window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("account-logout")
+                                    .danger()
+                                    .label(tr("Выйти из аккаунта", "Sign out"))
+                                    .disabled(self.security.logout_pending)
+                                    .on_click(
+                                        cx.listener(|view, _, window, cx| {
                                             view.sign_out(window, cx)
-                                        })),
-                                ),
-                        )
-                }
-            };
+                                        }),
+                                    ),
+                            ),
+                    )
+            }
+        };
 
         entity_settings(
             Some(tabs),
@@ -803,63 +817,168 @@ impl Workspace {
         card: &Entity<ProfileCard>,
         own: bool,
         user_id: &str,
+        scope: &super::profiles::ProfileScope,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let user_id = user_id.to_owned();
         let colors = Theme::global(cx).colors;
+        let user_id = user_id.to_owned();
+        let editing = self.profile_editor.is_some();
         div()
             .flex()
-            .flex_col()
+            .flex_wrap()
+            .items_start()
             .gap_4()
-            .when(own, |body| {
-                use super::artwork::ArtworkTarget;
-                body.child(
-                    div().flex().flex_wrap().gap_2().children(
-                        [
-                            (
-                                "choose-avatar",
-                                tr("Выбрать аватар", "Choose avatar"),
-                                ArtworkTarget::Avatar,
-                            ),
-                            (
-                                "choose-profile-banner",
-                                tr("Выбрать баннер", "Choose banner"),
-                                ArtworkTarget::ProfileBanner,
-                            ),
-                        ]
-                        .map(|(id, label, target)| {
-                            Button::new(id)
-                                .label(label)
-                                .disabled(self.artwork_loading)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.choose_artwork(target, window, cx)
-                                }))
-                        }),
+            .child(
+                div()
+                    .w(px(super::profiles::PROFILE_WIDTH))
+                    .max_w_full()
+                    .min_w(px(0.))
+                    .bg(colors.sidebar)
+                    .pb_4()
+                    .child(div().relative().child(card.clone()).when(
+                        own && !scope.selected,
+                        |identity| {
+                            identity
+                                .child(
+                                    div().absolute().top_2().right_2().child(
+                                        super::controls::icon_action(
+                                            "choose-profile-banner",
+                                            tr("Изменить баннер", "Change banner"),
+                                            crate::server_icons::IMAGE,
+                                        )
+                                        .bg(colors.background)
+                                        .disabled(self.artwork_loading || self.profile_busy())
+                                        .on_click(
+                                            cx.listener(|view, _, window, cx| {
+                                                view.choose_artwork(
+                                                    super::artwork::ArtworkTarget::ProfileBanner,
+                                                    window,
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
+                                    ),
+                                )
+                                .child(
+                                    div().absolute().left(px(72.)).top(px(132.)).child(
+                                        super::controls::icon_action(
+                                            "choose-avatar",
+                                            tr("Изменить аватар", "Change avatar"),
+                                            crate::server_icons::IMAGE,
+                                        )
+                                        .bg(colors.background)
+                                        .disabled(self.artwork_loading || self.profile_busy())
+                                        .on_click(
+                                            cx.listener(|view, _, window, cx| {
+                                                view.choose_artwork(
+                                                    super::artwork::ArtworkTarget::Avatar,
+                                                    window,
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
+                                    ),
+                                )
+                        },
+                    ))
+                    .child(
+                        div()
+                            .px_4()
+                            .pt_3()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .when_some(
+                                scope.server.as_ref().filter(|_| scope.selected),
+                                |body, (_, name)| {
+                                    body.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(colors.muted_foreground)
+                                            .child(name.clone()),
+                                    )
+                                },
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(own && !editing, |row| {
+                                        row.child(
+                                            super::controls::icon_action(
+                                                "open-profile-editor",
+                                                tr("Изменить профиль", "Edit profile"),
+                                                crate::server_icons::EDIT,
+                                            )
+                                            .on_click(
+                                                cx.listener(|view, _, window, cx| {
+                                                    view.open_profile_editor(window, cx)
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .when(!own, |row| {
+                                        row.child(
+                                            super::controls::icon_action(
+                                                "profile-message",
+                                                tr("Написать", "Message"),
+                                                crate::server_icons::CHAT,
+                                            )
+                                            .disabled(self.social_busy())
+                                            .on_click(
+                                                cx.listener(move |view, _, window, cx| {
+                                                    view.open_direct_message(
+                                                        user_id.clone(),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .child(
+                                        super::controls::icon_action(
+                                            "profile-more",
+                                            tr("Ещё", "More"),
+                                            crate::server_icons::MORE,
+                                        )
+                                        .disabled(editing)
+                                        .on_click(
+                                            cx.listener(
+                                                |view, event: &gpui::ClickEvent, window, cx| {
+                                                    view.open_profile_popover(
+                                                        false,
+                                                        super::controls::menu_position(event),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                },
+                                            ),
+                                        ),
+                                    ),
+                            )
+                            .child(if editing {
+                                self.profile_editor_body(cx)
+                            } else {
+                                self.profile_details(card, scope, cx)
+                            }),
                     ),
-                )
-            })
-            .child(card.clone())
-            .when(!own, |body| {
-                body.children(self.social_error().map(|message| {
-                    div()
-                        .text_sm()
-                        .text_color(colors.danger)
-                        .child(message.to_owned())
-                }))
-            })
-            .when(!own, |body| {
-                body.child(
-                    div().flex().items_start().child(
-                        Button::new("profile-message")
-                            .primary()
-                            .label(tr("Написать", "Message"))
-                            .disabled(self.social_busy())
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.open_direct_message(user_id.clone(), window, cx);
-                            })),
-                    ),
-                )
-            })
+            )
+            // Reserved for activity and RPC. No personal description belongs here.
+            .child(
+                div()
+                    .id("profile-activity")
+                    .flex_1()
+                    .min_w(px(180.))
+                    .min_h(px(260.)),
+            )
+            .children(self.social_error().map(|error| {
+                div()
+                    .text_sm()
+                    .text_color(colors.danger)
+                    .child(error.to_owned())
+            }))
     }
 
     pub(super) fn show_profile(
@@ -872,6 +991,7 @@ impl Workspace {
             || self.delete_pending
             || self.server_settings_pending()
             || self.layout_dialog_pending()
+            || self.profile_busy()
         {
             return;
         }
@@ -888,28 +1008,47 @@ impl Workspace {
                 .unwrap_or_else(|| user_id.clone())
         };
         self.clear_social_feedback();
-        let avatar = own.then(|| self.account_avatar.clone()).flatten();
-        let card = cx.new(|_| ProfileCard {
-            name: fallback,
-            result: None,
-            avatar,
-            banner: None,
+        let card = match self.profile_cards.get(&user_id) {
+            Some(card) => card.clone(),
+            None => {
+                if self.profile_cards.len() >= 64 {
+                    self.profile_cards.clear();
+                }
+                let card = cx.new(|_| ProfileCard::new(fallback));
+                self.profile_cards.insert(user_id.clone(), card.clone());
+                card
+            }
+        };
+        let generation = card.update(cx, |card, cx| {
+            card.name_override = None;
+            card.generation += 1;
+            cx.notify();
+            card.generation
         });
+        let server = self
+            .server
+            .as_ref()
+            .map(|server| (server.id.clone(), server.name.clone()));
         self.open_modal(
             ModalContent::Profile {
                 card: card.clone(),
                 own,
                 user_id: user_id.clone(),
+                scope: super::profiles::ProfileScope::new(server),
             },
             window,
             cx,
         );
 
+        if self.server.is_some() {
+            self.select_profile_scope(true, cx);
+        }
         let api = self.api.clone();
         let request = self
             .runtime
             .spawn(async move { api.profile(&session, &user_id).await });
         let card = card.downgrade();
+        let revision = self.account_revision;
         cx.spawn(async move |view, cx| {
             let result = match request.await {
                 Ok(Ok(profile)) => Ok(profile),
@@ -917,6 +1056,19 @@ impl Workspace {
                 Err(error) => Err(error.to_string()),
             };
             let requests = view.update(cx, |view, cx| {
+                if revision != view.account_revision {
+                    return None;
+                }
+                if result.is_err() {
+                    let _ = card.update(cx, |card, cx| {
+                        if card.generation == generation && card.result.is_none() {
+                            card.result = Some(result);
+                            cx.notify();
+                        }
+                    });
+                    cx.notify();
+                    return None;
+                }
                 let profile = result.as_ref().ok();
                 let avatar = profile
                     .and_then(|profile| profile.avatar_url.as_ref())
@@ -926,8 +1078,12 @@ impl Workspace {
                     .map(|url| view.request_image(url.clone(), decode_banner));
                 if card
                     .update(cx, |card, cx| {
-                        card.result = Some(result);
-                        cx.notify();
+                        if card.generation == generation {
+                            if result.is_ok() || card.result.is_none() {
+                                card.result = Some(result);
+                            }
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -941,11 +1097,11 @@ impl Workspace {
             };
             let (avatar, banner) = futures_images(avatar, banner).await;
             let _ = card.update(cx, |card, cx| {
-                if avatar.is_some() {
+                if card.generation == generation {
                     card.avatar = avatar;
+                    card.banner = banner;
+                    cx.notify();
                 }
-                card.banner = banner;
-                cx.notify();
             });
         })
         .detach();
@@ -954,7 +1110,7 @@ impl Workspace {
 
 type ImageRequest = tokio::task::JoinHandle<Option<Arc<RenderImage>>>;
 
-async fn futures_images(
+pub(super) async fn futures_images(
     avatar: Option<ImageRequest>,
     banner: Option<ImageRequest>,
 ) -> (Option<Arc<RenderImage>>, Option<Arc<RenderImage>>) {
@@ -964,13 +1120,55 @@ async fn futures_images(
 
 pub(super) struct ProfileCard {
     name: String,
-    result: Option<Result<Profile, String>>,
+    pub(super) result: Option<Result<Profile, String>>,
+    pub(super) name_override: Option<String>,
+    pub(super) generation: usize,
     avatar: Option<Arc<RenderImage>>,
     banner: Option<Arc<RenderImage>>,
 }
 
 impl ProfileCard {
-    fn tag(&self) -> Option<String> {
+    pub(super) fn set_artwork(
+        &mut self,
+        avatar: bool,
+        image: Arc<RenderImage>,
+        cx: &mut Context<Self>,
+    ) {
+        self.generation += 1;
+        if avatar {
+            self.avatar = Some(image);
+        } else {
+            self.banner = Some(image);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn new(name: String) -> Self {
+        Self {
+            name,
+            result: None,
+            avatar: None,
+            banner: None,
+            name_override: None,
+            generation: 0,
+        }
+    }
+
+    pub(super) fn set_images(
+        &mut self,
+        avatar: Option<Arc<RenderImage>>,
+        banner: Option<Arc<RenderImage>>,
+        generation: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.generation == generation {
+            self.avatar = avatar;
+            self.banner = banner;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn tag(&self) -> Option<String> {
         let profile = self.result.as_ref()?.as_ref().ok()?;
         let tag = profile.discriminator.as_ref()?;
         Some(format!("{}#{tag}", profile.username))
@@ -985,6 +1183,7 @@ impl Render for ProfileCard {
         let name = profile.map_or(self.name.as_str(), |profile| {
             profile.global_name.as_deref().unwrap_or(&profile.username)
         });
+        let name = self.name_override.as_deref().unwrap_or(name);
         let tag = self.tag();
         let username = profile
             .filter(|_| tag.is_none())
@@ -999,10 +1198,16 @@ impl Render for ProfileCard {
         let portrait = match &self.avatar {
             Some(image) => img(image.clone())
                 .size_full()
+                .rounded(if super::people::rounded_portraits(cx) {
+                    px(44.)
+                } else {
+                    px(0.)
+                })
                 .object_fit(ObjectFit::Cover)
                 .into_any_element(),
             None => div()
                 .size_full()
+                .rounded(super::people::portrait_radius(px(96.), cx))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1019,31 +1224,57 @@ impl Render for ProfileCard {
             .child(
                 div()
                     .relative()
-                    .h(rems(11.25))
-                    .child(div().h(rems(10.0)).overflow_hidden().bg(accent).children(
-                        self.banner.iter().map(|image| {
-                            img(image.clone()).size_full().object_fit(ObjectFit::Cover)
-                        }),
-                    ))
+                    .h(px(168.))
+                    .child(
+                        div()
+                            .h(px(super::profiles::PROFILE_BANNER_HEIGHT))
+                            .overflow_hidden()
+                            .bg(accent)
+                            .children(self.banner.iter().map(|image| {
+                                img(image.clone()).size_full().object_fit(ObjectFit::Cover)
+                            })),
+                    )
                     .child(
                         div()
                             .absolute()
                             .left_3()
                             .bottom_0()
-                            .size(rems(3.75))
+                            .size(px(96.))
+                            .rounded(if super::people::rounded_portraits(cx) {
+                                px(48.)
+                            } else {
+                                px(0.)
+                            })
                             .p_1()
                             .bg(colors.background)
-                            .child(portrait),
+                            .child(portrait)
+                            .children(profile.and_then(|profile| profile.online).map(|online| {
+                                super::people::presence_indicator(online, px(20.), cx)
+                                    .id("profile-presence")
+                                    .absolute()
+                                    .left(px(8.))
+                                    .bottom(px(8.))
+                                    .tooltip(move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(if online {
+                                            tr("В сети", "Online")
+                                        } else {
+                                            tr("Не в сети", "Offline")
+                                        })
+                                        .build(window, cx)
+                                    })
+                            })),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
+                    .px_4()
                     .gap_1()
                     .child(
                         div()
                             .text_xl()
+                            .truncate()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(name.to_owned()),
                     )
@@ -1061,7 +1292,15 @@ impl Render for ProfileCard {
                                         .compact()
                                         .p_0()
                                         .h_auto()
-                                        .label(tag.clone())
+                                        .max_w_full()
+                                        .min_w(px(0.))
+                                        .flex_col()
+                                        .map(|mut button| {
+                                            button.style().align_items =
+                                                Some(gpui::AlignItems::Stretch);
+                                            button
+                                        })
+                                        .child(div().min_w(px(0.)).truncate().child(tag.clone()))
                                         .tooltip(tr("Копировать тег", "Copy tag"))
                                         .on_click(move |_, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1070,59 +1309,8 @@ impl Render for ProfileCard {
                                         }),
                                 )
                             })
-                            .children(username.map(|username| div().child(username)))
-                            .children(profile.and_then(|profile| profile.online).map(|online| {
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(div().size(rems(0.4)).rounded_full().bg(if online {
-                                        colors.success
-                                    } else {
-                                        colors.muted_foreground
-                                    }))
-                                    .child(if online {
-                                        tr("В сети", "Online")
-                                    } else {
-                                        tr("Не в сети", "Offline")
-                                    })
-                            })),
+                            .children(username.map(|username| div().child(username))),
                     ),
-            )
-            .children(
-                profile
-                    .and_then(|profile| profile.bio.as_ref())
-                    .filter(|bio| !bio.trim().is_empty())
-                    .map(|bio| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(colors.border)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(colors.muted_foreground)
-                                    .child(tr("О себе", "About me")),
-                            )
-                            .child(div().text_sm().child(bio.clone()))
-                    }),
-            )
-            .children(
-                profile
-                    .and_then(|profile| profile.created_at)
-                    .and_then(DateTime::from_timestamp_millis)
-                    .map(|created_at| {
-                        div().text_xs().text_color(colors.muted_foreground).child(
-                            crate::locale::localized_format!(
-                                "В Postline с {}",
-                                "On Postline since {}",
-                                created_at.with_timezone(&Local).format("%d.%m.%Y")
-                            ),
-                        )
-                    }),
             )
             .children(match &self.result {
                 None => Some(
@@ -1141,37 +1329,7 @@ impl Render for ProfileCard {
 }
 
 fn settings_toggle(id: &'static str, label: &'static str, checked: bool, cx: &App) -> Button {
-    let colors = Theme::global(cx).colors;
-    Button::new(id).w_full().child(
-        div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(label)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(if checked {
-                        colors.accent_foreground
-                    } else {
-                        colors.muted_foreground
-                    })
-                    .bg(if checked {
-                        colors.accent
-                    } else {
-                        colors.secondary
-                    })
-                    .px_2()
-                    .py_1()
-                    .child(if checked {
-                        tr("Вкл.", "On")
-                    } else {
-                        tr("Выкл.", "Off")
-                    }),
-            ),
-    )
+    super::controls::switch_row(id, label, checked, cx)
 }
 
 fn settings_section(title: &'static str, color: gpui::Hsla) -> impl IntoElement {

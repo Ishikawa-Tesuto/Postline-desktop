@@ -8,7 +8,7 @@ use gpui_component::{
     input::{Enter, Input, InputState},
     Disableable, Selectable, Theme,
 };
-use lunarus_core::{DirectMessage, Relationship, RelationshipType};
+use postline_core::{DirectMessage, Relationship, RelationshipType};
 
 use super::{
     motion,
@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     appearance::{AppearancePreferences, Panel},
-    server_icons::{action_icon, initial, CHAT, CHECK, CLOSE, PEOPLE, SEARCH},
+    server_icons::{action_icon, CHAT, CHECK, CLOSE, PEOPLE, SEARCH},
 };
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -146,7 +146,9 @@ impl Workspace {
                 match result {
                     Ok((friends, dms)) => {
                         match friends {
-                            Ok(friends) => view.home.friends = friends,
+                            Ok(friends) => {
+                                view.home.friends = friends;
+                            }
                             Err(error) => {
                                 view.home.load_error = Some(crate::locale::localized_format!(
                                     "Друзья: {error}",
@@ -155,7 +157,21 @@ impl Workspace {
                             }
                         }
                         match dms {
-                            Ok(dms) => view.home.dms = dms,
+                            Ok(dms) => {
+                                view.home.dms = dms;
+                                if view.server.is_none() {
+                                    let dm = view
+                                        .channel
+                                        .as_ref()
+                                        .and_then(|channel| {
+                                            view.home.dms.iter().find(|dm| dm.id == channel.id)
+                                        })
+                                        .cloned();
+                                    if let Some(dm) = dm {
+                                        view.sync_conversation_people(&dm);
+                                    }
+                                }
+                            }
                             Err(error) => {
                                 view.home.load_error.get_or_insert_with(|| {
                                     crate::locale::localized_format!(
@@ -350,23 +366,60 @@ impl Workspace {
             .find(|dm| dm.is_group && dm.id == channel.id)
     }
 
+    fn sync_conversation_people(&mut self, dm: &DirectMessage) {
+        let mut names = std::collections::HashMap::new();
+        let mut avatars = std::collections::HashMap::new();
+        for user in &dm.recipients {
+            names.insert(user.id.clone(), user.label().to_owned());
+            avatars.insert(user.id.clone(), user.avatar_url.clone());
+        }
+        if let Some(id) = &dm.recipient_id {
+            if let Some(name) = dm
+                .recipient_display_name
+                .as_ref()
+                .or(dm.recipient_username.as_ref())
+            {
+                names.insert(id.clone(), name.clone());
+            }
+            avatars.insert(id.clone(), dm.recipient_avatar_url.clone());
+        }
+        if self.authors != names || self.author_avatars != avatars {
+            self.authors = names;
+            self.author_avatars = avatars;
+            for index in 0..self.timeline.items().len() {
+                self.refresh_message_row(index);
+            }
+        }
+        self.author_colors.clear();
+    }
+
+    pub(super) fn conversation_portrait(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<super::people::PersonAvatar> {
+        let channel = self.channel.as_ref()?;
+        let dm = self
+            .home
+            .dms
+            .iter()
+            .find(|dm| dm.id == channel.id && !dm.is_group)?;
+        Some(
+            self.person_avatar(
+                &channel.name,
+                dm.recipient_avatar_url
+                    .as_deref()
+                    .or_else(|| dm.recipients.first()?.avatar_url.as_deref()),
+                px(25.),
+                cx.weak_entity(),
+            ),
+        )
+    }
+
     fn select_dm(&mut self, dm: DirectMessage, window: &mut Window, cx: &mut Context<Self>) {
         if self.server.is_some() {
             self.clear_server(window, cx);
         }
-        self.authors.clear();
-        self.author_colors.clear();
-        for user in &dm.recipients {
-            self.authors.insert(user.id.clone(), user.label().into());
-        }
-        if let (Some(id), Some(name)) = (
-            &dm.recipient_id,
-            dm.recipient_display_name
-                .as_ref()
-                .or(dm.recipient_username.as_ref()),
-        ) {
-            self.authors.insert(id.clone(), name.clone());
-        }
+        self.sync_conversation_people(&dm);
         self.select_channel(dm.channel(), window, cx);
     }
 
@@ -453,7 +506,17 @@ impl Workspace {
                             .items_center()
                             .gap_2()
                             .min_w(px(0.0))
-                            .child(home_avatar(&channel.name, false, cx))
+                            .child(home_avatar(
+                                &channel.name,
+                                false,
+                                self.person_avatar(
+                                    &channel.name,
+                                    dm.recipient_avatar_url.as_deref().filter(|_| !dm.is_group),
+                                    px(30.),
+                                    cx.weak_entity(),
+                                ),
+                                cx,
+                            ))
                             .child(div().truncate().child(channel.name));
                         navigation(format!("dm-{}", dm.id), label, selected, cx).on_click(
                             cx.listener(move |view, _, window, cx| {
@@ -477,6 +540,12 @@ impl Workspace {
                                     .child(home_avatar(
                                         friend.label(),
                                         friend.status == "online",
+                                        self.person_avatar(
+                                            friend.label(),
+                                            friend.avatar_url.as_deref(),
+                                            px(30.),
+                                            cx.weak_entity(),
+                                        ),
                                         cx,
                                     ))
                                     .child(div().truncate().child(friend.label().to_owned())),
@@ -571,9 +640,7 @@ impl Workspace {
                 ]
                 .into_iter()
                 .map(|(destination, label)| {
-                    Button::new(label)
-                        .compact()
-                        .label(label)
+                    super::controls::labelled_action(label, label)
                         .selected(tab == destination)
                         .map(|button| {
                             if destination == Tab::Add {
@@ -793,7 +860,17 @@ impl Workspace {
                     .items_center()
                     .min_w(px(0.0))
                     .gap_3()
-                    .child(home_avatar(friend.label(), friend.status == "online", cx))
+                    .child(home_avatar(
+                        friend.label(),
+                        friend.status == "online",
+                        self.person_avatar(
+                            friend.label(),
+                            friend.avatar_url.as_deref(),
+                            px(30.),
+                            cx.weak_entity(),
+                        ),
+                        cx,
+                    ))
                     .child(
                         div()
                             .min_w(px(0.0))
@@ -905,31 +982,22 @@ fn matches_friend(friend: &Relationship, search: &str) -> bool {
             .contains(search)
 }
 
-fn home_avatar(name: &str, online: bool, cx: &App) -> gpui::Div {
-    let colors = Theme::global(cx).colors;
+fn home_avatar(
+    _name: &str,
+    online: bool,
+    avatar: super::people::PersonAvatar,
+    cx: &App,
+) -> gpui::Div {
     div()
+        .size(px(30.))
         .relative()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(30.0))
-        .flex_shrink_0()
-        .rounded_full()
-        .bg(colors.accent)
-        .text_color(colors.accent_foreground)
-        .text_sm()
-        .child(initial(name))
+        .child(avatar)
         .when(online, |avatar| {
             avatar.child(
-                div()
+                super::people::presence_indicator(true, px(9.), cx)
                     .absolute()
                     .bottom_0()
-                    .right_0()
-                    .size(px(9.0))
-                    .rounded_full()
-                    .bg(colors.success)
-                    .border_1()
-                    .border_color(colors.background),
+                    .right_0(),
             )
         })
 }

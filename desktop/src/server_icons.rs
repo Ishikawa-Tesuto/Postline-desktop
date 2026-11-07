@@ -46,6 +46,12 @@ fn decode_image(bytes: Vec<u8>, width: u32, height: u32) -> Option<Arc<RenderIma
     Some(Arc::new(RenderImage::new(vec![Frame::new(pixels)])))
 }
 
+pub(crate) const FLIP: &str = "rail/flip.svg";
+pub(crate) const ROTATE_RIGHT: &str = "rail/rotate-right.svg";
+pub(crate) const ROTATE_LEFT: &str = "rail/rotate-left.svg";
+pub(crate) const IMAGE: &str = "rail/image.svg";
+pub(crate) const MORE: &str = "rail/more.svg";
+pub(crate) const EDIT: &str = "rail/edit.svg";
 pub(crate) const ADD: &str = "rail/add.svg";
 pub(crate) const JOIN: &str = "rail/join.svg";
 pub(crate) const COPY: &str = "rail/copy.svg";
@@ -73,6 +79,12 @@ pub(crate) struct RailAssets;
 impl AssetSource for RailAssets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         let asset = match path {
+            MORE => include_bytes!("rail/more.svg").as_slice(),
+            EDIT => include_bytes!("rail/edit.svg").as_slice(),
+            IMAGE => include_bytes!("rail/image.svg").as_slice(),
+            ROTATE_LEFT => include_bytes!("rail/rotate-left.svg").as_slice(),
+            ROTATE_RIGHT => include_bytes!("rail/rotate-right.svg").as_slice(),
+            FLIP => include_bytes!("rail/flip.svg").as_slice(),
             ADD => include_bytes!("rail/add.svg").as_slice(),
             JOIN => include_bytes!("rail/join.svg").as_slice(),
             COPY => include_bytes!("rail/copy.svg").as_slice(),
@@ -94,8 +106,26 @@ impl AssetSource for RailAssets {
 
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
         Ok([
-            ADD, JOIN, COPY, SETTINGS, MAIL, PEOPLE, HISTORY, SEARCH, CHAT, CHECK, CLOSE, CROWN,
-            MONITOR, MOBILE,
+            ADD,
+            JOIN,
+            COPY,
+            SETTINGS,
+            MAIL,
+            PEOPLE,
+            HISTORY,
+            SEARCH,
+            CHAT,
+            CHECK,
+            CLOSE,
+            CROWN,
+            MONITOR,
+            MOBILE,
+            EDIT,
+            MORE,
+            IMAGE,
+            ROTATE_LEFT,
+            ROTATE_RIGHT,
+            FLIP,
         ]
         .into_iter()
         .filter(|asset| asset.starts_with(path))

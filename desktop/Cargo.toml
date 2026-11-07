@@ -1,5 +1,5 @@
 [package]
-name = "lunarus-desktop"
+name = "postline-desktop"
 version.workspace = true
 edition.workspace = true
 
@@ -10,7 +10,9 @@ dirs = "5"
 gpui = "=0.2.2"
 gpui-component = "=0.5.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
-lunarus-core = { path = "../core" }
+postline-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 unicode-segmentation = "1"

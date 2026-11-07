@@ -14,7 +14,7 @@ use url::{Host, Url};
 use crate::Message;
 
 pub const PAGE_SIZE: usize = 50;
-const DEFAULT_API: &str = "https://lunarus.tesutoidclub.ru";
+const DEFAULT_API: &str = "http://127.0.0.1:8080";
 
 pub struct Config {
     api: Url,
@@ -24,13 +24,13 @@ pub struct Config {
 impl Config {
     pub fn from_env() -> Result<Self> {
         let api = endpoint(
-            &std::env::var("LUNARUS_API_BASE_URL").unwrap_or_else(|_| DEFAULT_API.into()),
+            &std::env::var("POSTLINE_API_BASE_URL").unwrap_or_else(|_| DEFAULT_API.into()),
             "https",
             "http",
         )
-        .context("LUNARUS_API_BASE_URL")?;
-        let gateway_base = match std::env::var("LUNARUS_WS_BASE_URL") {
-            Ok(value) => endpoint(&value, "wss", "ws").context("LUNARUS_WS_BASE_URL")?,
+        .context("POSTLINE_API_BASE_URL")?;
+        let gateway_base = match std::env::var("POSTLINE_WS_BASE_URL") {
+            Ok(value) => endpoint(&value, "wss", "ws").context("POSTLINE_WS_BASE_URL")?,
             Err(_) => {
                 let mut url = api.clone();
                 let scheme = if api.scheme() == "https" { "wss" } else { "ws" };
@@ -126,7 +126,7 @@ impl User {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
     #[serde(alias = "userId")]
@@ -157,6 +157,7 @@ pub struct Relationship {
     pub display_name: Option<String>,
     pub status: String,
     pub relationship_type: RelationshipType,
+    pub avatar_url: Option<String>,
 }
 
 impl Relationship {
@@ -188,11 +189,13 @@ pub struct DirectMessage {
     pub recipient_id: Option<String>,
     pub recipient_username: Option<String>,
     pub recipient_display_name: Option<String>,
+    pub recipient_avatar_url: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Recipient {
+    pub avatar_url: Option<String>,
     pub id: String,
     pub username: String,
     pub display_name: Option<String>,
@@ -307,6 +310,7 @@ pub struct Role {
     pub position: i32,
     #[serde(default)]
     pub is_managed: bool,
+    pub can_assign: Option<bool>,
     #[serde(default)]
     pub permissions: serde_json::Map<String, serde_json::Value>,
 }
@@ -434,17 +438,29 @@ pub struct Member {
     #[serde(default)]
     pub role_ids: Vec<String>,
     pub role_color: Option<String>,
+    pub avatar_url: Option<String>,
     display_name: Option<String>,
     nickname: Option<String>,
 }
 
 impl Member {
     pub fn label(&self) -> &str {
-        self.display_name
+        self.nickname
             .as_deref()
-            .or(self.nickname.as_deref())
+            .or(self.display_name.as_deref())
             .unwrap_or(&self.username)
     }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProfile {
+    pub nickname: Option<String>,
+    pub bio: Option<String>,
+    pub joined_at: i64,
+    #[serde(default)]
+    pub role_ids: Vec<String>,
+    pub legacy_role: Option<String>,
 }
 
 impl Api {
@@ -541,6 +557,55 @@ impl Api {
     pub async fn profile(&self, session: &Session, user_id: &str) -> Result<Profile> {
         let reply: ProfileReply = response(self.get(session, &["users", user_id]).await?).await?;
         Ok(reply.user)
+    }
+
+    pub async fn update_profile(
+        &self,
+        session: &Session,
+        name: &str,
+        bio: &str,
+    ) -> Result<Profile> {
+        let result = self
+            .write_layout(
+                session,
+                reqwest::Method::PATCH,
+                &["me", "profile"],
+                json!({ "displayName": name, "bio": bio }),
+            )
+            .await?;
+        Ok(serde_json::from_value(result["profile"].clone())?)
+    }
+
+    pub async fn server_profile(
+        &self,
+        session: &Session,
+        server: &str,
+        user: &str,
+    ) -> Result<ServerProfile> {
+        let reply: Item<ServerProfile> = response(
+            self.get(session, &["servers", server, "members", user, "profile"])
+                .await?,
+        )
+        .await?;
+        Ok(reply.item)
+    }
+
+    pub async fn update_server_profile(
+        &self,
+        session: &Session,
+        server: &str,
+        nickname: &str,
+        bio: &str,
+    ) -> Result<ServerProfile> {
+        let result = self
+            .write_layout(
+                session,
+                reqwest::Method::PATCH,
+                &["servers", server, "members", &session.user.id, "profile"],
+                json!({ "nickname": nickname, "bio": bio }),
+            )
+            .await?;
+        Ok(serde_json::from_value::<Item<ServerProfile>>(result)?.item)
     }
 
     pub async fn friends(&self, session: &Session) -> Result<Vec<Relationship>> {
@@ -1123,7 +1188,7 @@ async fn response<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
         .into());
     }
     reply.json().await.context(tr(
-        "неожиданный ответ Lunarus",
+        "неожиданный ответ Postline",
         "unexpected server response",
     ))
 }

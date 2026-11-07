@@ -3265,7 +3265,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "lunarus-core"
+name = "postline-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -3279,7 +3279,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "lunarus-desktop"
+name = "postline-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -3288,7 +3288,9 @@ dependencies = [
  "gpui",
  "gpui-component",
  "image",
- "lunarus-core",
+ "postline-core",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "unicode-segmentation",

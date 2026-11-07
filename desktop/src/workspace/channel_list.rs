@@ -5,7 +5,7 @@ use gpui_component::{
     menu::{PopupMenu, PopupMenuItem},
     Theme,
 };
-use lunarus_core::{Category, Channel};
+use postline_core::{Category, Channel};
 
 use super::{
     channel_layout::LayoutAction,

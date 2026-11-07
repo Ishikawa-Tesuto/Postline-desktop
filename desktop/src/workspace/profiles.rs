@@ -1,0 +1,765 @@
+pub(super) const PROFILE_WIDTH: f32 = 300.;
+pub(super) const PROFILE_BANNER_HEIGHT: f32 = PROFILE_WIDTH * 240. / 600.;
+
+mod menu;
+pub(in crate::workspace) use menu::{init, ProfilePopover};
+
+use super::{
+    artwork::ArtworkTarget,
+    modals::{ModalContent, ProfileCard},
+    render::parse_role_color,
+    Workspace,
+};
+use crate::locale::tr;
+use chrono::{DateTime, Local};
+use gpui::prelude::*;
+use gpui::{div, px, Context, Div, Entity, SharedString, Window};
+use gpui_component::{
+    button::ButtonVariants,
+    input::{Input, InputState},
+    Disableable, Theme,
+};
+use postline_core::{Profile, Role, ServerProfile};
+
+pub(super) struct ProfileScope {
+    pub(super) server: Option<(String, String)>,
+    pub(super) selected: bool,
+    member: Option<ServerProfile>,
+    roles: Vec<Role>,
+    loading: bool,
+    changing: bool,
+    error: Option<String>,
+}
+
+impl ProfileScope {
+    pub(super) fn new(server: Option<(String, String)>) -> Self {
+        Self {
+            server,
+            selected: false,
+            member: None,
+            roles: Vec::new(),
+            loading: false,
+            changing: false,
+            error: None,
+        }
+    }
+}
+
+pub(super) struct ProfileEditor {
+    server: Option<(String, String)>,
+    selected: bool,
+    fields: [ProfileFields; 2],
+    loading: bool,
+    pub(super) saving: bool,
+    error: Option<String>,
+    saved: bool,
+}
+
+struct ProfileFields {
+    name: Entity<InputState>,
+    bio: Entity<InputState>,
+    ready: bool,
+}
+
+impl ProfileFields {
+    fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let name = cx.new(|cx| InputState::new(window, cx));
+        let bio = cx.new(|cx| InputState::new(window, cx).auto_grow(2, 5));
+        for input in [&name, &bio] {
+            cx.subscribe(
+                input,
+                |view, _, event: &gpui_component::input::InputEvent, cx| {
+                    if matches!(event, gpui_component::input::InputEvent::Change) {
+                        if let Some(editor) = view.profile_editor.as_mut() {
+                            editor.saved = false;
+                            editor.error = None;
+                            cx.notify();
+                        }
+                    }
+                },
+            )
+            .detach();
+        }
+        Self {
+            name,
+            bio,
+            ready: false,
+        }
+    }
+    fn set(&mut self, name: &str, bio: &str, window: &mut Window, cx: &mut Context<Workspace>) {
+        self.name
+            .update(cx, |input, cx| input.set_value(name.to_owned(), window, cx));
+        self.bio
+            .update(cx, |input, cx| input.set_value(bio.to_owned(), window, cx));
+        self.ready = true;
+    }
+}
+
+enum EditResult {
+    Global(Profile),
+    Server(ServerProfile),
+}
+
+impl Workspace {
+    pub(super) fn profile_busy(&self) -> bool {
+        self.profile_editor
+            .as_ref()
+            .is_some_and(|editor| editor.saving)
+    }
+
+    pub(super) fn open_profile_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ModalContent::Profile {
+            own: true, scope, ..
+        }) = self.modal.as_ref().map(|m| &m.content)
+        else {
+            return;
+        };
+        let server = scope.server.clone();
+        let selected = scope.selected;
+        if self.profile_editor.is_some() {
+            return;
+        }
+        self.profile_editor = Some(ProfileEditor {
+            server,
+            selected,
+            fields: [
+                ProfileFields::new(window, cx),
+                ProfileFields::new(window, cx),
+            ],
+            loading: false,
+            saving: false,
+            error: None,
+            saved: false,
+        });
+        self.edit_profile(selected, false, window, cx);
+    }
+
+    fn edit_profile(
+        &mut self,
+        selected: bool,
+        save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(session), Some(editor)) = (self.session.clone(), self.profile_editor.as_mut())
+        else {
+            return;
+        };
+        if editor.loading || editor.saving || (selected && editor.server.is_none()) {
+            return;
+        }
+        editor.selected = selected;
+        editor.error = None;
+        editor.saved = false;
+        let fields = &editor.fields[usize::from(selected)];
+        if fields.ready != save {
+            cx.notify();
+            return;
+        }
+        let name = fields.name.read(cx).value().trim().to_owned();
+        let bio = fields.bio.read(cx).value().trim().to_owned();
+        // Global fields retain the limits of the existing profile API.
+        let count = |value: &str| {
+            if selected {
+                value.chars().count()
+            } else {
+                value.encode_utf16().count()
+            }
+        };
+        if save && (count(&name) > 64 || count(&bio) > 190 || (!selected && count(&name) == 1)) {
+            editor.error = Some(tr("Имя — до 64 символов, описание — до 190. Глобальное имя — от двух символов или пустое.",
+                "Name up to 64 characters, bio up to 190. A global name needs two characters or can be empty.").into());
+            cx.notify();
+            return;
+        }
+        editor.loading = !save;
+        editor.saving = save;
+        let server = editor.server.clone().filter(|_| selected);
+        let user = session.user.id.clone();
+        let sequence = self.modal_sequence;
+        let api = self.api.clone();
+        let task = self.runtime.spawn(async move {
+            match (server, save) {
+                (Some((id, _)), true) => api
+                    .update_server_profile(&session, &id, &name, &bio)
+                    .await
+                    .map(EditResult::Server),
+                (Some((id, _)), false) => api
+                    .server_profile(&session, &id, &session.user.id)
+                    .await
+                    .map(EditResult::Server),
+                (None, true) => api
+                    .update_profile(&session, &name, &bio)
+                    .await
+                    .map(EditResult::Global),
+                (None, false) => api
+                    .profile(&session, &session.user.id)
+                    .await
+                    .map(EditResult::Global),
+            }
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result);
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.modal_sequence != sequence {
+                    return;
+                }
+                let Some(editor) = view.profile_editor.as_mut() else {
+                    return;
+                };
+                editor.loading = false;
+                editor.saving = false;
+                editor.saved = save && result.is_ok();
+                match result {
+                    Ok(EditResult::Global(data)) => {
+                        if !save {
+                            editor.fields[0].set(
+                                data.global_name.as_deref().unwrap_or(""),
+                                data.bio.as_deref().unwrap_or(""),
+                                window,
+                                cx,
+                            );
+                        }
+                        if let Some(session) = view.session.as_mut() {
+                            session.user.global_name = data.global_name.clone();
+                            session.user.avatar_url = data.avatar_url.clone();
+                        }
+                        view.remember_profile(&user, data, cx);
+                    }
+                    Ok(EditResult::Server(data)) => {
+                        if let Some(ModalContent::Profile { scope, card, .. }) =
+                            view.modal.as_mut().map(|m| &mut m.content)
+                        {
+                            card.update(cx, |card, cx| {
+                                card.name_override =
+                                    data.nickname.clone().filter(|_| scope.selected);
+                                cx.notify();
+                            });
+                            scope.member = Some(data.clone());
+                        }
+                        if !save {
+                            editor.fields[1].set(
+                                data.nickname.as_deref().unwrap_or(""),
+                                data.bio.as_deref().unwrap_or(""),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        editor.error = Some(crate::locale::localized_format!(
+                            "Профиль · {error}",
+                            "Profile · {error}"
+                        ))
+                    }
+                }
+                if save {
+                    view.refresh_server_members(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn remember_profile(
+        &mut self,
+        user: &str,
+        profile: Profile,
+        cx: &mut Context<Self>,
+    ) {
+        let fallback = profile
+            .global_name
+            .as_deref()
+            .unwrap_or(&profile.username)
+            .to_owned();
+        let card = if let Some(card) = self.profile_cards.get(user) {
+            card.clone()
+        } else {
+            if self.profile_cards.len() >= 64 {
+                self.profile_cards.clear();
+            }
+            let card = cx.new(|_| ProfileCard::new(fallback));
+            self.profile_cards.insert(user.to_owned(), card.clone());
+            card
+        };
+        let avatar = profile
+            .avatar_url
+            .as_ref()
+            .map(|url| self.request_icon(url.clone()));
+        let banner = profile
+            .banner_url
+            .as_ref()
+            .map(|url| self.request_image(url.clone(), crate::server_icons::decode_banner));
+        let generation = card.update(cx, |card, cx| {
+            card.generation += 1;
+            card.result = Some(Ok(profile));
+            cx.notify();
+            card.generation
+        });
+        let card = card.downgrade();
+        cx.spawn(async move |_, cx| {
+            let (avatar, banner) = super::modals::futures_images(avatar, banner).await;
+            let _ = card.update(cx, |card, cx| {
+                card.set_images(avatar, banner, generation, cx)
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn profile_editor_body(&self, cx: &mut Context<Self>) -> Div {
+        let Some(editor) = &self.profile_editor else {
+            return div();
+        };
+        let colors = Theme::global(cx).colors;
+        let fields = &editor.fields[usize::from(editor.selected)];
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when(editor.loading, |body| {
+                body.child(tr("Загрузка…", "Loading…"))
+            })
+            .when(fields.ready, |body| {
+                body.child(div().text_sm().child(if editor.selected {
+                    tr("Ник на сервере", "Server nickname")
+                } else {
+                    tr("Отображаемое имя", "Display name")
+                }))
+                .child(Input::new(&fields.name).disabled(editor.saving))
+                .child(div().text_sm().child(tr("О себе", "About me")))
+                .child(Input::new(&fields.bio).disabled(editor.saving))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            super::controls::labelled_action(
+                                "save-profile",
+                                tr("Сохранить", "Save"),
+                            )
+                            .primary()
+                            .disabled(editor.saving)
+                            .on_click(cx.listener(
+                                |view, _, window, cx| {
+                                    let selected = view
+                                        .profile_editor
+                                        .as_ref()
+                                        .is_some_and(|editor| editor.selected);
+                                    view.edit_profile(selected, true, window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            super::controls::labelled_action(
+                                "cancel-profile-edit",
+                                if editor.saved {
+                                    tr("Готово", "Done")
+                                } else {
+                                    tr("Отмена", "Cancel")
+                                },
+                            )
+                            .ghost()
+                            .disabled(editor.saving)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.profile_editor = None;
+                                cx.notify();
+                            })),
+                        ),
+                )
+            })
+            .when(editor.saved, |body| {
+                body.child(
+                    div()
+                        .text_sm()
+                        .text_color(colors.success)
+                        .child(tr("Сохранено", "Saved")),
+                )
+            })
+            .children(editor.error.as_ref().map(|error| {
+                div()
+                    .text_sm()
+                    .text_color(colors.danger)
+                    .child(error.clone())
+            }))
+    }
+
+    pub(super) fn record_profile_artwork(
+        &mut self,
+        target: ArtworkTarget,
+        url: String,
+        image: std::sync::Arc<gpui::RenderImage>,
+        cx: &mut Context<Self>,
+    ) {
+        let avatar = matches!(target, ArtworkTarget::Avatar);
+        let decoder = if avatar {
+            crate::server_icons::decode_icon
+        } else {
+            crate::server_icons::decode_banner
+        };
+        if let Ok(mut cache) = self.image_cache.lock() {
+            let _ = cache
+                .cell(url.clone(), decoder)
+                .set((Some(image.clone()), std::time::Instant::now()));
+        }
+        if let Some(session) = &mut self.session {
+            if avatar {
+                session.user.avatar_url = Some(url.clone());
+                self.account_avatar = Some(image.clone());
+            }
+            if let Some(card) = self.profile_cards.get(&session.user.id) {
+                card.update(cx, |card, cx| {
+                    if let Some(Ok(profile)) = card.result.as_mut() {
+                        if avatar {
+                            profile.avatar_url = Some(url);
+                        } else {
+                            profile.banner_url = Some(url);
+                        }
+                    }
+                    card.set_artwork(avatar, image, cx);
+                });
+            }
+        }
+        for index in 0..self.timeline.items().len() {
+            self.refresh_message_row(index);
+        }
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn select_profile_scope(
+        &mut self,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ModalContent::Profile {
+            card,
+            user_id,
+            scope,
+            ..
+        }) = self.modal.as_mut().map(|modal| &mut modal.content)
+        else {
+            return;
+        };
+        scope.selected = selected;
+        let name = scope
+            .member
+            .as_ref()
+            .filter(|_| selected)
+            .and_then(|member| member.nickname.clone());
+        card.update(cx, |card, cx| {
+            card.name_override = name;
+            cx.notify();
+        });
+        cx.notify();
+        if !selected || scope.member.is_some() || scope.loading {
+            return;
+        }
+        let (Some((server, _)), Some(session)) = (scope.server.clone(), self.session.clone())
+        else {
+            return;
+        };
+        scope.loading = true;
+        scope.error = None;
+        let user = user_id.clone();
+        let sequence = self.modal_sequence;
+        let api = self.api.clone();
+        let task = self.runtime.spawn(async move {
+            let (member, roles) = tokio::try_join!(
+                api.server_profile(&session, &server, &user),
+                api.server_roles(&session, &server)
+            )?;
+            Ok::<_, anyhow::Error>((member, roles))
+        });
+        cx.spawn(async move |view, cx| {
+            let result = task
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result);
+            let _ = view.update(cx, |view, cx| {
+                let Some(ModalContent::Profile { card, scope, .. }) = view
+                    .modal
+                    .as_mut()
+                    .filter(|modal| modal.sequence == sequence)
+                    .map(|modal| &mut modal.content)
+                else {
+                    return;
+                };
+                scope.loading = false;
+                match result {
+                    Ok((member, roles)) => {
+                        let name = member.nickname.clone().filter(|_| scope.selected);
+                        card.update(cx, |card, cx| {
+                            card.name_override = name;
+                            cx.notify();
+                        });
+                        scope.member = Some(member);
+                        scope.roles = roles;
+                    }
+                    Err(error) => {
+                        scope.error = Some(crate::locale::localized_format!(
+                            "Профиль · {error}",
+                            "Profile · {error}"
+                        ))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn profile_details(
+        &self,
+        card: &Entity<ProfileCard>,
+        scope: &ProfileScope,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let colors = Theme::global(cx).colors;
+        let data = card.read(cx);
+        let profile = data.result.as_ref().and_then(|result| result.as_ref().ok());
+        let body = div().flex().flex_col().gap_3();
+        if !scope.selected {
+            return body
+                .child(section(
+                    tr("О себе", "About me"),
+                    profile.and_then(|profile| profile.bio.as_deref()),
+                    cx,
+                ))
+                .children(
+                    profile
+                        .and_then(|profile| profile.created_at)
+                        .and_then(|time| date_line(time, false, cx)),
+                );
+        }
+        let body = body
+            .when(scope.loading, |body| {
+                body.child(tr("Загрузка…", "Loading…"))
+            })
+            .children(scope.error.as_ref().map(|error| {
+                div()
+                    .text_sm()
+                    .text_color(colors.danger)
+                    .child(error.clone())
+            }));
+        let Some(member) = &scope.member else {
+            return body;
+        };
+        body.child(section(
+            tr("О себе на сервере", "Server bio"),
+            member
+                .bio
+                .as_deref()
+                .or_else(|| profile.and_then(|profile| profile.bio.as_deref())),
+            cx,
+        ))
+        .children(date_line(member.joined_at, true, cx))
+        .child(self.profile_role_list(scope, member, cx))
+    }
+
+    fn profile_role_list(
+        &self,
+        scope: &ProfileScope,
+        member: &ServerProfile,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let colors = Theme::global(cx).colors;
+        let (server, _) = scope.server.as_ref().expect("server profile context");
+        let everyone = format!("r_{server}_member");
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .child(tr("Роли", "Roles")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .children(
+                        scope
+                            .roles
+                            .iter()
+                            .filter(|role| role.id != everyone && has_role(member, role, server))
+                            .map(|role| {
+                                div()
+                                    .max_w_full()
+                                    .bg(colors.sidebar)
+                                    .px_2()
+                                    .py_1()
+                                    .child(role_badge(role, cx))
+                            }),
+                    )
+                    .when(self.can_assign_profile_roles(scope), |row| {
+                        row.child(
+                            super::controls::icon_action(
+                                "manage-profile-roles",
+                                tr("Добавить роль", "Add role"),
+                                crate::server_icons::ADD,
+                            )
+                            .on_click(cx.listener(
+                                |view, event: &gpui::ClickEvent, window, cx| {
+                                    view.open_profile_popover(
+                                        true,
+                                        super::controls::menu_position(event),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                    }),
+            )
+    }
+
+    fn can_assign_profile_roles(&self, scope: &ProfileScope) -> bool {
+        scope.selected
+            && self
+                .server
+                .as_ref()
+                .zip(scope.server.as_ref())
+                .is_some_and(|(active, (server, _))| active.id == *server)
+            && (self.can_manage_server() || self.server_access.manage_roles)
+    }
+
+    fn change_profile_role(&mut self, role: String, assigned: bool, cx: &mut Context<Self>) {
+        let Some(ModalContent::Profile { user_id, scope, .. }) =
+            self.modal.as_mut().map(|modal| &mut modal.content)
+        else {
+            return;
+        };
+        if scope.changing {
+            return;
+        }
+        let (Some((server, _)), Some(session)) = (scope.server.clone(), self.session.clone())
+        else {
+            return;
+        };
+        let user = user_id.clone();
+        scope.changing = true;
+        scope.error = None;
+        let api = self.api.clone();
+        let sequence = self.modal_sequence;
+        let id = server.clone();
+        let task = self.runtime.spawn(async move {
+            api.set_member_role(&session, &id, &user, &role, assigned)
+                .await
+        });
+        cx.spawn(async move |view, cx| {
+            let result = task
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result);
+            let _ = view.update(cx, |view, cx| {
+                if let Some(ModalContent::Profile { scope, .. }) = view
+                    .modal
+                    .as_mut()
+                    .filter(|modal| modal.sequence == sequence)
+                    .map(|modal| &mut modal.content)
+                {
+                    scope.changing = false;
+                    match result {
+                        Ok(ref roles) => {
+                            if let Some(member) = &mut scope.member {
+                                member.role_ids = roles.clone();
+                            }
+                        }
+                        Err(ref error) => {
+                            scope.error = Some(crate::locale::localized_format!(
+                                "Роль · {error}",
+                                "Role · {error}"
+                            ))
+                        }
+                    }
+                }
+                if result.is_ok()
+                    && view
+                        .server
+                        .as_ref()
+                        .is_some_and(|active| active.id == server)
+                {
+                    view.refresh_server_members(cx);
+                    view.refresh_server_info(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+fn section(label: &'static str, body: Option<&str>, cx: &gpui::App) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .text_xs()
+                .text_color(Theme::global(cx).colors.muted_foreground)
+                .child(label),
+        )
+        .child(
+            div().text_sm().child(
+                body.unwrap_or(tr("Описание пока пустое", "No bio yet"))
+                    .to_owned(),
+            ),
+        )
+}
+
+fn date_line(time: i64, server: bool, cx: &gpui::App) -> Option<Div> {
+    let time = DateTime::from_timestamp_millis(time)?.with_timezone(&Local);
+    let date = time.format("%d.%m.%Y");
+    Some(
+        div()
+            .text_xs()
+            .text_color(Theme::global(cx).colors.muted_foreground)
+            .child(if server {
+                crate::locale::localized_format!("На сервере с {date}", "Joined server on {date}")
+            } else {
+                crate::locale::localized_format!("В Postline с {date}", "On Postline since {date}")
+            }),
+    )
+}
+
+fn has_role(member: &ServerProfile, role: &Role, server: &str) -> bool {
+    member.role_ids.contains(&role.id)
+        || member.legacy_role.as_ref().is_some_and(|legacy| {
+            matches!(legacy.as_str(), "admin" | "moderator")
+                && role.id == format!("r_{}_{}", server, legacy)
+        })
+}
+
+fn role_badge(role: &Role, cx: &gpui::App) -> Div {
+    let colors = Theme::global(cx).colors;
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .min_w(px(0.))
+        .child(
+            div().size(px(8.)).flex_shrink_0().rounded_full().bg(role
+                .color
+                .as_deref()
+                .and_then(parse_role_color)
+                .unwrap_or(colors.muted_foreground)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_sm()
+                .child(role.name.clone()),
+        )
+}

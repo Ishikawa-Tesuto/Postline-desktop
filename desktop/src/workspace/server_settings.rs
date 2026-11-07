@@ -15,7 +15,7 @@ use gpui_component::{
     menu::{PopupMenu, PopupMenuItem},
     Disableable, Selectable, Theme,
 };
-use lunarus_core::{Member, Role, Server, ServerPatch};
+use postline_core::{Member, Role, Server, ServerPatch};
 
 use super::{artwork::ArtworkTarget, chat::MenuKind, modals::ModalContent, Workspace};
 use crate::{
@@ -206,6 +206,7 @@ impl Workspace {
             |image| {
                 img(image.clone())
                     .size(px(22.0))
+                    .rounded(super::people::portrait_radius(px(22.), cx))
                     .object_fit(ObjectFit::Cover)
                     .into_any_element()
             },
@@ -656,55 +657,33 @@ impl Workspace {
                     .child(Input::new(&settings.name).disabled(pending)),
             )
             .child(
-                div().flex().flex_wrap().gap_2().children(
-                    [
-                        (
-                            "choose-server-icon",
-                            tr("Выбрать иконку", "Choose icon"),
-                            ArtworkTarget::ServerIcon,
-                        ),
-                        (
-                            "choose-server-banner",
-                            tr("Выбрать баннер", "Choose banner"),
-                            ArtworkTarget::ServerBanner,
-                        ),
-                    ]
-                    .map(|(id, label, target)| {
-                        Button::new(id)
-                            .label(label)
-                            .disabled(pending || self.artwork_loading)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.choose_artwork(target, window, cx)
-                            }))
-                    }),
-                ),
-            )
-            .child(
                 div()
                     .flex()
                     .justify_end()
                     .gap_2()
                     .flex_wrap()
                     .child(
-                        Button::new("cancel-server-settings")
-                            .label(tr("Отмена", "Cancel"))
-                            .disabled(pending)
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.close_modal(window, cx)),
-                            ),
+                        super::controls::labelled_action(
+                            "cancel-server-settings",
+                            tr("Отмена", "Cancel"),
+                        )
+                        .disabled(pending)
+                        .on_click(cx.listener(|view, _, window, cx| view.close_modal(window, cx))),
                     )
                     .child(
-                        Button::new("save-server-settings")
-                            .primary()
-                            .label(if pending {
+                        super::controls::labelled_action(
+                            "save-server-settings",
+                            if pending {
                                 tr("Сохраняем…", "Saving…")
                             } else {
                                 tr("Сохранить", "Save")
-                            })
-                            .disabled(pending)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.submit_server_settings(window, cx)
-                            })),
+                            },
+                        )
+                        .primary()
+                        .disabled(pending)
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.submit_server_settings(window, cx)
+                        })),
                     ),
             );
         let appearance = div()
@@ -725,9 +704,61 @@ impl Workspace {
                         div()
                             .text_xs()
                             .text_color(colors.muted_foreground)
-                            .child(tr("Предпросмотр шапки", "Header preview")),
+                            .child(tr("Иконка", "Icon")),
                     )
-                    .child(self.server_art_preview(settings, cx)),
+                    .child(super::controls::field_action(
+                        div()
+                            .size(px(72.))
+                            .rounded(super::people::portrait_radius(px(72.), cx))
+                            .overflow_hidden()
+                            .bg(colors.sidebar)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(settings.preview_icon.clone().map_or_else(
+                                || {
+                                    div()
+                                        .text_lg()
+                                        .child(initial(&settings.name.read(cx).value()))
+                                        .into_any_element()
+                                },
+                                |image| {
+                                    img(image)
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover)
+                                        .into_any_element()
+                                },
+                            )),
+                        super::controls::icon_action(
+                            "choose-server-icon",
+                            tr("Изменить иконку", "Change icon"),
+                            crate::server_icons::IMAGE,
+                        )
+                        .bg(colors.background)
+                        .disabled(pending || self.artwork_loading)
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.choose_artwork(ArtworkTarget::ServerIcon, window, cx)
+                        })),
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child(tr("Баннер", "Banner")),
+                    )
+                    .child(super::controls::field_action(
+                        self.server_art_preview(settings, cx),
+                        super::controls::icon_action(
+                            "choose-server-banner",
+                            tr("Изменить баннер", "Change banner"),
+                            crate::server_icons::IMAGE,
+                        )
+                        .bg(colors.background)
+                        .disabled(pending || self.artwork_loading)
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.choose_artwork(ArtworkTarget::ServerBanner, window, cx)
+                        })),
+                    )),
             );
         let tabs = div().flex().flex_col().gap_1().children(
             [
@@ -810,10 +841,11 @@ impl Workspace {
         };
         div()
             .relative()
-            .w_full()
+            .w(px(190.))
+            .max_w_full()
             .overflow_hidden()
             .rounded(Theme::global(cx).radius)
-            .h(px(if over_art { 96.0 } else { 42.0 }))
+            .h(px(107.))
             .bg(colors.sidebar)
             .border_1()
             .border_color(colors.border)
@@ -863,6 +895,7 @@ impl Workspace {
                         |image| {
                             img(image)
                                 .size(px(22.0))
+                                .rounded(super::people::portrait_radius(px(22.), cx))
                                 .object_fit(ObjectFit::Cover)
                                 .into_any_element()
                         },

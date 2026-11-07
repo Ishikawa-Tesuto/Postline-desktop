@@ -1,3 +1,6 @@
+mod presence;
+pub(crate) use presence::{presence_style, ThemeOverrides};
+
 use crate::locale::tr;
 use crate::locale::Language;
 use std::{
@@ -231,6 +234,11 @@ struct PaperPalette {
 }
 
 pub fn install_paper_a3(cx: &mut App) {
+    let overrides = dirs::config_dir()
+        .map(|dir| dir.join("Postline").join("theme-overrides.json"))
+        .map(|path| ThemeOverrides::load(&path))
+        .unwrap_or_default();
+    cx.set_global(overrides);
     let theme = Theme::global_mut(cx);
     let mode = theme.mode;
     theme.light_theme = Rc::new(paper_variant(
@@ -260,7 +268,7 @@ pub fn install_paper_a3(cx: &mut App) {
         },
     ));
     Theme::change(mode, None, cx);
-    let path = dirs::config_dir().map(|dir| dir.join("Lunarus").join("appearance"));
+    let path = dirs::config_dir().map(|dir| dir.join("Postline").join("appearance"));
     let saved = path
         .as_deref()
         .and_then(|path| fs::read_to_string(path).ok())
@@ -329,7 +337,7 @@ mod tests {
     #[test]
     fn theme_preference_can_be_replaced_and_read() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Lunarus").join("appearance");
+        let path = dir.path().join("Postline").join("appearance");
         save_preferences(&path, ThemeChoice::Light, ClientOptions::default()).unwrap();
         let mut options = ClientOptions {
             enter_sends: false,

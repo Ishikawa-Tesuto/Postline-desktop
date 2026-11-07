@@ -7,7 +7,7 @@ use gpui::{
     StyledText, TextLayout,
 };
 use gpui_component::Theme;
-use lunarus_core::Message;
+use postline_core::Message;
 
 use super::{
     chat::{author_name, message_time},

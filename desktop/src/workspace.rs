@@ -3,11 +3,14 @@ mod artwork;
 mod channel_layout;
 mod channel_list;
 pub(crate) mod chat;
+mod controls;
 mod home;
 mod members;
 pub(crate) mod modals;
 mod motion;
 mod panels;
+mod people;
+mod profiles;
 mod render;
 mod security;
 mod selection;
@@ -19,7 +22,7 @@ use gpui::{
     px, AppContext, ClipboardItem, Context, Entity, ListAlignment, ListState, RenderImage, Window,
 };
 use gpui_component::input::InputState;
-use lunarus_core::{
+use postline_core::{
     watch_channel, Api, Category, Channel, Delta, GatewayEvent, History, Member, Server,
     ServerAccess, Session, Timeline, TimelineChange, PAGE_SIZE,
 };
@@ -30,6 +33,8 @@ use tokio::{
 };
 
 use crate::server_icons::decode_icon;
+
+const MESSAGE_LIMIT: usize = 2000;
 
 struct PendingPage {
     before: u64,
@@ -98,6 +103,11 @@ pub struct Workspace {
     restore_pending: bool,
     restore_retry: bool,
     account_avatar: Option<Arc<RenderImage>>,
+    image_cache: Arc<std::sync::Mutex<people::ImageCache>>,
+    profile_cards: HashMap<String, Entity<modals::ProfileCard>>,
+    profile_editor: Option<profiles::ProfileEditor>,
+    profile_popover: Option<profiles::ProfilePopover>,
+    author_avatars: HashMap<String, Option<String>>,
     servers: Vec<Server>,
     server_icons: HashMap<String, Arc<RenderImage>>,
     icon_slots: Arc<Semaphore>,
@@ -145,6 +155,20 @@ impl Workspace {
         window.defer(cx, move |window, cx| {
             let _ = weak.update(cx, |view, cx| view.restore_login(window, cx));
         });
+        let draft = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr("Написать сообщение", "Write a message"))
+                .auto_grow(1, 5)
+        });
+        cx.subscribe(
+            &draft,
+            |_, _, event: &gpui_component::input::InputEvent, cx| {
+                if matches!(event, gpui_component::input::InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         Self {
             history_surface: cx.new(|cx| {
                 cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
@@ -162,11 +186,7 @@ impl Workspace {
                     .placeholder(tr("Пароль", "Password"))
                     .masked(true)
             }),
-            draft: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(tr("Написать сообщение", "Write a message"))
-                    .auto_grow(1, 5)
-            }),
+            draft,
             home: home::Home::new(window, cx),
             chat_focus: cx.focus_handle(),
             selection: None,
@@ -191,6 +211,11 @@ impl Workspace {
             restore_pending: false,
             restore_retry: false,
             account_avatar: None,
+            image_cache: people::new_cache(),
+            profile_cards: HashMap::new(),
+            profile_editor: None,
+            profile_popover: None,
+            author_avatars: HashMap::new(),
             servers: Vec::new(),
             server_icons: HashMap::new(),
             icon_slots: Arc::new(Semaphore::new(4)),
@@ -234,14 +259,28 @@ impl Workspace {
         source: String,
         decode: fn(Vec<u8>) -> Option<Arc<RenderImage>>,
     ) -> tokio::task::JoinHandle<Option<Arc<RenderImage>>> {
+        let cell = self
+            .image_cache
+            .lock()
+            .expect("image cache lock")
+            .cell(source.clone(), decode);
         let api = self.api.clone();
         let slots = self.icon_slots.clone();
         self.runtime.spawn(async move {
-            let _slot = slots.acquire().await.ok()?;
-            let bytes = api.server_icon(&source).await.ok()?;
-            tokio::task::spawn_blocking(move || decode(bytes))
-                .await
-                .ok()?
+            let (image, _) = cell
+                .get_or_init(|| async {
+                    let image = async {
+                        let _slot = slots.acquire().await.ok()?;
+                        let bytes = api.server_icon(&source).await.ok()?;
+                        tokio::task::spawn_blocking(move || decode(bytes))
+                            .await
+                            .ok()?
+                    }
+                    .await;
+                    (image, std::time::Instant::now())
+                })
+                .await;
+            image.clone()
         })
     }
 
@@ -429,6 +468,7 @@ impl Workspace {
         self.channels.clear();
         self.categories.clear();
         self.authors.clear();
+        self.author_avatars.clear();
         self.author_colors.clear();
         self.server_members = None;
         self.members_loading = false;
@@ -679,6 +719,14 @@ impl Workspace {
         let input = self.composer_input().clone();
         let draft = input.read(cx).value().to_string();
         if draft.trim().is_empty() {
+            return;
+        }
+        if draft.chars().count() > MESSAGE_LIMIT {
+            self.notice = Some(crate::locale::localized_format!(
+                "Максимум {MESSAGE_LIMIT} символов в сообщении.",
+                "Messages can be up to {MESSAGE_LIMIT} characters."
+            ));
+            cx.notify();
             return;
         }
 

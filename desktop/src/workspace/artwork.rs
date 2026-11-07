@@ -8,7 +8,7 @@ use gpui::{
     MouseMoveEvent, PathBuilder, PathPromptOptions, Pixels, Point, RenderImage, Window,
 };
 use gpui_component::{
-    button::{Button, ButtonVariants},
+    button::ButtonVariants,
     slider::{Slider, SliderEvent, SliderState},
     Disableable, Theme,
 };
@@ -409,13 +409,8 @@ impl Workspace {
                             view.modal.as_mut().map(|modal| &mut modal.content)
                         {
                             settings.set_uploaded_artwork(target, url, preview);
-                        } else if let Some(session) = view.session.as_mut() {
-                            let id = session.user.id.clone();
-                            if matches!(target, ArtworkTarget::Avatar) {
-                                session.user.avatar_url = Some(url);
-                                view.account_avatar = Some(preview);
-                            }
-                            view.show_profile(id, window, cx);
+                        } else {
+                            view.record_profile_artwork(target, url, preview, cx);
                         }
                     }
                     Err(error) => {
@@ -470,6 +465,7 @@ impl Workspace {
         let width = (f32::from(viewport.width) - 88.).clamp(100., 430.);
         let height = (f32::from(viewport.height) - 250.).clamp(120., 310.);
         let square = out_w == out_h;
+        let round = square && super::people::rounded_portraits(cx);
         let ratio = out_w as f32 / out_h as f32;
         let frame_width = (width * if square { 0.69 } else { 0.84 }).min(height * 0.76 * ratio);
         let frame_height = frame_width / ratio;
@@ -529,7 +525,7 @@ impl Workspace {
                             .h(px(image_height))
                             .object_fit(gpui::ObjectFit::Fill),
                     )
-                    .child(crop_mask(left, top, frame_width, frame_height, square)),
+                    .child(crop_mask(left, top, frame_width, frame_height, round)),
             )
             .child(
                 div()
@@ -553,14 +549,27 @@ impl Workspace {
                     }))
                     .children(
                         [
-                            ("rotate-left", "↶ 90°", 3),
-                            ("rotate-right", "↷ 90°", 1),
-                            ("mirror-image", tr("Отразить", "Flip horizontally"), 0),
+                            (
+                                "rotate-left",
+                                tr("Повернуть влево", "Rotate left"),
+                                crate::server_icons::ROTATE_LEFT,
+                                3,
+                            ),
+                            (
+                                "rotate-right",
+                                tr("Повернуть вправо", "Rotate right"),
+                                crate::server_icons::ROTATE_RIGHT,
+                                1,
+                            ),
+                            (
+                                "mirror-image",
+                                tr("Отразить", "Flip horizontally"),
+                                crate::server_icons::FLIP,
+                                0,
+                            ),
                         ]
-                        .map(|(id, label, turns)| {
-                            Button::new(id)
-                                .ghost()
-                                .label(label)
+                        .map(|(id, label, icon, turns)| {
+                            super::controls::icon_action(id, label, icon)
                                 .disabled(editor.pending)
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     if let Some(editor) =
@@ -586,9 +595,8 @@ impl Workspace {
                     .items_center()
                     .gap_2()
                     .child(
-                        Button::new("reset-artwork")
+                        super::controls::labelled_action("reset-artwork", tr("Сбросить", "Reset"))
                             .ghost()
-                            .label(tr("Сбросить", "Reset"))
                             .disabled(editor.pending)
                             .on_click(cx.listener(|view, _, window, cx| {
                                 if let Some(editor) =
@@ -610,26 +618,25 @@ impl Workspace {
                             .child(format!("{out_w} × {out_h}")),
                     )
                     .child(
-                        Button::new("cancel-artwork")
+                        super::controls::labelled_action("cancel-artwork", tr("Отмена", "Cancel"))
                             .ghost()
-                            .label(tr("Отмена", "Cancel"))
                             .disabled(editor.pending)
                             .on_click(
                                 cx.listener(|view, _, window, cx| view.close_modal(window, cx)),
                             ),
                     )
                     .child(
-                        Button::new("save-artwork")
-                            .primary()
-                            .label(if editor.pending {
+                        super::controls::labelled_action(
+                            "save-artwork",
+                            if editor.pending {
                                 tr("Загрузка…", "Loading…")
                             } else {
                                 tr("Применить", "Apply")
-                            })
-                            .disabled(editor.pending)
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.save_artwork(window, cx)),
-                            ),
+                            },
+                        )
+                        .primary()
+                        .disabled(editor.pending)
+                        .on_click(cx.listener(|view, _, window, cx| view.save_artwork(window, cx))),
                     ),
             )
     }

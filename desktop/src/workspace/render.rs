@@ -7,7 +7,7 @@ use gpui_component::{
     Disableable, Selectable, Theme,
 };
 
-use lunarus_core::Channel;
+use postline_core::Channel;
 
 use super::{
     panels::{PanelLayout, RAIL_WIDTH},
@@ -40,6 +40,9 @@ impl Render for Workspace {
             })
             .when(self.modal.is_some(), |root| {
                 root.child(deferred(self.modal_surface.clone()).with_priority(2))
+            })
+            .when_some(self.profile_popover_layer(window, cx), |root, menu| {
+                root.child(deferred(menu).with_priority(3))
             })
     }
 }
@@ -288,7 +291,7 @@ impl Workspace {
         let avatar = if let Some(image) = &self.account_avatar {
             img(image.clone())
                 .size(px(30.0))
-                .rounded(radius)
+                .rounded(super::people::portrait_radius(px(30.), cx))
                 .object_fit(gpui::ObjectFit::Cover)
                 .into_any_element()
         } else {
@@ -297,7 +300,7 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .size(px(30.0))
-                .rounded(radius)
+                .rounded(super::people::portrait_radius(px(30.), cx))
                 .bg(colors.list_active)
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(initial(&name))
@@ -375,7 +378,6 @@ impl Workspace {
 
     fn server_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
-        let radius = Theme::global(cx).radius;
         let mut rail = div()
             .id("servers")
             .flex()
@@ -407,7 +409,7 @@ impl Workspace {
                 let badge = if let Some(icon) = self.server_icons.get(&server.id) {
                     img(icon.clone())
                         .size(px(36.0))
-                        .rounded(radius)
+                        .rounded(super::people::portrait_radius(px(36.), cx))
                         .object_fit(gpui::ObjectFit::Cover)
                         .into_any_element()
                 } else {
@@ -546,12 +548,7 @@ pub(super) fn icon_button(
     tooltip: impl Into<SharedString>,
     icon: &'static str,
 ) -> Button {
-    Button::new(id)
-        .ghost()
-        .size(px(32.0))
-        .p_0()
-        .child(action_icon(icon).size(px(18.0)))
-        .tooltip(tooltip)
+    super::controls::icon_action(id, tooltip, icon)
 }
 
 fn rail_action(id: &'static str, tooltip: &'static str, icon: &'static str) -> Button {

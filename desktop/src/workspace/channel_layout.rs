@@ -7,7 +7,7 @@ use gpui_component::{
     switch::Switch,
     Disableable, Selectable, Theme,
 };
-use lunarus_core::{Category, Channel, ChannelDraft, ChannelOverwrite, Role};
+use postline_core::{Category, Channel, ChannelDraft, ChannelOverwrite, Role};
 
 use super::{modals::ModalContent, Workspace};
 

@@ -9,7 +9,7 @@ use appearance::{
 };
 use gpui::{px, size, AppContext, Application, Bounds, WindowBounds, WindowOptions};
 use gpui_component::Root;
-use lunarus_core::{Api, Config};
+use postline_core::{Api, Config};
 use workspace::Workspace;
 
 fn main() -> Result<()> {

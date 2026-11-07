@@ -1,4 +1,4 @@
-pub(crate) use lunarus_core::locale::{english, tr};
+pub(crate) use postline_core::locale::{english, tr};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Language {
@@ -25,7 +25,7 @@ impl Language {
     }
 
     pub(crate) fn activate(self) {
-        lunarus_core::locale::set_english(self == Self::English);
+        postline_core::locale::set_english(self == Self::English);
     }
 }
 

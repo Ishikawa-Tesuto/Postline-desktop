@@ -1,5 +1,5 @@
 [package]
-name = "lunarus-core"
+name = "postline-core"
 version.workspace = true
 edition.workspace = true
 

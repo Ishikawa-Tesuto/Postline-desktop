@@ -7,7 +7,7 @@ use gpui_component::{
 };
 
 use super::{render::parse_role_color, Workspace};
-use crate::server_icons::{action_icon, initial, CROWN};
+use crate::server_icons::{action_icon, CROWN};
 
 impl Workspace {
     pub(super) fn has_member_panel(&self) -> bool {
@@ -53,6 +53,16 @@ impl Workspace {
                                 Some((member.user_id.clone(), color))
                             })
                             .collect();
+                        view.author_avatars = members
+                            .iter()
+                            .map(|member| (member.user_id.clone(), member.avatar_url.clone()))
+                            .collect();
+                        view.prefetch_avatars(
+                            members
+                                .iter()
+                                .filter_map(|member| member.avatar_url.clone()),
+                            cx,
+                        );
                         view.server_members = Some(Ok(members));
                     }
                     Err(error) if !matches!(view.server_members, Some(Ok(_))) => {
@@ -136,6 +146,12 @@ impl Workspace {
                         range
                             .filter_map(|index| {
                                 let (id, name, owner_id) = workspace.member_at(index)?;
+                                let avatar = workspace.person_avatar(
+                                    name,
+                                    workspace.author_avatar_source(id, None),
+                                    px(25.),
+                                    view.clone(),
+                                );
                                 Some(member_row(
                                     view.clone(),
                                     id,
@@ -143,6 +159,7 @@ impl Workspace {
                                     Some(id) == own_id,
                                     Some(id) == owner_id,
                                     workspace.author_colors.get(id).copied(),
+                                    avatar,
                                     cx,
                                 ))
                             })
@@ -182,6 +199,7 @@ fn member_row(
     own: bool,
     owner: bool,
     role_color: Option<gpui::Hsla>,
+    avatar: super::people::PersonAvatar,
     cx: &App,
 ) -> Button {
     let colors = Theme::global(cx).colors;
@@ -197,18 +215,7 @@ fn member_row(
                 .items_center()
                 .gap_2()
                 .min_w(px(0.0))
-                .child(
-                    div()
-                        .size(px(25.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(colors.accent)
-                        .text_color(colors.accent_foreground)
-                        .text_xs()
-                        .child(initial(name)),
-                )
+                .child(avatar)
                 .child(
                     div()
                         .truncate()

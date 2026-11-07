@@ -8,7 +8,7 @@ use gpui_component::{
     tooltip::Tooltip,
     Disableable, Icon, IconName, Theme,
 };
-use lunarus_core::{is_unauthorized, Server, Session, SessionDetails};
+use postline_core::{is_unauthorized, Server, Session, SessionDetails};
 
 use super::Workspace;
 
@@ -327,6 +327,8 @@ impl Workspace {
         self.session = None;
         self.security = SecurityState::default();
         self.account_avatar = None;
+        self.image_cache = super::people::new_cache();
+        self.profile_cards.clear();
         self.member_panel = None;
         self.panel_drag = None;
         self.servers.clear();

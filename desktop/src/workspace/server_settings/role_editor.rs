@@ -9,7 +9,7 @@ use gpui_component::{
     switch::Switch,
     Disableable, Selectable, Theme,
 };
-use lunarus_core::{Member, Role, RolePatch};
+use postline_core::{Member, Role, RolePatch};
 
 use super::ServerSettings;
 use crate::workspace::{modals::ModalContent, render::parse_role_color, Workspace};

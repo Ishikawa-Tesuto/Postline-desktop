@@ -40,16 +40,14 @@ sudo pacman -S --needed base-devel pkgconf fontconfig libxkbcommon libxkbcommon-
 From the desktop client's Cargo workspace root:
 
 ```bash
-cargo run --locked --release -p lunarus-desktop
+cargo run --locked --release -p postline-desktop
 ```
 
 For a development build:
 
 ```bash
-cargo run --locked -p lunarus-desktop
+cargo run --locked -p postline-desktop
 ```
-
-> **Note:** Some internal package names and configuration variables still use `lunarus` for compatibility with the current codebase.
 
 ### Configuration
 
@@ -57,10 +55,15 @@ The client supports these optional environment variables:
 
 | Variable | Purpose |
 | --- | --- |
-| `LUNARUS_API_BASE_URL` | Override the API base URL. |
-| `LUNARUS_WS_BASE_URL` | Use a separate WebSocket base URL. |
+| `POSTLINE_API_BASE_URL` | Override the API base URL. |
+| `POSTLINE_WS_BASE_URL` | Use a separate WebSocket base URL. |
 
-The client appends `/gateway` to the configured WebSocket base URL. Unencrypted connections are supported for loopback addresses. Session data is stored in memory rather than persisted to disk.
+The client appends `/gateway` to the configured WebSocket base URL. It uses
+`http://127.0.0.1:8080` by default for local development; set
+`POSTLINE_API_BASE_URL` to the real HTTPS API endpoint for a deployed server.
+The WebSocket URL is derived automatically when no separate override is set.
+Unencrypted connections are supported only for loopback addresses. Session
+data is stored in memory rather than persisted to disk.
 
 ## Project Structure
 
@@ -76,7 +79,7 @@ The core is independent of GPUI, keeping application logic separate from its des
 Run the core tests with:
 
 ```bash
-cargo test --locked -p lunarus-core
+cargo test --locked -p postline-core
 ```
 
 These tests cover message-history merging and real-time event handling.
