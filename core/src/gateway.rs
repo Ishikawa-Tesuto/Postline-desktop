@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::{net::TcpStream, sync::mpsc, time};
+use tokio::{net::TcpStream, sync::{mpsc, watch}, time};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, http::header, Message as Frame},
@@ -228,5 +228,116 @@ fn text_frame(
             .context(tr("связь со шлюзом прервалась", "gateway connection lost"))
             .into()),
         Some(Ok(_)) => Ok(None),
+    }
+}
+
+/// A gateway connection that stays open while the client is logged in,
+/// independently of channel or server selection. Also receives account-wide
+/// presence updates for friends and users sharing servers.
+#[derive(Debug)]
+pub enum PresenceEvent {
+    Update { user_id: String, status: String },
+    Preference(String),
+}
+
+pub async fn watch_presence(
+    api: Api,
+    session: Session,
+    updates: mpsc::Sender<PresenceEvent>,
+    mut idle_rx: watch::Receiver<bool>,
+) {
+    loop {
+        if updates.is_closed() { return; }
+        if let Err(_error) = watch_presence_once(&api, &session, &updates, &mut idle_rx).await {
+            // A gateway restart or temporary outage must not end the session.
+        } else {
+            return;
+        }
+        tokio::select! {
+            _ = updates.closed() => return,
+            _ = time::sleep(Duration::from_secs(3)) => {},
+        }
+    }
+}
+
+async fn watch_presence_once(
+    api: &Api,
+    session: &Session,
+    updates: &mpsc::Sender<PresenceEvent>,
+    idle_rx: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    let mut request = api.gateway.as_str().into_client_request()?;
+    let mut token = format!("Bearer {}", api.access_token(session).await?)
+        .parse::<header::HeaderValue>()?;
+    token.set_sensitive(true);
+    request.headers_mut().insert(header::AUTHORIZATION, token);
+    let (mut socket, _) = time::timeout(Duration::from_secs(10), connect_async(request))
+        .await.context("presence gateway timeout")??;
+
+    // Wait for READY rather than counting an unauthenticated or rejected socket.
+    time::timeout(Duration::from_secs(10), async {
+        loop {
+            match socket.next().await {
+                Some(Ok(Frame::Text(text))) => {
+                    let message: Value = serde_json::from_str(&text)?;
+                    if message["t"] == "READY" { return Ok::<(), anyhow::Error>(()); }
+                    if message["t"] == "ERROR" { return Err(anyhow!("presence gateway rejected")); }
+                }
+                Some(Ok(Frame::Close(_))) | None => return Err(anyhow!("presence gateway closed")),
+                Some(Err(error)) => return Err(anyhow!(error)),
+                _ => {}
+            }
+        }
+    }).await.context("presence gateway READY timeout")??;
+
+    let initial_idle = *idle_rx.borrow();
+    socket.send(Frame::Text(json!({
+        "op": "PRESENCE_ACTIVITY", "d": { "idle": initial_idle },
+    }).to_string().into())).await?;
+
+    let mut ping = time::interval(Duration::from_secs(15));
+    ping.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    let watchdog = time::sleep(Duration::from_secs(75));
+    tokio::pin!(watchdog);
+    loop {
+        tokio::select! {
+            _ = updates.closed() => return Ok(()),
+            change = idle_rx.changed() => {
+                if change.is_err() { return Ok(()); }
+                let now_idle = *idle_rx.borrow();
+                socket.send(Frame::Text(json!({
+                    "op": "PRESENCE_ACTIVITY", "d": { "idle": now_idle },
+                }).to_string().into())).await?;
+            }
+            _ = &mut watchdog => return Err(anyhow!("presence gateway stopped responding")),
+            _ = ping.tick() => {
+                socket.send(Frame::Ping(Vec::new().into())).await?;
+            }
+            frame = socket.next() => {
+                watchdog.as_mut().reset(time::Instant::now() + Duration::from_secs(75));
+                match frame {
+                    Some(Ok(Frame::Text(text))) => {
+                        if let Ok(message) = serde_json::from_str::<Value>(&text) {
+                            if message["t"] == "PRESENCE_SELF" {
+                                if let Some(status) = message["d"]["status"].as_str() {
+                                    let _ = updates.try_send(PresenceEvent::Preference(status.to_owned()));
+                                }
+                            } else if message["t"] == "PRESENCE_UPDATE" {
+                                if let (Some(user_id), Some(status)) =
+                                    (message["d"]["userId"].as_str(), message["d"]["status"].as_str()) {
+                                    let _ = updates.try_send(PresenceEvent::Update {
+                                        user_id: user_id.to_owned(),
+                                        status: status.to_owned(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Frame::Close(_))) | None => return Err(anyhow!("presence gateway closed")),
+                    Some(Err(error)) => return Err(anyhow!(error)),
+                    _ => {},
+                }
+            }
+        }
     }
 }

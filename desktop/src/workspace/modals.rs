@@ -4,9 +4,8 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{
     actions, div, img, linear_color_stop, linear_gradient, point, px, rems, rgba, AnyElement, App,
-    AppContext, Bounds, BoxShadow, ClipboardItem, Context, Element, ElementId, Entity, FocusHandle,
-    GlobalElementId, InspectorElementId, IntoElement, KeyBinding, LayoutId, MouseButton, ObjectFit,
-    Pixels, Render, RenderImage, Window,
+    AppContext, BoxShadow, ClipboardItem, Context, Entity, FocusHandle, IntoElement, KeyBinding,
+    MouseButton, ObjectFit, Render, RenderImage, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
@@ -58,6 +57,7 @@ pub(super) struct OpenModal {
 
 pub(super) enum ModalContent {
     ServerAction,
+    EmbedEditor,
     ServerSettings(ServerSettings),
     Layout(LayoutDialog),
     DeleteMessage(u64),
@@ -142,6 +142,7 @@ impl Workspace {
         self.close_context_menu(window, cx);
         self.profile_popover = None;
         self.profile_editor = None;
+        self.embed_editor = None;
         self.discard_artwork_editor(window);
         self.artwork_loading = false;
         self.artwork_error = None;
@@ -192,6 +193,7 @@ impl Workspace {
             || self.server_settings_pending()
             || self.layout_dialog_pending()
             || self.profile_busy()
+            || self.embed_busy()
         {
             return;
         }
@@ -228,6 +230,7 @@ impl Workspace {
             self.discard_artwork_editor(window);
             self.profile_popover = None;
             self.profile_editor = None;
+            self.embed_editor = None;
             self.artwork_loading = false;
             self.artwork_error = None;
             self.server_action = None;
@@ -253,6 +256,7 @@ impl Workspace {
             || self.server_settings_pending()
             || self.layout_dialog_pending()
             || self.profile_busy()
+            || self.embed_busy()
         {
             return;
         }
@@ -277,6 +281,39 @@ impl Workspace {
         }
     }
 
+    pub(super) fn modal_contents(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let modal = self.modal.as_ref()?;
+        if let Some(editor) = &self.artwork {
+            return Some(self.artwork_body(editor, window, cx).into_any_element());
+        }
+        let body = match &modal.content {
+            ModalContent::EmbedEditor => self
+                .embed_editor_body(window.viewport_size().width >= px(760.0), cx)
+                .into_any_element(),
+            ModalContent::ServerAction => {
+                self.server_action_body(cx).into_any_element()
+            }
+            ModalContent::Layout(dialog) => {
+                self.layout_editor_body(dialog, cx).into_any_element()
+            }
+            ModalContent::ServerSettings(settings) => self.server_settings_body(
+                settings,
+                window.viewport_size().width >= px(790.0),
+                cx,
+            ).into_any_element(),
+            ModalContent::Settings(tab) => self.settings_body(*tab, cx).into_any_element(),
+            ModalContent::DeleteMessage(_) => self.delete_message_body(cx).into_any_element(),
+            ModalContent::Profile { card, own, user_id, scope } => {
+                self.profile_body(card, *own, user_id, scope, cx).into_any_element()
+            }
+        };
+        Some(body)
+    }
+
     pub(super) fn modal_layer(
         &self,
         window: &Window,
@@ -287,75 +324,39 @@ impl Workspace {
         let framed = self.artwork.is_none()
             && match &modal.content {
                 ModalContent::Layout(dialog) => dialog.channel_settings(),
-                ModalContent::ServerSettings(_) | ModalContent::Settings(_) => true,
+                ModalContent::ServerSettings(_)
+                | ModalContent::Settings(_)
+                | ModalContent::EmbedEditor => true,
                 _ => false,
             };
-        let (title, width, height, body) = if let Some(editor) = &self.artwork {
-            (
-                tr("Редактор изображения", "Image editor"),
-                500.0,
-                510.0,
-                self.artwork_body(editor, window, cx).into_any_element(),
-            )
+        // Dimensions stay constant throughout the animation. Resizing the rem
+        // base on every frame reflows all controls and text inside settings.
+        let (title, width, height) = if self.artwork.is_some() {
+            (tr("Редактор изображения", "Image editor"), 500.0, 510.0)
         } else {
             match &modal.content {
+                ModalContent::EmbedEditor => ("Embed", 940.0, 680.0),
                 ModalContent::ServerAction => {
                     let action = self.server_action?;
-                    (
-                        action.title(),
-                        420.0,
-                        245.0,
-                        self.server_action_body(cx).into_any_element(),
-                    )
+                    (action.title(), 420.0, 245.0)
                 }
                 ModalContent::Layout(dialog) => (
                     dialog.action.title(),
-                    if dialog.channel_settings() {
-                        880.0
-                    } else {
-                        520.0
-                    },
+                    if dialog.channel_settings() { 880.0 } else { 520.0 },
                     dialog.window_height(),
-                    self.layout_editor_body(dialog, cx).into_any_element(),
                 ),
-                ModalContent::ServerSettings(settings) => (
-                    tr("Настройки сервера", "Server settings"),
-                    1010.0,
-                    700.0,
-                    self.server_settings_body(
-                        settings,
-                        window.viewport_size().width >= px(790.0),
-                        cx,
-                    )
-                    .into_any_element(),
-                ),
-                ModalContent::Settings(tab) => (
-                    tr("Настройки", "Settings"),
-                    750.0,
-                    520.0,
-                    self.settings_body(*tab, cx).into_any_element(),
-                ),
-                ModalContent::DeleteMessage(_) => (
-                    tr("Удалить сообщение?", "Delete message?"),
-                    420.0,
-                    145.0,
-                    self.delete_message_body(cx).into_any_element(),
-                ),
-                ModalContent::Profile {
-                    card,
-                    own,
-                    user_id,
-                    scope,
-                } => (
-                    if *own {
-                        tr("Мой профиль", "My profile")
-                    } else {
-                        tr("Профиль", "Profile")
-                    },
+                ModalContent::ServerSettings(_) => {
+                    (tr("Настройки сервера", "Server settings"), 1010.0, 700.0)
+                }
+                ModalContent::Settings(_) => (tr("Настройки", "Settings"), 750.0, 520.0),
+                ModalContent::DeleteMessage(_) => {
+                    (tr("Удалить сообщение?", "Delete message?"), 420.0, 145.0)
+                }
+                ModalContent::Profile { own, .. } => (
+                    if *own { tr("Мой профиль", "My profile") }
+                    else { tr("Профиль", "Profile") },
                     700.0,
                     660.0,
-                    self.profile_body(card, *own, user_id, scope, cx)
-                        .into_any_element(),
                 ),
             }
         };
@@ -455,99 +456,96 @@ impl Workspace {
                     view.close_modal(window, cx);
                 }),
             );
-        let panel = ScaledModal {
-            body: Some(
+        let panel = div()
+            .id("modal-frame")
+            .w(rems(width / 16.0))
+            .h(rems(height / 16.0))
+            .text_base()
+            .relative()
+            .occlude()
+            .overflow_hidden()
+            .bg(colors.background)
+            .map(|mut frame| {
+                let stroke = Some(rems(1.0 / 16.0).into());
+                let edges = &mut frame.style().border_widths;
+                edges.top = stroke;
+                edges.right = stroke;
+                edges.bottom = stroke;
+                edges.left = stroke;
+                frame.style().box_shadow = Some(vec![BoxShadow {
+                    color: rgba(0x05030972).into(),
+                    offset: point(px(0.0), px(12.0)),
+                    blur_radius: px(36.0),
+                    spread_radius: px(0.0),
+                }]);
+                frame
+            })
+            .border_color(colors.border)
+            .rounded(radius)
+            .max_w_full()
+            .max_h_full()
+            .child(
                 div()
-                    .id("modal-frame")
-                    .w(rems(width / 16.0))
-                    .h(rems(height / 16.0))
-                    .text_base()
-                    .relative()
-                    .occlude()
-                    .overflow_hidden()
-                    .bg(colors.background)
-                    .map(|mut frame| {
-                        let stroke = Some(rems(1.0 / 16.0).into());
-                        let edges = &mut frame.style().border_widths;
-                        edges.top = stroke;
-                        edges.right = stroke;
-                        edges.bottom = stroke;
-                        edges.left = stroke;
-                        frame.style().box_shadow = Some(vec![BoxShadow {
-                            color: rgba(0x05030972).into(),
-                            offset: point(px(0.0), px(12.0)),
-                            blur_radius: px(36.0),
-                            spread_radius: px(0.0),
-                        }]);
-                        frame
-                    })
-                    .border_color(colors.border)
-                    .rounded(radius)
-                    .max_w_full()
-                    .max_h_full()
+                    .size_full()
+                    .flex()
+                    .flex_col()
                     .child(
                         div()
-                            .size_full()
                             .flex()
-                            .flex_col()
+                            .justify_between()
+                            .items_center()
+                            .flex_shrink_0()
+                            .gap_2()
+                            .px_4()
+                            .py_3()
+                            .map(|mut header| {
+                                header.style().border_widths.bottom =
+                                    Some(rems(1.0 / 16.0).into());
+                                header
+                            })
+                            .border_color(colors.border)
                             .child(
                                 div()
-                                    .flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .flex_shrink_0()
-                                    .gap_2()
-                                    .px_4()
-                                    .py_3()
-                                    .map(|mut header| {
-                                        header.style().border_widths.bottom =
-                                            Some(rems(1.0 / 16.0).into());
-                                        header
-                                    })
-                                    .border_color(colors.border)
-                                    .child(
-                                        div()
-                                            .min_w(px(0.0))
-                                            .truncate()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child(title),
-                                    )
-                                    .when(can_dismiss, |header| {
-                                        header.child(
-                                            Button::new("modal-close")
-                                                .ghost()
-                                                .child(Icon::new(IconName::Close).size(rems(1.0)))
-                                                .tooltip(tr("Закрыть", "Close"))
-                                                .on_click(cx.listener(|view, _, window, cx| {
-                                                    view.close_modal(window, cx);
-                                                })),
-                                        )
-                                    }),
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(title),
                             )
-                            .child(
+                            .when(can_dismiss, |header| {
+                                header.child(
+                                    Button::new("modal-close")
+                                        .ghost()
+                                        .child(Icon::new(IconName::Close).size(rems(1.0)))
+                                        .tooltip(tr("Закрыть", "Close"))
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.close_modal(window, cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("modal-content")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .when(!framed, |content| content.overflow_y_scroll())
+                            .p_4()
+                            .children(self.artwork_error.iter().map(|error| {
                                 div()
-                                    .id("modal-content")
-                                    .flex_1()
-                                    .min_h(px(0.0))
-                                    .when(!framed, |content| content.overflow_y_scroll())
-                                    .p_4()
-                                    .children(self.artwork_error.iter().map(|error| {
-                                        div()
-                                            .mb_2()
-                                            .text_sm()
-                                            .text_color(colors.danger)
-                                            .child(error.clone())
-                                    }))
-                                    .child(body),
-                            ),
+                                    .mb_2()
+                                    .text_sm()
+                                    .text_color(colors.danger)
+                                    .child(error.clone())
+                            }))
+                            .child(self.modal_content_surface.clone()),
                     ),
-            ),
-            progress,
-        };
+            )
+            .opacity(progress);
         let scene = ModalScene {
             layer,
             scrim,
             panel,
+            progress,
         };
         Some(
             scene
@@ -992,6 +990,7 @@ impl Workspace {
             || self.server_settings_pending()
             || self.layout_dialog_pending()
             || self.profile_busy()
+            || self.embed_busy()
         {
             return;
         }
@@ -1248,18 +1247,18 @@ impl Render for ProfileCard {
                             .p_1()
                             .bg(colors.background)
                             .child(portrait)
-                            .children(profile.and_then(|profile| profile.online).map(|online| {
-                                super::people::presence_indicator(online, px(20.), cx)
+                            .children(profile.map(|profile| {
+                                let status = profile.status.as_deref().unwrap_or(
+                                    if profile.online == Some(true) { "online" } else { "offline" }
+                                );
+                                let label = super::people::presence_label(status);
+                                super::people::presence_indicator(status, px(20.), cx)
                                     .id("profile-presence")
                                     .absolute()
                                     .left(px(8.))
                                     .bottom(px(8.))
                                     .tooltip(move |window, cx| {
-                                        gpui_component::tooltip::Tooltip::new(if online {
-                                            tr("В сети", "Online")
-                                        } else {
-                                            tr("Не в сети", "Offline")
-                                        })
+                                        gpui_component::tooltip::Tooltip::new(label)
                                         .build(window, cx)
                                     })
                             })),
@@ -1339,85 +1338,16 @@ fn settings_section(title: &'static str, color: gpui::Hsla) -> impl IntoElement 
 struct ModalScene {
     layer: gpui::Stateful<gpui::Div>,
     scrim: gpui::Stateful<gpui::Div>,
-    panel: ScaledModal,
+    panel: gpui::Stateful<gpui::Div>,
+    progress: f32,
 }
 
 impl IntoElement for ModalScene {
     type Element = gpui::Stateful<gpui::Div>;
 
     fn into_element(self) -> Self::Element {
-        let fade = self.panel.progress;
-        self.layer.child(self.scrim.opacity(fade)).child(self.panel)
-    }
-}
-
-// GPUI 0.2 has no transform for a Div subtree. All modal dimensions and typography
-// use rems so the frame and its children share a single scale around the center.
-struct ScaledModal {
-    body: Option<gpui::Stateful<gpui::Div>>,
-    progress: f32,
-}
-
-impl IntoElement for ScaledModal {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
-impl Element for ScaledModal {
-    type RequestLayoutState = (Pixels, AnyElement);
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let rem = window.rem_size() * (0.94 + 0.06 * self.progress);
-        let mut body = self
-            .body
-            .take()
-            .expect("modal should be laid out once")
-            .opacity(self.progress)
-            .into_any_element();
-        let layout = window.with_rem_size(Some(rem), |window| body.request_layout(window, cx));
-        (layout, (rem, body))
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        (rem, body): &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        window.with_rem_size(Some(*rem), |window| body.prepaint(window, cx));
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        (rem, body): &mut Self::RequestLayoutState,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        window.with_rem_size(Some(*rem), |window| body.paint(window, cx));
+        // The background and the panel fade independently, with fixed layout.
+        // No per-frame rem resizing, text relayout or changing hit-box sizes.
+        self.layer.child(self.scrim.opacity(self.progress)).child(self.panel)
     }
 }

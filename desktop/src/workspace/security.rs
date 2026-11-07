@@ -8,9 +8,33 @@ use gpui_component::{
     tooltip::Tooltip,
     Disableable, Icon, IconName, Theme,
 };
-use postline_core::{is_unauthorized, Server, Session, SessionDetails};
+use postline_core::{auth_error_code, is_unauthorized, Server, Session, SessionDetails};
 
-use super::Workspace;
+use super::{AuthMode, Workspace};
+
+enum SignupOutcome {
+    SignedIn(Session, Vec<Server>),
+    VerifyEmail(bool),
+    SignInManually,
+}
+
+fn auth_error_text(error: &anyhow::Error) -> String {
+    match auth_error_code(error) {
+        Some("bad_email") => tr("Некорректный адрес почты.", "Invalid email address.").into(),
+        Some("bad_username") => tr("Имя пользователя: 3–24 символа, буквы, цифры, _ и -.", "Username must be 3–24 letters, digits, _ or -.").into(),
+        Some("bad_password") => tr("Пароль должен содержать от 8 до 128 символов.", "Password must be 8–128 characters.").into(),
+        Some("email_taken") => tr("Эта почта уже используется.", "This email is already registered.").into(),
+        Some("username_taken") => tr("Это имя пользователя недоступно.", "This username is unavailable.").into(),
+        Some("bad_credentials") => tr("Неверная почта или пароль.", "Invalid email or password.").into(),
+        Some("email_not_verified") => tr("Сначала подтвердите адрес почты.", "Verify your email address first.").into(),
+        Some("rate_limited") => tr("Слишком много попыток. Повторите позже.", "Too many attempts. Please try again later.").into(),
+        Some("email_unavailable") => tr("Отправка писем не настроена на сервере.", "Email delivery is not configured on the server.").into(),
+        Some("email_delivery_failed") => tr("Не удалось отправить письмо. Повторите попытку.", "Email delivery failed. Please retry.").into(),
+        Some("register_failed") => tr("Не удалось создать аккаунт. Повторите позже.", "Could not create the account. Please try later.").into(),
+        _ => error.to_string(),
+    }
+}
+
 
 #[derive(Default)]
 pub(super) struct SecurityState {
@@ -25,6 +49,136 @@ pub(super) struct SecurityState {
 }
 
 impl Workspace {
+    pub(super) fn set_auth_mode(&mut self, mode: AuthMode, cx: &mut Context<Self>) {
+        if self.login_pending { return; }
+        self.auth_mode = mode;
+        self.notice = None;
+        self.auth_info = None;
+        cx.notify();
+    }
+
+    pub(super) fn sign_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.login_pending { return; }
+        let email = self.email.read(cx).value().trim().to_owned();
+        let username = self.username.read(cx).value().trim().to_owned();
+        let password = self.password.read(cx).value().to_string();
+        let confirmation = self.confirm_password.read(cx).value().to_string();
+        let error = if !email.contains('@') || email.len() > 254 || !email.contains('.') {
+            Some(tr("Введите корректный адрес почты.", "Enter a valid email address."))
+        } else if !(3..=24).contains(&username.chars().count())
+            || !username.chars().all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '-') {
+            Some(tr("Имя пользователя: 3–24 символа, буквы, цифры, _ и -.", "Username must be 3–24 letters, digits, _ or -."))
+        } else if !(8..=128).contains(&password.chars().count()) {
+            Some(tr("Пароль должен содержать от 8 до 128 символов.", "Password must be 8–128 characters."))
+        } else if password != confirmation {
+            Some(tr("Пароли не совпадают.", "Passwords do not match."))
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            self.notice = Some(error.into());
+            cx.notify();
+            return;
+        }
+        drop(confirmation);
+        self.password = cx.new(|cx| InputState::new(window, cx)
+            .placeholder(tr("Пароль", "Password")).masked(true));
+        self.confirm_password = cx.new(|cx| InputState::new(window, cx)
+            .placeholder(tr("Повторите пароль", "Confirm password")).masked(true));
+        self.login_pending = true;
+        self.notice = None;
+        self.auth_info = None;
+        cx.notify();
+
+        let api = self.api.clone();
+        let key = api.credential_key();
+        let request = self.runtime.spawn(async move {
+            let registration = api.register(&email, &username, &password).await?;
+            if registration.verification_required {
+                return Ok(SignupOutcome::VerifyEmail(registration.email_sent));
+            }
+            let session = match api.login(&email, &password).await {
+                Ok(session) => session,
+                Err(_) => return Ok(SignupOutcome::SignInManually),
+            };
+            drop(password);
+            let servers = match api.servers(&session).await {
+                Ok(servers) => servers,
+                Err(_) => {
+                    let _ = api.logout(&session).await;
+                    return Ok(SignupOutcome::SignInManually);
+                }
+            };
+            Ok(SignupOutcome::SignedIn(session, servers))
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = request.await.map_err(anyhow::Error::from).and_then(|result| result);
+            match result {
+                Ok(SignupOutcome::SignedIn(session, servers)) => {
+                    let write = cx.update(|_, cx| {
+                        cx.write_credentials(&key, "session", session.refresh_token().as_bytes())
+                    });
+                    let saved = match write {
+                        Ok(task) => task.await.is_ok(),
+                        Err(_) => false,
+                    };
+                    let _ = view.update_in(cx, |view, window, cx| {
+                        view.open_session(session, servers, saved, window, cx);
+                    });
+                }
+                Ok(SignupOutcome::VerifyEmail(sent)) => {
+                    let _ = view.update_in(cx, |view, _, cx| {
+                        view.login_pending = false;
+                        view.auth_mode = AuthMode::VerifyEmail;
+                        view.auth_info = Some(if sent {
+                            tr("Мы отправили ссылку подтверждения на вашу почту. После подтверждения войдите в аккаунт.", "We emailed you a verification link. After verifying, sign in to your account.")
+                        } else {
+                            tr("Аккаунт создан, но письмо пока не отправлено. Попробуйте отправить его снова.", "Account created, but the email could not be sent. Please try resending it.")
+                        }.into());
+                        cx.notify();
+                    });
+                }
+                Ok(SignupOutcome::SignInManually) => {
+                    let _ = view.update_in(cx, |view, _, cx| {
+                        view.login_pending = false;
+                        view.auth_mode = AuthMode::SignIn;
+                        view.auth_info = Some(tr("Аккаунт создан! Теперь войдите с вашей почтой и паролем.", "Account created! Sign in with your email and password.").into());
+                        cx.notify();
+                    });
+                }
+                Err(error) => {
+                    let _ = view.update_in(cx, |view, _, cx| {
+                        view.login_pending = false;
+                        view.notice = Some(auth_error_text(&error));
+                        cx.notify();
+                    });
+                }
+            }
+        }).detach();
+    }
+
+    pub(super) fn resend_verification(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.login_pending { return; }
+        let email = self.email.read(cx).value().trim().to_owned();
+        self.login_pending = true;
+        self.notice = None;
+        self.auth_info = None;
+        cx.notify();
+        let api = self.api.clone();
+        let request = self.runtime.spawn(async move { api.resend_verification(&email).await });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = request.await.map_err(anyhow::Error::from).and_then(|result| result);
+            let _ = view.update_in(cx, |view, _, cx| {
+                view.login_pending = false;
+                match result {
+                    Ok(()) => view.auth_info = Some(tr("Если почта ожидает подтверждения, мы отправили новую ссылку.", "If your email is awaiting verification, a new link has been sent.").into()),
+                    Err(error) => view.notice = Some(auth_error_text(&error)),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     pub(super) fn sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.login_pending {
             return;
@@ -44,6 +198,7 @@ impl Workspace {
         });
         self.login_pending = true;
         self.notice = None;
+        self.auth_info = None;
         cx.notify();
 
         let api = self.api.clone();
@@ -71,7 +226,7 @@ impl Workspace {
                     });
                     let saved = match write {
                         Ok(task) => task.await.is_ok(),
-                        Err(_) => return,
+                        Err(_) => false,
                     };
                     let _ = view.update_in(cx, |view, window, cx| {
                         view.open_session(session, servers, saved, window, cx);
@@ -80,10 +235,7 @@ impl Workspace {
                 Err(error) => {
                     let _ = view.update_in(cx, |view, _, cx| {
                         view.login_pending = false;
-                        view.notice = Some(crate::locale::localized_format!(
-                            "Вход · {error}",
-                            "Sign-in · {error}"
-                        ));
+                        view.notice = Some(auth_error_text(&error));
                         cx.notify();
                     });
                 }
@@ -176,12 +328,15 @@ impl Workspace {
         self.login_pending = false;
         self.restore_retry = false;
         self.notice = None;
+        self.auth_info = None;
+        self.auth_mode = AuthMode::SignIn;
         self.security = SecurityState {
             saved,
             ..Default::default()
         };
         self.load_account_avatar(session.user.avatar_url.clone(), cx);
         self.session = Some(session);
+        self.start_global_presence(window, cx);
         for server in &servers {
             self.load_server_icon(server, cx);
         }
@@ -324,7 +479,14 @@ impl Workspace {
         self.delete_pending = false;
         self.dismiss_modal_now(window, cx);
         self.server_action_error = None;
+        if let Some(watch) = self.presence_watch.take() { watch.abort(); }
+        self.presence_activity = None;
+        self.presence_menu_open = false;
+        self.presence_pending = false;
+        self.presence_mode = "online".into();
         self.session = None;
+        self.embed_drafts.clear();
+        self.embed_editor = None;
         self.security = SecurityState::default();
         self.account_avatar = None;
         self.image_cache = super::people::new_cache();

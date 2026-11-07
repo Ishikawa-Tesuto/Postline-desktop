@@ -59,6 +59,16 @@ impl ServerSettings {
     pub(super) fn target_name(&self) -> &str {
         &self.original.name
     }
+
+    pub(super) fn normalize_roles(&mut self) {
+        let base_id = format!("r_{}_member", self.original.id);
+        // @everyone is always displayed last, even when old data contains
+        // arbitrary/duplicate positions.
+        self.roles.sort_by(|a, b| {
+            (a.id == base_id).cmp(&(b.id == base_id))
+                .then_with(|| b.position.cmp(&a.position))
+        });
+    }
 }
 
 impl Workspace {
@@ -477,16 +487,15 @@ impl Workspace {
         settings.error = None;
         let task = self.runtime.spawn(async move {
             if create {
-                return api
-                    .create_role(&session, &id, &name)
-                    .await
-                    .map(|role| (vec![role], None));
+                let role = api.create_role(&session, &id, &name).await?;
+                let roles = api.server_roles(&session, &id).await?;
+                return Ok((roles, None, Some(role.id)));
             }
             tokio::try_join!(
                 api.server_roles(&session, &id),
                 api.server_members(&session, &id)
             )
-            .map(|(roles, members)| (roles, Some(members)))
+            .map(|(roles, members)| (roles, Some(members), None))
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = task
@@ -506,21 +515,23 @@ impl Workspace {
                 };
                 settings.pending = false;
                 match result {
-                    Ok((mut roles, None)) => {
-                        let created = roles[0].id.clone();
-                        settings.roles.append(&mut roles);
-                        settings
-                            .roles
-                            .sort_by_key(|role| std::cmp::Reverse(role.position));
+                    Ok((roles, None, Some(created))) => {
+                        settings.roles = roles;
+                        settings.normalize_roles();
                         settings
                             .new_role
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         view.open_role(Some(created), window, cx);
                     }
-                    Ok((roles, Some(members))) => {
+                    Ok((roles, Some(members), _)) => {
                         settings.roles = roles;
+                        settings.normalize_roles();
                         settings.role_members = members;
                     }
+                    Ok((roles, None, None)) => {
+                        settings.roles = roles;
+                        settings.normalize_roles();
+                    },
                     Err(error) => settings.error = Some(error.to_string()),
                 }
                 cx.notify();
@@ -639,6 +650,11 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_4()
+            .p_4()
+            .rounded(Theme::global(cx).radius)
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.sidebar)
             .min_w(px(0.))
             .when(!wide, |fields| fields.w_full())
             .flex_1()
@@ -646,7 +662,16 @@ impl Workspace {
                 div()
                     .text_lg()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(tr("Профиль сервера", "Server profile")),
+                    .child(tr("Основная информация", "General information")),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(colors.muted_foreground)
+                    .child(tr(
+                        "Название, которое увидят все участники вашего сервера.",
+                        "The name everyone sees when they join this server.",
+                    )),
             )
             .child(
                 div()
@@ -662,6 +687,9 @@ impl Workspace {
                     .justify_end()
                     .gap_2()
                     .flex_wrap()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(colors.border)
                     .child(
                         super::controls::labelled_action(
                             "cancel-server-settings",
@@ -694,12 +722,23 @@ impl Workspace {
             .child(fields)
             .child(
                 div()
-                    .min_w(px(180.))
-                    .w(px(190.))
+                    .min_w(px(220.))
+                    .w(px(234.))
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_3()
+                    .p_3()
+                    .rounded(Theme::global(cx).radius)
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.sidebar)
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(tr("Оформление", "Appearance")),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -810,7 +849,9 @@ impl Workspace {
         let body = div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_4()
+            .p_3()
+            .w_full()
             .child(if settings.roles_tab {
                 roles.into_any_element()
             } else {
@@ -841,11 +882,11 @@ impl Workspace {
         };
         div()
             .relative()
-            .w(px(190.))
+            .w(px(208.))
             .max_w_full()
             .overflow_hidden()
             .rounded(Theme::global(cx).radius)
-            .h(px(107.))
+            .h(px(118.))
             .bg(colors.sidebar)
             .border_1()
             .border_color(colors.border)

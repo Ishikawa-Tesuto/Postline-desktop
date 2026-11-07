@@ -22,6 +22,8 @@ struct ThemeTokens {
 struct PresenceTokens {
     radius: Option<f32>,
     online: Option<String>,
+    idle: Option<String>,
+    dnd: Option<String>,
     offline: Option<String>,
     border: Option<String>,
     offline_symbol: Option<String>,
@@ -31,6 +33,8 @@ struct PresenceTokens {
 pub(crate) struct PresenceStyle {
     pub(crate) radius: Pixels,
     pub(crate) online: Hsla,
+    pub(crate) idle: Hsla,
+    pub(crate) dnd: Hsla,
     pub(crate) offline: Hsla,
     pub(crate) border: Hsla,
     pub(crate) offline_symbol: Hsla,
@@ -52,6 +56,8 @@ impl ThemeOverrides {
             }
             for (target, value) in [
                 (&mut style.online, &tokens.online),
+                (&mut style.idle, &tokens.idle),
+                (&mut style.dnd, &tokens.dnd),
                 (&mut style.offline, &tokens.offline),
                 (&mut style.border, &tokens.border),
                 (&mut style.offline_symbol, &tokens.offline_symbol),
@@ -71,6 +77,8 @@ pub(crate) fn presence_style(size: Pixels, cx: &App) -> PresenceStyle {
     let base = PresenceStyle {
         radius: theme.radius,
         online: theme.colors.success,
+        idle: gpui::rgb(0xf0b232).into(),
+        dnd: gpui::rgb(0xed4245).into(),
         offline: theme.colors.muted_foreground,
         border: theme.colors.background,
         offline_symbol: theme.colors.sidebar,
@@ -100,6 +108,8 @@ mod tests {
         PresenceStyle {
             radius: px(0.),
             online: gpui::rgb(0x008844).into(),
+            idle: gpui::rgb(0xeebb33).into(),
+            dnd: gpui::rgb(0xdd3333).into(),
             offline: gpui::rgb(0x888888).into(),
             border: gpui::rgb(0x111111).into(),
             offline_symbol: gpui::rgb(0x222222).into(),

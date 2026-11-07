@@ -4,6 +4,7 @@ mod channel_layout;
 mod channel_list;
 pub(crate) mod chat;
 mod controls;
+mod embeds;
 mod home;
 mod members;
 pub(crate) mod modals;
@@ -16,19 +17,19 @@ mod security;
 mod selection;
 mod server_settings;
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
 
 use gpui::{
     px, AppContext, ClipboardItem, Context, Entity, ListAlignment, ListState, RenderImage, Window,
 };
 use gpui_component::input::InputState;
 use postline_core::{
-    watch_channel, Api, Category, Channel, Delta, GatewayEvent, History, Member, Server,
+    watch_channel, watch_presence, Api, Category, Channel, Delta, GatewayEvent, PresenceEvent, History, Member, Server,
     ServerAccess, Session, Timeline, TimelineChange, PAGE_SIZE,
 };
 use tokio::{
     runtime::Handle,
-    sync::{mpsc, Semaphore},
+    sync::{mpsc, watch, Semaphore},
     task::AbortHandle,
 };
 
@@ -70,15 +71,31 @@ impl ServerAction {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthMode {
+    SignIn,
+    Register,
+    VerifyEmail,
+}
+
 pub struct Workspace {
+    base_surface: Entity<render::WorkspaceSurface>,
     history_surface: Entity<render::WorkspaceSurface>,
     modal_surface: Entity<render::WorkspaceSurface>,
+    modal_content_surface: Entity<render::WorkspaceSurface>,
     menu_surface: Entity<render::WorkspaceSurface>,
+    profile_menu_surface: Entity<render::WorkspaceSurface>,
     api: Api,
     runtime: Handle,
     email: Entity<InputState>,
+    username: Entity<InputState>,
     password: Entity<InputState>,
+    confirm_password: Entity<InputState>,
+    auth_mode: AuthMode,
+    auth_info: Option<String>,
     draft: Entity<InputState>,
+    embed_drafts: HashMap<String, Vec<postline_core::Embed>>,
+    embed_editor: Option<embeds::EmbedEditor>,
     home: home::Home,
     chat_focus: gpui::FocusHandle,
     selection: Option<selection::Selection>,
@@ -131,6 +148,12 @@ pub struct Workspace {
     channel_revision: u64,
     stream_revision: u64,
     watch: Option<AbortHandle>,
+    presence_watch: Option<AbortHandle>,
+    presence_activity: Option<watch::Sender<bool>>,
+    last_ui_activity: Instant,
+    presence_mode: String,
+    presence_menu_open: bool,
+    presence_pending: bool,
     login_pending: bool,
     channels_pending: bool,
     send_pending: bool,
@@ -147,6 +170,7 @@ impl Workspace {
         let handle = window.window_handle();
         cx.observe_keystrokes(move |view, event, window, cx| {
             if window.window_handle() == handle {
+                if view.note_ui_activity() { cx.notify(); }
                 view.focus_composer_on_typing(event, window, cx);
             }
         })
@@ -170,23 +194,51 @@ impl Workspace {
         )
         .detach();
         Self {
+            base_surface: cx.new(|cx| {
+                // Animation surfaces notify themselves, leaving this sibling clean.
+                // Data and appearance changes still rebuild the live interface.
+                cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+                cx.observe_global::<gpui_component::Theme>(|_, cx| cx.notify()).detach();
+                cx.observe_global::<crate::appearance::AppearancePreferences>(|_, cx| cx.notify()).detach();
+                cx.observe_global::<crate::appearance::ThemeOverrides>(|_, cx| cx.notify()).detach();
+                render::WorkspaceSurface::Base(workspace.downgrade())
+            }),
             history_surface: cx.new(|cx| {
                 cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
                 render::WorkspaceSurface::History(workspace.downgrade())
             }),
             modal_surface: cx.new(|_| render::WorkspaceSurface::Modal(workspace.downgrade())),
+            modal_content_surface: cx.new(|cx| {
+                // Rebuild modal content only when Workspace state changes.
+                // Frame-to-frame opacity animation notifies modal_surface instead.
+                cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+                render::WorkspaceSurface::ModalContent(workspace.downgrade())
+            }),
             menu_surface: cx.new(|_| render::WorkspaceSurface::Menu(workspace.downgrade())),
+            profile_menu_surface: cx.new(|_| render::WorkspaceSurface::ProfileMenu(workspace.downgrade())),
             api,
             runtime,
             email: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(tr("Электронная почта", "Email"))
+            }),
+            username: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(tr("Имя пользователя", "Username"))
             }),
             password: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(tr("Пароль", "Password"))
                     .masked(true)
             }),
+            confirm_password: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(tr("Повторите пароль", "Confirm password"))
+                    .masked(true)
+            }),
+            auth_mode: AuthMode::SignIn,
+            auth_info: None,
             draft,
+            embed_drafts: HashMap::new(),
+            embed_editor: None,
             home: home::Home::new(window, cx),
             chat_focus: cx.focus_handle(),
             selection: None,
@@ -239,6 +291,12 @@ impl Workspace {
             channel_revision: 0,
             stream_revision: 0,
             watch: None,
+            presence_watch: None,
+            presence_activity: None,
+            last_ui_activity: Instant::now(),
+            presence_mode: "online".into(),
+            presence_menu_open: false,
+            presence_pending: false,
             login_pending: false,
             channels_pending: false,
             send_pending: false,
@@ -248,6 +306,109 @@ impl Workspace {
             connection: String::new(),
             notice: None,
         }
+    }
+
+    /// Only an actual idle/active transition needs a workspace repaint.
+    /// Mouse movement normally updates the timestamp without invalidating the UI.
+    fn note_ui_activity(&mut self) -> bool {
+        self.last_ui_activity = Instant::now();
+        self.presence_activity.as_ref().is_some_and(|tx| tx.send_if_modified(|idle| {
+            if *idle { *idle = false; true } else { false }
+        }))
+    }
+
+    fn update_presence_idle(&mut self) -> bool {
+        let should_idle = self.last_ui_activity.elapsed() >= Duration::from_secs(5 * 60);
+        self.presence_activity.as_ref().is_some_and(|tx| tx.send_if_modified(|idle| {
+            if *idle != should_idle { *idle = should_idle; true } else { false }
+        }))
+    }
+
+    fn own_presence_status(&self) -> &str {
+        if self.presence_mode == "online"
+            && self.presence_activity.as_ref().is_some_and(|tx| *tx.borrow())
+        {
+            "idle"
+        } else {
+            &self.presence_mode
+        }
+    }
+
+    /// Starts when the account signs in, not when a channel is selected.
+    fn start_global_presence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(watch) = self.presence_watch.take() { watch.abort(); }
+        let Some(session) = self.session.clone() else { return; };
+        let user_id = session.user.id.clone();
+        let revision = self.account_revision;
+        let api = self.api.clone();
+        let status_session = session.clone();
+        let status_task = self.runtime.spawn(async move { api.my_presence(&status_session).await });
+        cx.spawn(async move |view, cx| {
+            let result = status_task.await;
+            let _ = view.update(cx, |view, cx| {
+                if view.account_revision != revision || view.presence_pending { return; }
+                if let Ok(Ok(status)) = result {
+                    view.presence_mode = status;
+                    cx.notify();
+                }
+            });
+        }).detach();
+
+        self.last_ui_activity = Instant::now();
+        let (activity_tx, activity_rx) = watch::channel(false);
+        self.presence_activity = Some(activity_tx);
+        let (sender, mut receiver) = mpsc::channel(128);
+        let watch = self.runtime.spawn(watch_presence(self.api.clone(), session, sender, activity_rx));
+        self.presence_watch = Some(watch.abort_handle());
+        cx.spawn_in(window, async move |view, cx| {
+            while let Some(event) = receiver.recv().await {
+                let result = view.update_in(cx, |view, _, cx| {
+                    if view.account_revision != revision { return false; }
+                    match event {
+                        PresenceEvent::Update { user_id: ref target, status: ref next } => {
+                            if target != &user_id {
+                                view.home.update_friend_presence(target, next);
+                                if let Some(Ok(members)) = &mut view.server_members {
+                                    for member in members {
+                                        if member.user_id == *target { member.status = Some(next.clone()); }
+                                    }
+                                }
+                            }
+                        }
+                        PresenceEvent::Preference(ref status) => {
+                            if !view.presence_pending { view.presence_mode = status.clone(); }
+                        }
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(result, Ok(true)) { break; }
+            }
+        }).detach();
+    }
+
+    fn set_global_presence(&mut self, status: &'static str, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else { return; };
+        if self.presence_pending { return; }
+        self.presence_menu_open = false;
+        self.presence_pending = true;
+        let revision = self.account_revision;
+        let api = self.api.clone();
+        let task = self.runtime.spawn(async move { api.set_presence(&session, status).await });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |view, cx| {
+                if view.account_revision != revision { return; }
+                view.presence_pending = false;
+                match result {
+                    Ok(Ok(saved)) => { view.presence_mode = saved; }
+                    Ok(Err(error)) => view.notice = Some(error.to_string()),
+                    Err(error) => view.notice = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
     }
 
     fn request_icon(&self, source: String) -> tokio::task::JoinHandle<Option<Arc<RenderImage>>> {
@@ -718,7 +879,11 @@ impl Workspace {
         }
         let input = self.composer_input().clone();
         let draft = input.read(cx).value().to_string();
-        if draft.trim().is_empty() {
+        let cards = match edit_id {
+            None => self.embed_drafts.get(&channel.id).cloned().unwrap_or_default(),
+            Some(id) => self.own_message(id).map(|m| m.embeds.clone()).unwrap_or_default(),
+        };
+        if draft.trim().is_empty() && cards.is_empty() {
             return;
         }
         if draft.chars().count() > MESSAGE_LIMIT {
@@ -737,11 +902,14 @@ impl Workspace {
         let api = self.api.clone();
         let id = channel.id.clone();
         let content = draft.clone();
+        let sent_cards = cards.clone();
+        let account_revision = self.account_revision;
+        let sent_channel = id.clone();
         let revision = self.channel_revision;
         let request = self.runtime.spawn(async move {
             match edit_id {
                 Some(id) => api.edit_message(&session, id, &content).await,
-                None => api.send(&session, &id, &content).await,
+                None => api.send(&session, &id, &content, &cards).await,
             }
         });
         let action = if edit_id.is_some() {
@@ -752,6 +920,16 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = request.await;
             let _ = this.update_in(cx, |view, window, cx| {
+                if view.account_revision != account_revision {
+                    return;
+                }
+                if edit_id.is_none()
+                    && matches!(&result, Ok(Ok(())))
+                    && view.embed_drafts.get(&sent_channel) == Some(&sent_cards)
+                {
+                    view.embed_drafts.remove(&sent_channel);
+                    cx.notify();
+                }
                 if revision != view.channel_revision {
                     return;
                 }

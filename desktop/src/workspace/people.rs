@@ -174,6 +174,15 @@ impl Workspace {
         sources: impl IntoIterator<Item = String>,
         cx: &mut Context<Self>,
     ) {
+        self.prefetch_images(sources, decode_icon, cx);
+    }
+
+    pub(super) fn prefetch_images(
+        &self,
+        sources: impl IntoIterator<Item = String>,
+        decode: fn(Vec<u8>) -> Option<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) {
         let sources: std::collections::HashSet<_> = sources
             .into_iter()
             .filter(|source| !source.is_empty())
@@ -186,21 +195,21 @@ impl Workspace {
                 .map(|cache| {
                     match cache
                         .entries
-                        .get(&(source.clone(), decode_icon as *const () as usize))
+                        .get(&(source.clone(), decode as *const () as usize))
                         .and_then(|cell| cell.get())
                     {
                         Some((Some(_), _)) => false,
                         Some((None, at)) => at.elapsed() > Duration::from_secs(30),
                         None => !cache
                             .entries
-                            .contains_key(&(source.clone(), decode_icon as *const () as usize)),
+                            .contains_key(&(source.clone(), decode as *const () as usize)),
                     }
                 })
                 .unwrap_or(false);
             if !should_request {
                 continue;
             }
-            let request = self.request_icon(source.clone());
+            let request = self.request_image(source.clone(), decode);
             cx.spawn(async move |view, cx| {
                 let _ = request.await;
                 let _ = view.update(cx, |view, cx| {
@@ -219,7 +228,11 @@ impl Workspace {
                         if view.author_avatar_source(
                             &message.author_id,
                             message.author_avatar_url.as_deref(),
-                        ) == Some(&source)
+                        ) == Some(&source) || message.embeds.iter().any(|e| {
+                            e.image_url.as_ref() == Some(&source) || e.thumbnail_url.as_ref() == Some(&source)
+                                || e.author.as_ref().and_then(|a| a.icon_url.as_ref()) == Some(&source)
+                                || e.footer.as_ref().and_then(|a| a.icon_url.as_ref()) == Some(&source)
+                        })
                         {
                             view.refresh_message_row(index);
                         }
@@ -232,24 +245,59 @@ impl Workspace {
     }
 }
 
-/// The same theme tokens are used by profile and compact friend badges.
-pub(super) fn presence_indicator(online: bool, size: Pixels, cx: &App) -> Div {
+/// Public presence is global to a user; the server-specific profile only changes
+/// nicknames, roles and artwork, not the presence color or shape.
+pub(super) fn presence_label(status: &str) -> &'static str {
+    match status {
+        "online" => crate::locale::tr("В сети", "Online"),
+        "idle" => crate::locale::tr("Не активен", "Idle"),
+        "dnd" => crate::locale::tr("Не беспокоить", "Do not disturb"),
+        "invisible" => crate::locale::tr("Невидимый", "Invisible"),
+        _ => crate::locale::tr("Не в сети", "Offline"),
+    }
+}
+
+/// Respects theme-specific indicator radius and colors, including Paper A3.
+pub(super) fn presence_indicator(status: &str, size: Pixels, cx: &App) -> Div {
     let style = crate::appearance::presence_style(size, cx);
     let border = if size >= px(16.) { px(2.) } else { px(1.) };
+    let color = match status {
+        "online" => style.online,
+        "idle" => style.idle,
+        "dnd" => style.dnd,
+        _ => style.offline,
+    };
     div()
         .size(size)
         .rounded(style.radius)
         .border(border)
         .border_color(style.border)
-        .bg(if online { style.online } else { style.offline })
+        .bg(color)
         .flex()
         .items_center()
         .justify_center()
-        .when(!online, |badge| {
+        .when(status == "dnd", |badge| {
+            badge.child(
+                div()
+                    .w(size * 0.52)
+                    .h((size * 0.14).max(px(1.)))
+                    .rounded(px(1.))
+                    .bg(style.offline_symbol),
+            )
+        })
+        .when(status == "offline" || status == "invisible", |badge| {
             badge.child(
                 div()
                     .size(size * 0.4)
                     .rounded(style.radius.min(size * 0.2))
+                    .bg(style.offline_symbol),
+            )
+        })
+        .when(status == "idle", |badge| {
+            badge.child(
+                div()
+                    .size(size * 0.42)
+                    .rounded(style.radius.min(size * 0.21))
                     .bg(style.offline_symbol),
             )
         })

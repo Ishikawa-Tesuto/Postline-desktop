@@ -2,7 +2,7 @@ use super::*;
 use crate::appearance::AppearancePreferences;
 use crate::workspace::motion::Motion;
 use gpui::{actions, anchored, point, AnyElement, App, FocusHandle, KeyBinding, Pixels, Point};
-use gpui_component::Selectable;
+use gpui_component::{button::{Button, ButtonVariants}, Selectable};
 
 const CONTEXT: &str = "PostlineProfileMenu";
 actions!(
@@ -207,23 +207,25 @@ impl Workspace {
     pub(in crate::workspace) fn profile_popover_layer(
         &self,
         window: &mut Window,
+        surface: gpui::EntityId,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let menu = self.profile_popover.as_ref()?;
-        let Some(ModalContent::Profile { scope, own, .. }) =
+        let Some(ModalContent::Profile { scope, .. }) =
             self.modal.as_ref().map(|m| &m.content)
         else {
             return None;
         };
         let colors = Theme::global(cx).colors;
-        let progress = menu.motion.frame(window, cx.entity().entity_id());
+        let progress = menu.motion.frame(window, surface);
         let mut body = div()
             .id("profile-popover")
             .key_context(CONTEXT)
             .track_focus(&menu.focus)
             .tab_group()
             .occlude()
-            .w(px(252.))
+            .w(px(260.))
+            .min_w(px(260.))
             .max_w(gpui::relative(0.9))
             .p_2()
             .bg(colors.popover)
@@ -260,10 +262,12 @@ impl Workspace {
             let server = &scope.server.as_ref()?.0;
             let choices = self.profile_role_choices(scope, cx);
             let empty = choices.is_empty();
-            body = body.child(Input::new(&menu.search)).child(
+            body = body.child(div().w_full().child(Input::new(&menu.search))).child(
                 div()
                     .id("profile-role-options")
                     .track_scroll(&menu.scroll)
+                    .w_full()
+                    .min_w(px(0.))
                     .max_h(px(240.))
                     .overflow_y_scroll()
                     .flex()
@@ -272,9 +276,13 @@ impl Workspace {
                     .children(choices.into_iter().enumerate().map(|(index, role)| {
                         let id = role.id.clone();
                         let assigned = has_role(member, role, server);
-                        super::super::controls::row_button(SharedString::from(format!(
+                        Button::new(SharedString::from(format!(
                             "profile-role-{id}"
                         )))
+                        .ghost()
+                        .w_full()
+                        .min_h(px(34.))
+                        .justify_start()
                         .selected(index == menu.cursor)
                         .disabled(scope.changing || role.can_assign == Some(false))
                         .child(
@@ -283,7 +291,7 @@ impl Workspace {
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
-                                .flex_1()
+                                .w_full()
                                 .min_w(px(0.))
                                 .child(role_badge(role, cx))
                                 .child(div().w(px(16.)).flex_shrink_0().when(assigned, |check| {
@@ -324,18 +332,6 @@ impl Workspace {
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.close_profile_popover(window, cx);
                         view.select_profile_scope(selected, cx);
-                    })),
-                );
-            }
-            if *own {
-                body = body.child(
-                    super::super::controls::navigation_row(
-                        "profile-edit-menu",
-                        tr("Изменить профиль", "Edit profile"),
-                    )
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.close_profile_popover(window, cx);
-                        view.open_profile_editor(window, cx);
                     })),
                 );
             }

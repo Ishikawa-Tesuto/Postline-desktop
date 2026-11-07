@@ -6,7 +6,7 @@ It brings communities, channels, and real-time conversations into a clean, focus
 
 ## Features
 
-- **Accounts** — sign in with an existing account.
+- **Accounts** — register a new account, sign in, and verify an email address when required by the server.
 - **Communities** — create communities, switch between them, or join using an invitation code.
 - **Text channels** — browse channels and exchange messages in real time.
 - **Message history** — load earlier conversations in batches of 50 messages.
@@ -62,8 +62,7 @@ The client appends `/gateway` to the configured WebSocket base URL. It uses
 `http://127.0.0.1:8080` by default for local development; set
 `POSTLINE_API_BASE_URL` to the real HTTPS API endpoint for a deployed server.
 The WebSocket URL is derived automatically when no separate override is set.
-Unencrypted connections are supported only for loopback addresses. Session
-data is stored in memory rather than persisted to disk.
+Unencrypted connections are supported only for loopback addresses. Refresh tokens are stored in the operating system keyring when available; otherwise the session lasts only until the app closes.
 
 ## Project Structure
 
@@ -86,6 +85,6 @@ These tests cover message-history merging and real-time event handling.
 
 ## Development Status
 
-Postline is a work in progress. Attachments are currently represented by text placeholders. Voice communication, direct messages, in-app registration, and a mobile interface are not part of this desktop milestone.
+Postline is a work in progress. Attachments are currently represented by text placeholders. Voice communication and the mobile interface are still under development.
 
 Dependencies are locked through `Cargo.lock` for reproducible builds. On Linux, `libc` is currently pinned to `0.2.189` because of an upstream compatibility issue involving GPUI `0.2.2`, `xattr` `0.2.3`, and `ENOATTR`.

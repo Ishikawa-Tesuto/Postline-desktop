@@ -2,11 +2,13 @@ mod api;
 mod gateway;
 pub mod locale;
 mod timeline;
+mod embeds;
+pub use embeds::{Embed, EmbedAuthor, EmbedFooter, EmbedField, valid_url};
 
 pub use api::{
-    is_unauthorized, Api, Category, Channel, ChannelDraft, ChannelOverwrite, Config, DirectMessage,
-    History, Member, Profile, Relationship, RelationshipType, Role, RolePatch, Server,
+    auth_error_code, is_unauthorized, Api, Category, Channel, ChannelDraft, ChannelOverwrite, Config, DirectMessage,
+    History, Member, Profile, Registration, Relationship, RelationshipType, Role, RolePatch, Server,
     ServerAccess, ServerPatch, ServerProfile, Session, SessionDetails, User, PAGE_SIZE,
 };
-pub use gateway::{watch_channel, GatewayEvent};
+pub use gateway::{watch_channel, watch_presence, GatewayEvent, PresenceEvent};
 pub use timeline::{Delta, Message, Timeline, TimelineChange};

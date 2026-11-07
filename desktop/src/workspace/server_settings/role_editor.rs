@@ -14,8 +14,13 @@ use postline_core::{Member, Role, RolePatch};
 use super::ServerSettings;
 use crate::workspace::{modals::ModalContent, render::parse_role_color, Workspace};
 
-fn permissions() -> [(&'static str, &'static str, &'static str); 11] {
+fn permissions() -> [(&'static str, &'static str, &'static str); 12] {
     [
+        (
+            "createEmbeds",
+            tr("Создавать Embed", "Create embeds"),
+            tr("Публиковать оформленные карточки сообщений.", "Publish rich message cards."),
+        ),
         (
             "viewChannel",
             tr("Видеть каналы", "View channels"),
@@ -99,6 +104,30 @@ fn permissions() -> [(&'static str, &'static str, &'static str); 11] {
             ),
         ),
     ]
+}
+
+#[derive(Clone)]
+struct RoleDrag {
+    server: String,
+    role: String,
+    name: String,
+    modal_sequence: usize,
+}
+
+impl gpui::Render for RoleDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = Theme::global(cx).colors;
+        div()
+            .px_3()
+            .py_2()
+            .bg(colors.popover)
+            .text_sm()
+            .text_color(colors.foreground)
+            .border_1()
+            .border_color(colors.list_active_border)
+            .rounded(Theme::global(cx).radius)
+            .child(self.name.clone())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -356,7 +385,7 @@ impl Workspace {
                 .await
                 .map_err(anyhow::Error::from)
                 .and_then(|result| result);
-            let _ = view.update_in(cx, |view, _, cx| {
+            let _ = view.update_in(cx, |view, window, cx| {
                 if view.modal.as_ref().map(|modal| modal.sequence) != Some(sequence) {
                     return;
                 }
@@ -388,11 +417,106 @@ impl Workspace {
                 }
                 if refresh_members {
                     view.refresh_server_members(cx);
+                    view.reload_layout(None, window, cx);
                 }
                 cx.notify();
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    fn move_role_before(
+        &mut self,
+        dragged: &RoleDrag,
+        before: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if dragged.modal_sequence != self.modal_sequence
+            || !(self.can_manage_server() || self.server_access.manage_roles)
+            || dragged.role == before
+        {
+            return;
+        }
+        let owner = self.owns_selected_server();
+        let (Some(session), Some(modal)) = (self.session.clone(), self.modal.as_mut()) else {
+            return;
+        };
+        let ModalContent::ServerSettings(settings) = &mut modal.content else {
+            return;
+        };
+        if settings.pending || settings.original.id != dragged.server {
+            return;
+        }
+        if settings.has_unsaved_role(cx) {
+            settings.error = Some(tr(
+                "Сначала сохраните изменения роли.",
+                "Save the current role changes before reordering.",
+            ).into());
+            cx.notify();
+            return;
+        }
+        let Some(source) = settings.roles.iter().find(|role| role.id == dragged.role) else {
+            return;
+        };
+        if settings.base_role(source) || source.is_managed ||
+            (!owner && source.can_assign != Some(true)) {
+            return;
+        }
+        let original: Vec<String> = settings.roles.iter().map(|role| role.id.clone()).collect();
+        let Some(source_index) = original.iter().position(|id| id == &dragged.role) else {
+            return;
+        };
+        let Some(target_index) = original.iter().position(|id| id == before) else {
+            return;
+        };
+        let base = format!("r_{}_member", settings.original.id);
+        let mut order = original.clone();
+        order.remove(source_index);
+        let Some(mut index) = order.iter().position(|id| id == before) else { return; };
+        // Dropping down places the role after the hovered row. @everyone is
+        // the bottom anchor and must never have roles inserted underneath it.
+        if source_index < target_index && before != base {
+            index += 1;
+        }
+        order.insert(index, dragged.role.clone());
+        if order == original {
+            return;
+        }
+        let server = settings.original.id.clone();
+        let sequence = modal.sequence;
+        settings.pending = true;
+        settings.error = None;
+        let api = self.api.clone();
+        let request = self.runtime.spawn(async move {
+            api.reorder_roles(&session, &server, &order).await
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = request.await.map_err(anyhow::Error::from).and_then(|result| result);
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.modal.as_ref().map(|modal| modal.sequence) != Some(sequence) {
+                    return;
+                }
+                let Some(settings) = view.role_settings_mut() else { return; };
+                settings.pending = false;
+                match result {
+                    Ok(roles) => {
+                        if let Some(editor) = settings.role_editor.as_mut() {
+                            if let Some(role) = roles.iter().find(|role| role.id == editor.original.id) {
+                                editor.original = role.clone();
+                            }
+                        }
+                        settings.roles = roles;
+                        settings.normalize_roles();
+                        view.refresh_server_members(cx);
+                        view.reload_layout(None, window, cx);
+                    }
+                    Err(error) => settings.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        }).detach();
         cx.notify();
     }
 
@@ -448,25 +572,46 @@ impl Workspace {
                     ),
             )
             .child(Input::new(&settings.role_search));
-        if let Some(base) = settings.roles.iter().find(|role| settings.base_role(role)) {
-            content = content.child(self.role_list_row(settings, base, cx));
-        }
         let matched: Vec<_> = settings
             .roles
             .iter()
             .filter(|role| !settings.base_role(role) && role.name.to_lowercase().contains(&search))
             .collect();
+        content = content.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .mt_2()
+                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(
+                    tr("Иерархия ролей", "Role hierarchy")
+                ))
+                .child(div().text_xs().text_color(colors.muted_foreground).child(
+                    tr("Перетащите роль для изменения порядка", "Drag roles to reorder")
+                )),
+        );
         content
             .when(settings.pending && settings.roles.is_empty(), |body| {
                 body.child(tr("Загрузка…", "Loading…"))
             })
-            .when(!settings.pending && matched.is_empty(), |body| {
+            .when(!settings.pending && matched.is_empty() && !search.is_empty(), |body| {
                 body.child(tr("Роли не найдены.", "No roles found."))
             })
-            .children(
-                matched
-                    .into_iter()
-                    .map(|role| self.role_list_row(settings, role, cx)),
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .border_1()
+                    .border_color(colors.border)
+                    .rounded(Theme::global(cx).radius)
+                    .children(matched.into_iter().map(|role| self.role_list_row(settings, role, cx)))
+                    .when(search.is_empty(), |list| {
+                        list.children(settings.roles.iter().filter(|role| settings.base_role(role))
+                            .map(|role| self.role_list_row(settings, role, cx)))
+                    }),
             )
             .into_any_element()
     }
@@ -484,35 +629,58 @@ impl Workspace {
             .iter()
             .filter(|member| settings.is_assigned(role, member))
             .count();
-        let label = if settings.base_role(role) {
-            tr("Базовая роль · @everyone", "Default role · @everyone").into()
-        } else {
-            role.name.clone()
+        let label = if settings.base_role(role) { "@everyone".to_owned() } else { role.name.clone() };
+        let draggable = !settings.base_role(role) && !role.is_managed &&
+            (self.owns_selected_server() || role.can_assign == Some(true));
+        let drag = RoleDrag {
+            server: settings.original.id.clone(),
+            role: id.clone(),
+            name: label.clone(),
+            modal_sequence: self.modal_sequence,
         };
-        Button::new(SharedString::from(format!("open-role-{id}")))
-            .ghost()
+        let target = id.clone();
+        let accent = colors.list_active_border;
+        div()
+            .id(SharedString::from(format!("role-drop-{id}")))
             .w_full()
-            .justify_start()
-            .disabled(settings.pending)
+            .border_t_1()
+            .border_color(gpui::transparent_black())
+            .when(draggable && !settings.pending, |row| {
+                row.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+            })
+            .drag_over::<RoleDrag>(move |style, drag, _, _| {
+                if drag.role != target { style.border_color(accent) } else { style }
+            })
+            .on_drop(cx.listener({
+                let target = id.clone();
+                move |view, drag: &RoleDrag, window, cx| {
+                    view.move_role_before(drag, &target, window, cx)
+                }
+            }))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
+                Button::new(SharedString::from(format!("open-role-{id}")))
+                    .ghost()
                     .w_full()
-                    .child(role_dot(role.color.as_deref(), colors.muted_foreground))
-                    .child(div().flex_1().min_w(px(0.)).truncate().child(label))
-                    .child(div().text_xs().text_color(colors.muted_foreground).child(
-                        crate::locale::localized_format!(
-                            "{count} · участники",
-                            "{count} · members"
-                        ),
-                    )),
-            )
-            .on_click(
-                cx.listener(move |view, _, window, cx| {
-                    view.open_role(Some(id.clone()), window, cx)
-                }),
+                    .justify_start()
+                    .disabled(settings.pending)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .w_full()
+                            .min_w(px(0.))
+                            .child(div().w(px(15.)).flex_shrink_0().text_color(colors.muted_foreground)
+                                .child(if draggable { "⠿" } else { " " }))
+                            .child(role_dot(role.color.as_deref(), colors.muted_foreground))
+                            .child(div().flex_1().min_w(px(0.)).truncate().child(label))
+                            .child(div().text_xs().flex_shrink_0().text_color(colors.muted_foreground).child(
+                                crate::locale::localized_format!("{count} участн.", "{count} members"),
+                            )),
+                    )
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.open_role(Some(id.clone()), window, cx)
+                    })),
             )
     }
 
@@ -539,11 +707,16 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_1()
-            .w(px(146.))
-            .max_w(gpui::relative(0.32))
+            .w(px(182.))
+            .max_w(gpui::relative(0.38))
             .flex_shrink_0()
             .max_h(px(510.))
             .overflow_y_scroll()
+            .p_2()
+            .border_1()
+            .border_color(colors.border)
+            .rounded(Theme::global(cx).radius)
+            .bg(colors.sidebar)
             .child(
                 Button::new("back-to-roles")
                     .ghost()
@@ -553,22 +726,49 @@ impl Workspace {
             )
             .children(settings.roles.iter().map(|role| {
                 let id = role.id.clone();
-                let label = if settings.base_role(role) {
-                    "@everyone".into()
-                } else {
-                    role.name.clone()
+                let label = if settings.base_role(role) { "@everyone".to_owned() } else { role.name.clone() };
+                let draggable = !settings.base_role(role) && !role.is_managed &&
+                    (self.owns_selected_server() || role.can_assign == Some(true));
+                let drag = RoleDrag {
+                    server: settings.original.id.clone(),
+                    role: id.clone(),
+                    name: label.clone(),
+                    modal_sequence: self.modal_sequence,
                 };
-                Button::new(SharedString::from(format!("switch-role-{id}")))
-                    .ghost()
-                    .w_full()
-                    .justify_start()
-                    .selected(id == editor.original.id)
-                    .disabled(settings.pending)
-                    .child(role_dot(role.color.as_deref(), colors.muted_foreground))
-                    .child(div().min_w(px(0.)).truncate().child(label))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.open_role(Some(id.clone()), window, cx)
+                let target = id.clone();
+                let accent = colors.list_active_border;
+                div()
+                    .id(SharedString::from(format!("editor-role-drop-{id}")))
+                    .border_t_1()
+                    .border_color(gpui::transparent_black())
+                    .when(draggable && !settings.pending, |row| {
+                        row.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                    })
+                    .drag_over::<RoleDrag>(move |style, drag, _, _| {
+                        if drag.role != target { style.border_color(accent) } else { style }
+                    })
+                    .on_drop(cx.listener({
+                        let target = id.clone();
+                        move |view, drag: &RoleDrag, window, cx| {
+                            view.move_role_before(drag, &target, window, cx)
+                        }
                     }))
+                    .child(
+                        Button::new(SharedString::from(format!("switch-role-{id}")))
+                            .ghost()
+                            .w_full()
+                            .justify_start()
+                            .selected(id == editor.original.id)
+                            .disabled(settings.pending)
+                            .child(div().w(px(12.)).flex_shrink_0()
+                                .text_color(colors.muted_foreground)
+                                .child(if draggable { "⠿" } else { " " }))
+                            .child(role_dot(role.color.as_deref(), colors.muted_foreground))
+                            .child(div().min_w(px(0.)).flex_1().truncate().child(label))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.open_role(Some(id.clone()), window, cx)
+                            })),
+                    )
             }));
         let tabs = div().flex().flex_wrap().gap_1().children(
             [
@@ -609,9 +809,11 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .border_l_1()
+                .p_4()
+                .border_1()
                 .border_color(colors.border)
-                .pl_3()
+                .rounded(Theme::global(cx).radius)
+                .bg(colors.sidebar)
                 .child(title)
                 .child(tabs)
                 .when(
@@ -687,20 +889,26 @@ impl Workspace {
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(100.))
-                            .child(Input::new(&editor.color).disabled(disabled)),
-                    )
+                    .items_end()
+                    .gap_3()
+                    .child(div().flex_1().min_w(px(110.)).child(
+                        Input::new(&editor.color).disabled(disabled)
+                    ))
                     .child(
                         Button::new("role-picker")
                             .ghost()
-                            .label(tr("Выбрать цвет", "Choose color"))
+                            .size(px(76.))
                             .selected(editor.picker_open)
                             .disabled(disabled)
+                            .tooltip(tr("Открыть палитру цвета", "Open color picker"))
+                            .child(
+                                div()
+                                    .size(px(64.))
+                                    .rounded(px(2.))
+                                    .border_1()
+                                    .border_color(colors.border)
+                                    .bg(preview),
+                            )
                             .on_click(cx.listener(|view, _, _, cx| {
                                 if let Some(editor) = view
                                     .role_settings_mut()
@@ -722,16 +930,26 @@ impl Workspace {
                     ]
                     .into_iter()
                     .map(|value| {
+                        let swatch = parse_role_color(value).unwrap_or(colors.muted_foreground);
+                        let selected = value.eq_ignore_ascii_case(editor.color.read(cx).value().trim());
                         Button::new(SharedString::from(format!("role-color-{value}")))
                             .ghost()
-                            .size(px(28.))
+                            .size(px(40.))
+                            .selected(selected)
                             .tooltip(if value.is_empty() {
                                 tr("Цвет по умолчанию", "Default color")
                             } else {
                                 value
                             })
                             .disabled(disabled)
-                            .child(role_dot(Some(value), colors.muted_foreground))
+                            .child(
+                                div()
+                                    .size(px(30.))
+                                    .rounded(px(2.))
+                                    .border_1()
+                                    .border_color(if selected { colors.list_active_border } else { colors.border })
+                                    .bg(swatch),
+                            )
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 if let Some(editor) = view
                                     .role_settings_mut()
@@ -750,7 +968,9 @@ impl Workspace {
                 div()
                     .p_3()
                     .rounded(Theme::global(cx).radius)
-                    .bg(colors.sidebar)
+                    .bg(colors.background)
+                    .border_1()
+                    .border_color(colors.border)
                     .child(
                         div()
                             .text_sm()
@@ -968,8 +1188,8 @@ impl Workspace {
 
 fn role_dot(color: Option<&str>, fallback: Hsla) -> impl IntoElement {
     div()
-        .size(px(9.))
+        .size(px(11.))
         .flex_shrink_0()
-        .rounded_full()
+        .rounded(px(2.))
         .bg(color.and_then(parse_role_color).unwrap_or(fallback))
 }

@@ -11,7 +11,7 @@ use postline_core::Channel;
 
 use super::{
     panels::{PanelLayout, RAIL_WIDTH},
-    ServerAction, Workspace,
+    AuthMode, ServerAction, Workspace,
 };
 use crate::{
     appearance::{Panel, PRODUCT_NAME},
@@ -19,19 +19,24 @@ use crate::{
 };
 
 impl Render for Workspace {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
-        let body = if self.session.is_some() {
-            self.workspace(window, cx).into_any_element()
-        } else {
-            self.login(cx).into_any_element()
-        };
+        // Only the opaque base is cached. Fading overlays remain outside this
+        // boundary so reused paint cannot retain an earlier animation alpha.
+        let body = gpui::AnyView::from(self.base_surface.clone())
+            .cached(div().size_full().style().clone());
         div()
             .relative()
             .size_full()
             .bg(colors.background)
             .text_color(colors.foreground)
+            .on_mouse_move(cx.listener(|view, _, _, cx| {
+                if view.note_ui_activity() { cx.notify(); }
+            }))
             .child(body)
+            .when(self.presence_menu_open, |root| {
+                root.child(self.presence_menu(cx))
+            })
             .when(self.panel_drag.is_some(), |root| {
                 root.child(self.panel_drag_layer(cx))
             })
@@ -41,22 +46,34 @@ impl Render for Workspace {
             .when(self.modal.is_some(), |root| {
                 root.child(deferred(self.modal_surface.clone()).with_priority(2))
             })
-            .when_some(self.profile_popover_layer(window, cx), |root, menu| {
-                root.child(deferred(menu).with_priority(3))
+            .when(self.profile_popover.is_some(), |root| {
+                root.child(deferred(self.profile_menu_surface.clone()).with_priority(3))
             })
     }
 }
 
 pub(super) enum WorkspaceSurface {
+    Base(WeakEntity<Workspace>),
     History(WeakEntity<Workspace>),
     Modal(WeakEntity<Workspace>),
+    ModalContent(WeakEntity<Workspace>),
     Menu(WeakEntity<Workspace>),
+    ProfileMenu(WeakEntity<Workspace>),
 }
 
 impl Render for WorkspaceSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let surface = cx.entity().entity_id();
         match self {
+            Self::Base(view) => view
+                .update(cx, |view, cx| {
+                    if view.session.is_some() {
+                        view.workspace(window, cx).into_any_element()
+                    } else {
+                        view.login(cx).into_any_element()
+                    }
+                })
+                .unwrap_or_else(|_| div().into_any_element()),
             Self::History(view) => view
                 .update(cx, |view, cx| {
                     div()
@@ -72,8 +89,18 @@ impl Render for WorkspaceSurface {
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| div().into_any_element()),
+            Self::ModalContent(view) => view
+                .update(cx, |view, cx| view.modal_contents(window, cx))
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| div().into_any_element()),
             Self::Menu(view) => view
                 .update(cx, |view, _| view.context_menu_layer(window, surface))
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| div().into_any_element()),
+            Self::ProfileMenu(view) => view
+                .update(cx, |view, cx| view.profile_popover_layer(window, surface, cx))
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| div().into_any_element()),
@@ -96,7 +123,7 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .w(px(360.0))
+                    .w(px(380.0))
                     .max_w_full()
                     .p_6()
                     .rounded(radius)
@@ -113,34 +140,124 @@ impl Workspace {
                         div()
                             .text_sm()
                             .text_color(colors.muted_foreground)
-                            .child(tr("Вход в аккаунт", "Sign in to your account")),
+                            .child(match self.auth_mode {
+                                AuthMode::SignIn => tr("Вход в аккаунт", "Sign in to your account"),
+                                AuthMode::Register => tr("Создать аккаунт", "Create an account"),
+                                AuthMode::VerifyEmail => tr("Подтверждение почты", "Email verification"),
+                            }),
                     )
                     .child(Input::new(&self.email).disabled(self.login_pending))
-                    .child(Input::new(&self.password).disabled(self.login_pending))
-                    .child(
-                        Button::new("sign-in")
-                            .primary()
-                            .label(if self.restore_pending {
-                                tr("Восстанавливаем вход…", "Restoring session…")
-                            } else if self.login_pending {
-                                tr("Подключение…", "Connecting…")
-                            } else {
-                                tr("Войти", "Sign in")
+                    .when(self.auth_mode == AuthMode::Register, |panel| {
+                        panel.child(Input::new(&self.username).disabled(self.login_pending))
+                    })
+                    .when(self.auth_mode != AuthMode::VerifyEmail, |panel| {
+                        panel.child(Input::new(&self.password).disabled(self.login_pending))
+                    })
+                    .when(self.auth_mode == AuthMode::Register, |panel| {
+                        panel
+                            .child(Input::new(&self.confirm_password).disabled(self.login_pending))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child(tr("Пароль — минимум 8 символов.", "Password — at least 8 characters.")),
+                            )
+                    })
+                    .when(self.auth_mode == AuthMode::SignIn, |panel| {
+                        panel.child(
+                            Button::new("sign-in")
+                                .primary()
+                                .label(if self.restore_pending {
+                                    tr("Восстанавливаем вход…", "Restoring session…")
+                                } else if self.login_pending {
+                                    tr("Подключение…", "Connecting…")
+                                } else {
+                                    tr("Войти", "Sign in")
+                                })
+                                .disabled(self.login_pending)
+                                .on_click(cx.listener(|view, _, window, cx| view.sign_in(window, cx))),
+                        )
+                    })
+                    .when(self.auth_mode == AuthMode::Register, |panel| {
+                        panel.child(
+                            Button::new("sign-up")
+                                .primary()
+                                .label(if self.login_pending {
+                                    tr("Создание аккаунта…", "Creating account…")
+                                } else {
+                                    tr("Зарегистрироваться", "Register")
+                                })
+                                .disabled(self.login_pending)
+                                .on_click(cx.listener(|view, _, window, cx| view.sign_up(window, cx))),
+                        )
+                    })
+                    .when(self.auth_mode == AuthMode::VerifyEmail, |panel| {
+                        panel
+                            .when(self.auth_info.is_none(), |panel| {
+                                panel.child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(colors.muted_foreground)
+                                        .child(tr("Укажите почту аккаунта, чтобы получить новую ссылку подтверждения.", "Enter your account email to request a new verification link.")),
+                                )
                             })
-                            .disabled(self.login_pending)
-                            .on_click(cx.listener(|view, _, window, cx| view.sign_in(window, cx))),
-                    )
-                    .when(self.restore_retry, |panel| {
+                            .child(
+                                Button::new("resend-verification")
+                                    .primary()
+                                    .label(if self.login_pending {
+                                        tr("Отправляем…", "Sending…")
+                                    } else {
+                                        tr("Отправить письмо повторно", "Resend verification email")
+                                    })
+                                    .disabled(self.login_pending)
+                                    .on_click(cx.listener(|view, _, window, cx| view.resend_verification(window, cx))),
+                            )
+                    })
+                    .when(self.auth_mode == AuthMode::SignIn, |panel| {
+                        panel
+                            .child(
+                                Button::new("go-register")
+                                    .ghost()
+                                    .label(tr("Нет аккаунта? Зарегистрироваться", "New to Postline? Register"))
+                                    .disabled(self.login_pending)
+                                    .on_click(cx.listener(|view, _, _, cx| view.set_auth_mode(AuthMode::Register, cx))),
+                            )
+                            .child(
+                                Button::new("need-verification")
+                                    .ghost()
+                                    .label(tr("Не пришло письмо?", "Need a verification email?"))
+                                    .disabled(self.login_pending)
+                                    .on_click(cx.listener(|view, _, _, cx| view.set_auth_mode(AuthMode::VerifyEmail, cx))),
+                            )
+                    })
+                    .when(self.auth_mode != AuthMode::SignIn, |panel| {
+                        panel.child(
+                            Button::new("go-login")
+                                .ghost()
+                                .label(if self.auth_mode == AuthMode::VerifyEmail {
+                                    tr("Подтвердили почту? Войти", "Verified your email? Sign in")
+                                } else {
+                                    tr("Уже есть аккаунт? Войти", "Already have an account? Sign in")
+                                })
+                                .disabled(self.login_pending)
+                                .on_click(cx.listener(|view, _, _, cx| view.set_auth_mode(AuthMode::SignIn, cx))),
+                        )
+                    })
+                    .when(self.auth_mode == AuthMode::SignIn && self.restore_retry, |panel| {
                         panel.child(
                             Button::new("restore-login")
                                 .ghost()
                                 .label(tr("Повторить восстановление", "Retry session restore"))
                                 .disabled(self.login_pending)
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.restore_login(window, cx)
-                                })),
+                                .on_click(cx.listener(|view, _, window, cx| view.restore_login(window, cx))),
                         )
                     })
+                    .children(
+                        self.auth_info
+                            .iter()
+                            .cloned()
+                            .map(|text| notice(text, colors.muted_foreground)),
+                    )
                     .children(
                         self.notice
                             .iter()
@@ -333,7 +450,18 @@ impl Workspace {
                                 .items_center()
                                 .min_w(px(0.0))
                                 .gap_2()
-                                .child(div().flex_shrink_0().child(avatar))
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex_shrink_0()
+                                        .child(avatar)
+                                        .child(
+                                            super::people::presence_indicator(self.own_presence_status(), px(12.), cx)
+                                                .absolute()
+                                                .bottom_0()
+                                                .left_0(),
+                                        ),
+                                )
                                 .child(
                                     div()
                                         .min_w(px(0.0))
@@ -363,6 +491,19 @@ impl Workspace {
                         })),
                 )
                 .child(
+                    Button::new("my-presence")
+                        .ghost()
+                        .size(px(34.))
+                        .p_0()
+                        .child(super::people::presence_indicator(self.own_presence_status(), px(18.), cx))
+                        .tooltip(super::people::presence_label(self.own_presence_status()))
+                        .disabled(self.presence_pending)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.presence_menu_open = !view.presence_menu_open;
+                            cx.notify();
+                        })),
+                )
+                .child(
                     Button::new("settings")
                         .ghost()
                         .size(px(34.0))
@@ -374,6 +515,53 @@ impl Workspace {
                         ),
                 ),
         )
+    }
+
+    fn presence_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = Theme::global(cx).colors;
+        let current = self.presence_mode.as_str();
+        div()
+            .id("global-presence-menu")
+            .absolute()
+            .left(px(50.))
+            .bottom(px(72.))
+            .w(px(245.))
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded(Theme::global(cx).radius)
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.popover)
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                view.presence_menu_open = false;
+                cx.notify();
+            }))
+            .children([
+                ("online", tr("В сети", "Online")),
+                ("idle", tr("Не активен", "Idle")),
+                ("dnd", tr("Не беспокоить", "Do not disturb")),
+                ("invisible", tr("Невидимый", "Invisible")),
+            ].into_iter().map(|(mode, label)| {
+                Button::new(gpui::SharedString::from(format!("presence-{mode}")))
+                    .ghost()
+                    .w_full()
+                    .justify_start()
+                    .selected(current == mode)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(super::people::presence_indicator(mode, px(18.), cx))
+                            .child(label),
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_global_presence(mode, cx);
+                    }))
+            }))
     }
 
     fn server_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {

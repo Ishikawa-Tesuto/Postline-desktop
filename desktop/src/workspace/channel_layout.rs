@@ -607,6 +607,11 @@ impl Workspace {
                         ),
                     ),
                     (
+                        "createEmbeds",
+                        tr("Создавать Embed", "Create embeds"),
+                        tr("Публиковать карточки в этом канале.", "Publish cards in this channel."),
+                    ),
+                    (
                         "manageMessages",
                         tr("Управлять сообщениями", "Manage messages"),
                         tr(

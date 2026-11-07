@@ -45,6 +45,14 @@ pub(super) struct Home {
 }
 
 impl Home {
+    pub(super) fn update_friend_presence(&mut self, user_id: &str, status: &str) {
+        for friend in &mut self.friends {
+            if friend.user_id == user_id {
+                friend.status = status.to_owned();
+            }
+        }
+    }
+
     pub(super) fn update_language(&self, window: &mut Window, cx: &mut Context<Workspace>) {
         self.friend_search.update(cx, |input, cx| {
             input.set_placeholder(tr("Поиск друзей", "Search friends"), window, cx);
@@ -102,6 +110,7 @@ impl Workspace {
             executor.timer(Duration::from_secs(15)).await;
             if view
                 .update_in(cx, |view, window, cx| {
+                    if view.update_presence_idle() { cx.notify(); }
                     if view.channel.is_none() {
                         view.load_security_sessions(false, window, cx);
                     }
@@ -501,6 +510,11 @@ impl Workspace {
                             .channel
                             .as_ref()
                             .is_some_and(|current| current.id == dm.id);
+                        let peer_status = dm.recipient_id.as_deref()
+                            .and_then(|id| self.home.friends.iter()
+                                .find(|friend| friend.user_id == id))
+                            .map(|friend| friend.status.as_str())
+                            .unwrap_or("offline");
                         let label = div()
                             .flex()
                             .items_center()
@@ -508,7 +522,7 @@ impl Workspace {
                             .min_w(px(0.0))
                             .child(home_avatar(
                                 &channel.name,
-                                false,
+                                peer_status,
                                 self.person_avatar(
                                     &channel.name,
                                     dm.recipient_avatar_url.as_deref().filter(|_| !dm.is_group),
@@ -539,7 +553,7 @@ impl Workspace {
                                     .min_w(px(0.0))
                                     .child(home_avatar(
                                         friend.label(),
-                                        friend.status == "online",
+                                        &friend.status,
                                         self.person_avatar(
                                             friend.label(),
                                             friend.avatar_url.as_deref(),
@@ -668,7 +682,7 @@ impl Workspace {
             let relationship = friend.relationship_type;
             let in_tab = match tab {
                 Tab::Online => {
-                    relationship == RelationshipType::Friend && friend.status == "online"
+                    relationship == RelationshipType::Friend && matches!(friend.status.as_str(), "online" | "idle" | "dnd")
                 }
                 Tab::All => relationship == RelationshipType::Friend,
                 Tab::Requests => matches!(
@@ -862,7 +876,7 @@ impl Workspace {
                     .gap_3()
                     .child(home_avatar(
                         friend.label(),
-                        friend.status == "online",
+                        &friend.status,
                         self.person_avatar(
                             friend.label(),
                             friend.avatar_url.as_deref(),
@@ -908,10 +922,7 @@ impl Workspace {
                     .items_center()
                     .child(div().text_xs().text_color(colors.muted_foreground).child(
                         match relationship {
-                            RelationshipType::Friend if friend.status == "online" => {
-                                tr("В сети", "Online")
-                            }
-                            RelationshipType::Friend => tr("Не в сети", "Offline"),
+                            RelationshipType::Friend => super::people::presence_label(&friend.status),
                             RelationshipType::PendingReceived => tr("Входящая", "Incoming"),
                             _ => tr("Отправлена", "Sent"),
                         },
@@ -984,7 +995,7 @@ fn matches_friend(friend: &Relationship, search: &str) -> bool {
 
 fn home_avatar(
     _name: &str,
-    online: bool,
+    status: &str,
     avatar: super::people::PersonAvatar,
     cx: &App,
 ) -> gpui::Div {
@@ -992,9 +1003,9 @@ fn home_avatar(
         .size(px(30.))
         .relative()
         .child(avatar)
-        .when(online, |avatar| {
+        .when(status != "offline", |avatar| {
             avatar.child(
-                super::people::presence_indicator(true, px(9.), cx)
+                super::people::presence_indicator(status, px(9.), cx)
                     .absolute()
                     .bottom_0()
                     .right_0(),

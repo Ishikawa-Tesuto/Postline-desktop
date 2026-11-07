@@ -760,6 +760,7 @@ fn role_badge(role: &Role, cx: &gpui::App) -> Div {
                 .flex_1()
                 .min_w(px(0.))
                 .text_sm()
+                .truncate()
                 .child(role.name.clone()),
         )
 }

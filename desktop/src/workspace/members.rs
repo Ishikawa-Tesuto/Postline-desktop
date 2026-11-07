@@ -145,7 +145,7 @@ impl Workspace {
                             .map(|session| session.user.id.as_str());
                         range
                             .filter_map(|index| {
-                                let (id, name, owner_id) = workspace.member_at(index)?;
+                                let (id, name, owner_id, status) = workspace.member_at(index)?;
                                 let avatar = workspace.person_avatar(
                                     name,
                                     workspace.author_avatar_source(id, None),
@@ -159,6 +159,7 @@ impl Workspace {
                                     Some(id) == own_id,
                                     Some(id) == owner_id,
                                     workspace.author_colors.get(id).copied(),
+                                    status,
                                     avatar,
                                     cx,
                                 ))
@@ -172,23 +173,23 @@ impl Workspace {
             )
     }
 
-    fn member_at(&self, index: usize) -> Option<(&str, &str, Option<&str>)> {
+    fn member_at(&self, index: usize) -> Option<(&str, &str, Option<&str>, &str)> {
         if let Some(server) = &self.server {
             let member = self.server_members.as_ref()?.as_ref().ok()?.get(index)?;
-            return Some((&member.user_id, member.label(), server.owner_id.as_deref()));
+            return Some((&member.user_id, member.label(), server.owner_id.as_deref(), member.status.as_deref().unwrap_or("offline")));
         }
         let group = self.active_group()?;
         let owner = group.owner_id.as_deref();
         let index = if let Some(session) = &self.session {
             if index == 0 {
-                return Some((&session.user.id, session.user.label(), owner));
+                return Some((&session.user.id, session.user.label(), owner, self.own_presence_status()));
             }
             index - 1
         } else {
             index
         };
         let member = group.recipients.get(index)?;
-        Some((&member.id, member.label(), owner))
+        Some((&member.id, member.label(), owner, "offline"))
     }
 }
 
@@ -199,6 +200,7 @@ fn member_row(
     own: bool,
     owner: bool,
     role_color: Option<gpui::Hsla>,
+    status: &str,
     avatar: super::people::PersonAvatar,
     cx: &App,
 ) -> Button {
@@ -215,7 +217,16 @@ fn member_row(
                 .items_center()
                 .gap_2()
                 .min_w(px(0.0))
-                .child(avatar)
+                .child(
+                    div()
+                        .relative()
+                        .flex_shrink_0()
+                        .child(avatar)
+                        .child(super::people::presence_indicator(status, px(10.), cx)
+                            .absolute()
+                            .bottom_0()
+                            .left_0()),
+                )
                 .child(
                     div()
                         .truncate()

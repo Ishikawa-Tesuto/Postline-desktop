@@ -1,0 +1,878 @@
+//! Embed drafts stay local until the normal composer sends the message.
+mod color;
+mod image;
+use super::{controls::icon_action, modals::ModalContent, Workspace};
+use crate::{locale::tr, server_icons};
+use gpui::prelude::*;
+use gpui::{
+    div, px, rgb, App, AppContext, Context, Entity, IntoElement, RenderOnce, SharedString, Window,
+};
+use gpui_component::{
+    button::{Button, ButtonVariants},
+    input::{Input, InputEvent, InputState},
+    text::TextView,
+    Disableable, Theme,
+};
+use postline_core::{Embed, EmbedAuthor, EmbedField, EmbedFooter};
+
+const LABELS: [(&str, &str); 10] = [
+    ("Заголовок", "Title"),
+    ("Описание", "Description"),
+    ("Ссылка заголовка", "Title URL"),
+    ("Изображение · URL", "Image URL"),
+    ("Миниатюра · URL", "Thumbnail URL"),
+    ("Автор карточки", "Card author"),
+    ("Ссылка автора", "Author URL"),
+    ("Иконка автора · URL", "Author icon URL"),
+    ("Подпись", "Footer"),
+    ("Иконка подписи · URL", "Footer icon URL"),
+];
+struct FieldInputs {
+    name: Entity<InputState>,
+    value: Entity<InputState>,
+    inline: bool,
+}
+struct CardInputs {
+    inputs: Vec<Entity<InputState>>,
+    color: Entity<InputState>,
+    picker_open: bool,
+    picker_hue: f32,
+    fields: Vec<FieldInputs>,
+    timestamp: Option<String>,
+}
+pub(super) struct EmbedEditor {
+    channel: String,
+    message: Option<u64>,
+    cards: Vec<CardInputs>,
+    active: usize,
+    pending: bool,
+    error: Option<String>,
+}
+fn input(
+    value: &str,
+    multiline: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Entity<InputState> {
+    let state = cx.new(|cx| {
+        let state = InputState::new(window, cx).default_value(value.to_owned());
+        if multiline {
+            state.auto_grow(2, 6)
+        } else {
+            state
+        }
+    });
+    cx.subscribe(&state, |view, _, event: &InputEvent, cx| {
+        if matches!(event, InputEvent::Change) {
+            if let Some(editor) = &mut view.embed_editor {
+                editor.error = None;
+            }
+            cx.notify();
+        }
+    })
+    .detach();
+    state
+}
+impl CardInputs {
+    fn new(card: &Embed, window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let values = [
+            card.title.as_deref(),
+            card.description.as_deref(),
+            card.url.as_deref(),
+            card.image_url.as_deref(),
+            card.thumbnail_url.as_deref(),
+            card.author.as_ref().map(|a| a.name.as_str()),
+            card.author.as_ref().and_then(|a| a.url.as_deref()),
+            card.author.as_ref().and_then(|a| a.icon_url.as_deref()),
+            card.footer.as_ref().map(|a| a.text.as_str()),
+            card.footer.as_ref().and_then(|a| a.icon_url.as_deref()),
+        ];
+        let inputs = values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| input(value.unwrap_or(""), i == 1, window, cx))
+            .collect();
+        let color = input(
+            &format!("#{:06X}", card.color.unwrap_or(0x9c859b)),
+            false,
+            window,
+            cx,
+        );
+        let fields = card
+            .fields
+            .iter()
+            .map(|f| FieldInputs {
+                name: input(&f.name, false, window, cx),
+                value: input(&f.value, true, window, cx),
+                inline: f.inline,
+            })
+            .collect();
+        Self {
+            inputs,
+            color,
+            picker_open: false,
+            picker_hue: 0.,
+            fields,
+            timestamp: card.timestamp.clone(),
+        }
+    }
+    fn valid(&self, cx: &App) -> bool {
+        let filled = |i: usize| !self.inputs[i].read(cx).value().trim().is_empty();
+        color::color_value(self, cx).is_some()
+            && self.card(cx).valid()
+            && (filled(5) || (!filled(6) && !filled(7)))
+            && (filled(8) || !filled(9))
+    }
+    fn card(&self, cx: &App) -> Embed {
+        let value = |i: usize| {
+            let s = self.inputs[i].read(cx).value().to_string();
+            (!s.trim().is_empty()).then_some(s)
+        };
+        let color = color::color_value(self, cx);
+        Embed {
+            title: value(0),
+            description: value(1),
+            url: value(2),
+            image_url: value(3),
+            thumbnail_url: value(4),
+            author: value(5).map(|name| EmbedAuthor {
+                name,
+                url: value(6),
+                icon_url: value(7),
+            }),
+            footer: value(8).map(|text| EmbedFooter {
+                text,
+                icon_url: value(9),
+            }),
+            color,
+            timestamp: self.timestamp.clone(),
+            fields: self
+                .fields
+                .iter()
+                .map(|f| EmbedField {
+                    name: f.name.read(cx).value().to_string(),
+                    value: f.value.read(cx).value().to_string(),
+                    inline: f.inline,
+                })
+                .collect(),
+        }
+    }
+}
+impl Workspace {
+    pub(super) fn can_create_embeds(&self) -> bool {
+        self.channel.as_ref().is_some_and(|c| {
+            self.server.is_none()
+                || c.can_create_embeds
+                || self.server.as_ref().zip(self.session.as_ref()).is_some_and(
+                    |(server, session)| {
+                        server.owner_id.as_deref() == Some(session.user.id.as_str())
+                    },
+                )
+        })
+    }
+    pub(super) fn open_embed_editor(
+        &mut self,
+        message: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_create_embeds() || self.send_pending {
+            return;
+        }
+        let Some(channel) = self.channel.as_ref().map(|c| c.id.clone()) else {
+            return;
+        };
+        let cards = match message {
+            Some(id) => match self.own_message(id) {
+                Some(m) => m.embeds.clone(),
+                None => return,
+            },
+            None => self.embed_drafts.get(&channel).cloned().unwrap_or_default(),
+        };
+        let cards = if cards.is_empty() {
+            vec![Embed::default()]
+        } else {
+            cards
+        };
+        let inputs = cards
+            .iter()
+            .map(|card| CardInputs::new(card, window, cx))
+            .collect();
+        self.open_modal(ModalContent::EmbedEditor, window, cx);
+        self.embed_editor = Some(EmbedEditor {
+            channel,
+            message,
+            cards: inputs,
+            active: 0,
+            pending: false,
+            error: None,
+        });
+        cx.notify();
+    }
+    pub(super) fn edit_message_embeds(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_embed_editor(Some(id), window, cx);
+    }
+    pub(super) fn embed_busy(&self) -> bool {
+        self.embed_editor.as_ref().is_some_and(|e| e.pending)
+    }
+    fn add_embed_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(e) = self
+            .embed_editor
+            .as_ref()
+            .filter(|e| !e.pending && e.cards[e.active].fields.len() < 25)
+        else {
+            return;
+        };
+        let active = e.active;
+        let field = FieldInputs {
+            name: input("", false, window, cx),
+            value: input("", true, window, cx),
+            inline: false,
+        };
+        self.embed_editor.as_mut().unwrap().cards[active]
+            .fields
+            .push(field);
+        cx.notify();
+    }
+    fn apply_embed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.embed_editor.as_ref().filter(|e| !e.pending) else {
+            return;
+        };
+        let cards: Vec<_> = editor.cards.iter().map(|c| c.card(cx)).collect();
+        if !editor.cards.iter().all(|c| c.valid(cx))
+            || cards.iter().map(Embed::text_len).sum::<usize>() > 6000
+        {
+            return;
+        }
+        let channel = editor.channel.clone();
+        let Some(id) = editor.message else {
+            self.embed_drafts.insert(channel, cards);
+            self.close_modal(window, cx);
+            cx.notify();
+            return;
+        };
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let api = self.api.clone();
+        let sequence = self.modal_sequence;
+        self.embed_editor.as_mut().unwrap().pending = true;
+        let request = self
+            .runtime
+            .spawn(async move { api.edit_embeds(&session, id, &cards).await });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = request.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.modal_sequence != sequence {
+                    return;
+                }
+                if let Some(editor) = &mut view.embed_editor {
+                    editor.pending = false;
+                    match result {
+                        Ok(Ok(())) => view.close_modal(window, cx),
+                        Ok(Err(e)) => editor.error = Some(e.to_string()),
+                        Err(e) => editor.error = Some(e.to_string()),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    pub(super) fn embed_draft_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let cards = self
+            .channel
+            .as_ref()
+            .and_then(|c| self.embed_drafts.get(&c.id));
+        div()
+            .flex()
+            .gap_2()
+            .items_center()
+            .when_some(cards, |strip, cards| {
+                strip
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_sm()
+                            .child(format!(
+                                "Embed · {} · {}",
+                                cards.len(),
+                                cards
+                                    .first()
+                                    .and_then(|c| c.title.as_deref())
+                                    .unwrap_or(tr("Карточка", "Card"))
+                            )),
+                    )
+                    .child(
+                        icon_action(
+                            "edit-embed-draft",
+                            tr("Изменить", "Edit"),
+                            server_icons::EDIT,
+                        )
+                        .disabled(self.send_pending)
+                        .on_click(cx.listener(|v, _, w, cx| v.open_embed_editor(None, w, cx))),
+                    )
+                    .child(
+                        icon_action(
+                            "remove-embed-draft",
+                            tr("Удалить", "Remove"),
+                            server_icons::CLOSE,
+                        )
+                        .disabled(self.send_pending)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(c) = &v.channel {
+                                v.embed_drafts.remove(&c.id);
+                            }
+                            cx.notify();
+                        })),
+                    )
+            })
+    }
+    pub(super) fn embed_editor_body(&self, wide: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = Theme::global(cx).colors;
+        let Some(editor) = &self.embed_editor else {
+            return div();
+        };
+        let active = editor.active;
+        let pending = editor.pending;
+        let card = &editor.cards[active];
+        let preview = card.card(cx);
+        let count: usize = editor.cards.iter().map(|c| c.card(cx).text_len()).sum();
+        let valid = editor.cards.iter().all(|c| c.valid(cx)) && count <= 6000;
+        let nav = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .flex_wrap()
+            .children(editor.cards.iter().enumerate().map(|(i, _)| {
+                Button::new(("embed-tab", i))
+                    .ghost()
+                    .label((i + 1).to_string())
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if let Some(e) = &mut v.embed_editor {
+                            if i < e.cards.len() {
+                                e.active = i;
+                            }
+                        }
+                        cx.notify();
+                    }))
+            }))
+            .child(
+                icon_action(
+                    "embed-add-card",
+                    tr("Добавить карточку", "Add card"),
+                    server_icons::ADD,
+                )
+                .disabled(pending || editor.cards.len() >= 10)
+                .on_click(cx.listener(|v, _, w, cx| {
+                    let card = CardInputs::new(&Embed::default(), w, cx);
+                    if let Some(e) = &mut v.embed_editor {
+                        if !e.pending && e.cards.len() < 10 {
+                            e.cards.push(card);
+                            e.active = e.cards.len() - 1;
+                        }
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                icon_action(
+                    "embed-remove-card",
+                    tr("Удалить карточку", "Remove card"),
+                    server_icons::CLOSE,
+                )
+                .disabled(pending || editor.cards.len() <= 1)
+                .on_click(cx.listener(|v, _, _, cx| {
+                    if let Some(e) = &mut v.embed_editor {
+                        if !e.pending && e.cards.len() > 1 {
+                            e.cards.remove(e.active);
+                            e.active = e.active.min(e.cards.len() - 1);
+                        }
+                    }
+                    cx.notify();
+                })),
+            );
+        let form = div()
+            .id("embed-form")
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when(wide, |d| d.min_h(px(0.)).overflow_y_scroll().pr_2())
+            .child(div().text_sm().child(tr("Цвет", "Color")))
+            .child(self.embed_color_picker(card, pending, cx))
+            .children(card.inputs.iter().enumerate().map(|(i, state)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_sm().child(format!(
+                        "{} · {}/{}",
+                        tr(LABELS[i].0, LABELS[i].1),
+                        state.read(cx).value().chars().count(),
+                        match i {
+                            0 | 5 => 256,
+                            1 => 4096,
+                            _ => 2048,
+                        }
+                    )))
+                    .child(Input::new(state).disabled(pending))
+            }))
+            .child(
+                Button::new("embed-timestamp")
+                    .ghost()
+                    .label(if card.timestamp.is_some() {
+                        tr("✓ Дата и время", "✓ Timestamp")
+                    } else {
+                        tr("Дата и время", "Timestamp")
+                    })
+                    .disabled(pending)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if let Some(e) = &mut v.embed_editor {
+                            let c = &mut e.cards[e.active];
+                            c.timestamp = if c.timestamp.is_some() {
+                                None
+                            } else {
+                                Some(chrono::Utc::now().to_rfc3339())
+                            };
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(tr("Поля", "Fields")),
+            )
+            .children(card.fields.iter().enumerate().map(|(i, f)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .border_1()
+                    .border_color(colors.border)
+                    .p_2()
+                    .child(div().text_sm().child(format!(
+                        "{} · {}/256",
+                        tr("Название", "Name"),
+                        f.name.read(cx).value().chars().count()
+                    )))
+                    .child(Input::new(&f.name).disabled(pending))
+                    .child(div().text_sm().child(format!(
+                        "{} · {}/1024",
+                        tr("Значение", "Value"),
+                        f.value.read(cx).value().chars().count()
+                    )))
+                    .child(Input::new(&f.value).disabled(pending))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child(
+                                Button::new(("embed-inline", i))
+                                    .ghost()
+                                    .label(if f.inline {
+                                        tr("✓ В строку", "✓ Inline")
+                                    } else {
+                                        tr("В строку", "Inline")
+                                    })
+                                    .disabled(pending)
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        if let Some(e) = &mut v.embed_editor {
+                                            if let Some(f) = e.cards[e.active].fields.get_mut(i) {
+                                                f.inline = !f.inline;
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                icon_action(
+                                    ("embed-remove-field", i),
+                                    tr("Удалить поле", "Remove field"),
+                                    server_icons::CLOSE,
+                                )
+                                .disabled(pending)
+                                .on_click(cx.listener(
+                                    move |v, _, _, cx| {
+                                        if let Some(e) = &mut v.embed_editor {
+                                            if i < e.cards[e.active].fields.len() {
+                                                e.cards[e.active].fields.remove(i);
+                                            }
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    )
+            }))
+            .child(
+                Button::new("embed-add-field")
+                    .ghost()
+                    .label(tr("Добавить поле", "Add field"))
+                    .disabled(pending || card.fields.len() >= 25)
+                    .on_click(cx.listener(|v, _, w, cx| v.add_embed_field(w, cx))),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .size_full()
+            .min_h(px(0.))
+            .child(nav)
+            .child(
+                div()
+                    .id("embed-editor-columns")
+                    .flex()
+                    .gap_4()
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .when(!wide, |d| d.flex_col().overflow_y_scroll())
+                    .child(form)
+                    .child(
+                        div()
+                            .id("embed-preview-pane")
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .when(wide, |d| d.min_h(px(0.)).overflow_y_scroll())
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(colors.muted_foreground)
+                                    .child(tr("Предпросмотр", "Preview")),
+                            )
+                            .child(render_embed(
+                                &preview,
+                                "embed-live-preview",
+                                cx.entity().downgrade(),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(if valid {
+                        colors.muted_foreground
+                    } else {
+                        colors.danger
+                    })
+                    .child(format!(
+                        "{count}/6000 · {}",
+                        tr(
+                            "до 10 карточек · до 25 полей",
+                            "up to 10 cards · up to 25 fields"
+                        )
+                    )),
+            )
+            .when(!valid && preview.text_len() > 0, |body| {
+                body.child(div().text_sm().text_color(colors.danger).child(tr(
+                    "Проверьте длину текста и ссылки.",
+                    "Check text lengths and URLs.",
+                )))
+            })
+            .children(editor.error.iter().map(|error| {
+                div()
+                    .text_sm()
+                    .text_color(colors.danger)
+                    .child(error.clone())
+            }))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("embed-cancel")
+                            .ghost()
+                            .label(tr("Отмена", "Cancel"))
+                            .disabled(pending)
+                            .on_click(cx.listener(|v, _, w, cx| v.close_modal(w, cx))),
+                    )
+                    .child(
+                        Button::new("embed-apply")
+                            .primary()
+                            .label(if pending {
+                                tr("Сохраняем…", "Saving…")
+                            } else if editor.message.is_some() {
+                                tr("Сохранить", "Save")
+                            } else {
+                                tr("Добавить", "Add")
+                            })
+                            .disabled(pending || !valid)
+                            .on_click(cx.listener(|v, _, w, cx| v.apply_embed(w, cx))),
+                    ),
+            )
+    }
+}
+
+#[derive(IntoElement)]
+pub(super) struct EmbedCard {
+    card: Embed,
+    key: String,
+    view: gpui::WeakEntity<Workspace>,
+}
+pub(super) fn render_embed(
+    card: &Embed,
+    key: &str,
+    view: gpui::WeakEntity<Workspace>,
+) -> EmbedCard {
+    // The same renderer is used by the editor and message history.
+    EmbedCard {
+        card: card.clone(),
+        key: key.into(),
+        view,
+    }
+}
+fn escaped(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\n', "<br>")
+}
+fn rich_html(value: &str) -> String {
+    let mut options = markdown::Options::gfm();
+    // Images use the bounded, asynchronous image cache, rather than inline HTML loaders.
+    options.parse.constructs.label_start_image = false;
+    markdown::to_html_with_options(value, &options).unwrap_or_else(|_| escaped(value))
+}
+
+impl RenderOnce for EmbedCard {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = Theme::global(cx).colors;
+        let card = self.card;
+        let key = self.key;
+        let view = self.view;
+        let text = |suffix: &str, text: &str, window: &mut Window, cx: &mut App| {
+            TextView::html(
+                SharedString::from(format!("{key}-{suffix}")),
+                escaped(text),
+                window,
+                cx,
+            )
+            .selectable(true)
+        };
+        let image = |url: &str, width: f32, height: f32| EmbedImage {
+            source: url.into(),
+            view: view.clone(),
+            width,
+            height,
+        };
+        let valid_timestamp = card
+            .timestamp
+            .as_deref()
+            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok());
+        let has_body = card.author.is_some()
+            || card.title.is_some()
+            || card.description.is_some()
+            || !card.fields.is_empty()
+            || card.image_url.is_some()
+            || card.footer.is_some()
+            || valid_timestamp.is_some();
+        let mut body = div().flex().flex_col().gap_2().min_w(px(0.));
+        if let Some(author) = &card.author {
+            let mut row = div()
+                .id(SharedString::from(format!("{key}-author-link")))
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_sm();
+            if let Some(url) = author
+                .icon_url
+                .as_deref()
+                .filter(|u| postline_core::valid_url(u))
+            {
+                row = row.child(image(url, 20., 20.));
+            }
+            row = row.child(text("author", &author.name, window, cx));
+            if let Some(url) = author.url.as_ref().filter(|u| postline_core::valid_url(u)) {
+                let url = url.clone();
+                row = row.cursor_pointer().on_click(move |_, _, cx| {
+                    cx.open_url(&url);
+                });
+            }
+            body = body.child(row);
+        }
+        if let Some(title) = &card.title {
+            let mut title_view = div()
+                .id(SharedString::from(format!("{key}-title-link")))
+                .font_weight(gpui::FontWeight::BOLD)
+                .child(text("title", title, window, cx));
+            if let Some(url) = card.url.as_ref().filter(|u| postline_core::valid_url(u)) {
+                let url = url.clone();
+                title_view = title_view
+                    .text_color(colors.link)
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        cx.open_url(&url);
+                    });
+            }
+            body = body.child(title_view);
+        }
+        if let Some(description) = &card.description {
+            body = body.child(
+                TextView::html(
+                    SharedString::from(format!("{key}-description")),
+                    rich_html(description),
+                    window,
+                    cx,
+                )
+                .selectable(true),
+            );
+        }
+        let mut fields = div().flex().flex_wrap().gap_3().w_full();
+        for (i, field) in card.fields.iter().enumerate() {
+            fields = fields.child(
+                div()
+                    .min_w(px(0.))
+                    .w(if field.inline {
+                        gpui::relative(0.30)
+                    } else {
+                        gpui::relative(1.)
+                    })
+                    .child(div().font_weight(gpui::FontWeight::MEDIUM).child(text(
+                        &format!("field-{i}-name"),
+                        &field.name,
+                        window,
+                        cx,
+                    )))
+                    .child(
+                        TextView::html(
+                            SharedString::from(format!("{key}-field-{i}-value")),
+                            rich_html(&field.value),
+                            window,
+                            cx,
+                        )
+                        .selectable(true),
+                    ),
+            );
+        }
+        if !card.fields.is_empty() {
+            body = body.child(fields);
+        }
+        if let Some(url) = card
+            .image_url
+            .as_deref()
+            .filter(|u| postline_core::valid_url(u))
+        {
+            body = body.child(image(url, 440., 320.));
+        }
+        let mut footer = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .text_color(colors.muted_foreground);
+        if let Some(f) = &card.footer {
+            if let Some(url) = f
+                .icon_url
+                .as_deref()
+                .filter(|u| postline_core::valid_url(u))
+            {
+                footer = footer.child(image(url, 20., 20.));
+            }
+            footer = footer.child(text("footer", &f.text, window, cx));
+        }
+        if let Some(ts) = valid_timestamp {
+            footer = footer.child(
+                ts.with_timezone(&chrono::Local)
+                    .format("%d.%m.%Y · %H:%M")
+                    .to_string(),
+            );
+        }
+        if card.footer.is_some() || valid_timestamp.is_some() {
+            body = body.child(footer);
+        }
+        let card_view = div()
+            .id(SharedString::from(key))
+            .my_2()
+            .max_w(px(560.))
+            .min_w(px(0.))
+            .p_3()
+            .border_l_4()
+            .rounded(Theme::global(cx).radius)
+            .map(|mut d| {
+                d.style().border_color = Some(rgb(card.color.unwrap_or(0x9c859b)).into());
+                d
+            })
+            .bg(colors.muted)
+            .text_sm()
+            .flex()
+            .items_start()
+            .gap_3()
+            .when(has_body, |row| row.child(body))
+            .when_some(
+                card.thumbnail_url
+                    .as_deref()
+                    .filter(|u| postline_core::valid_url(u)),
+                |row, url| row.child(image(url, 72., 72.)),
+            );
+        div()
+            .flex()
+            .items_start()
+            .min_w(px(0.))
+            .w_full()
+            .child(card_view)
+    }
+}
+
+#[derive(IntoElement)]
+struct EmbedImage {
+    source: String,
+    view: gpui::WeakEntity<Workspace>,
+    width: f32,
+    height: f32,
+}
+impl RenderOnce for EmbedImage {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let decode = crate::server_icons::decode_banner;
+        let loaded = self
+            .view
+            .update(cx, |v, cx| {
+                v.prefetch_images([self.source.clone()], decode, cx);
+                v.image_cache.lock().ok()?.get(&self.source, decode)
+            })
+            .ok()
+            .flatten();
+        match loaded {
+            Some(image) => image::FittedImage {
+                image,
+                max_width: self.width,
+                max_height: self.height,
+            }
+            .into_any_element(),
+            None => div()
+                .w(px(self.width))
+                .max_w(gpui::relative(1.))
+                .h(px(self.height))
+                .flex_shrink_0()
+                .into_any_element(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rich_text_formats_without_executable_html_or_inline_images() {
+        let html = super::rich_html("**Bold** and ~~struck~~ [unsafe](javascript:alert) <script>x</script> ![image](https://example.org/a.png)");
+        assert!(html.contains("<strong>Bold</strong>"));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("href=\"javascript:"));
+        assert!(!html.contains("<img"));
+    }
+}

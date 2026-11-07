@@ -387,13 +387,30 @@ impl Workspace {
                         ),
                 )
             })
+            .when(!editing, |composer| composer.child(self.embed_draft_strip(cx)))
             .child(
                 div()
                     .flex()
                     .items_end()
                     .gap_2()
                     .child(div().flex_1().min_w(px(0.0)).child(
-                        Input::new(self.composer_input()).disabled(editing && self.send_pending),
+                        Input::new(self.composer_input())
+                            .disabled(editing && self.send_pending)
+                            .when(!editing && self.can_create_embeds(), |input| {
+                                input.suffix(
+                                    super::controls::icon_action(
+                                        "compose-embed",
+                                        tr("Создать Embed", "Create embed"),
+                                        crate::server_icons::EMBED,
+                                    )
+                                    .size(px(24.))
+                                    .min_w(px(24.))
+                                    .disabled(self.send_pending || !self.live)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.open_embed_editor(None, window, cx)
+                                    })),
+                                )
+                            }),
                     ))
                     .when(editing, |row| {
                         row.child(
@@ -453,6 +470,8 @@ impl Workspace {
         let content = message.content.clone();
         let own = self.own_message(id).is_some();
         let can_edit = own && message.kind == "text";
+        let has_embeds = !message.embeds.is_empty();
+        let can_embed = self.can_create_embeds();
         let can_write = self.live && !self.send_pending;
         let has_selection = self.has_selection();
         let can_start_edit = can_write && self.editing.is_none();
@@ -497,6 +516,7 @@ impl Workspace {
                         cx.write_to_clipboard(ClipboardItem::new_string(id.to_string()));
                     },
                 ))
+                .when(own && has_embeds && can_write && can_embed, |menu| menu.item(item(tr("Изменить Embed", "Edit embeds"), Self::edit_message_embeds)))
                 .item(item(
                     tr("Профиль автора", "Author profile"),
                     Self::show_message_author,
@@ -915,6 +935,7 @@ fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &A
                         ),
                     ))
                 })
+                .children(message.embeds.iter().enumerate().map(|(index, embed)| super::embeds::render_embed(embed, &format!("message-{id}-{index}"), view.downgrade())))
                 .when(message.edited_at.is_some(), |body| {
                     body.child(
                         div()

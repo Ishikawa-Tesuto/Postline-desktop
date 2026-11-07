@@ -136,6 +136,7 @@ pub struct Profile {
     pub global_name: Option<String>,
     pub discriminator: Option<String>,
     pub online: Option<bool>,
+    pub status: Option<String>,
     pub avatar_url: Option<String>,
     pub banner_url: Option<String>,
     pub accent_color: Option<String>,
@@ -223,6 +224,7 @@ impl DirectMessage {
             name,
             icon: None,
             topic: None,
+            can_create_embeds: true,
             kind: "text".into(),
             category_id: None,
             position: 0,
@@ -282,6 +284,8 @@ pub struct Channel {
     pub position: i32,
     #[serde(default)]
     pub is_private: bool,
+    #[serde(default)]
+    pub can_create_embeds: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -385,6 +389,13 @@ struct SessionsReply {
     sessions: Vec<SessionDetails>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Registration {
+    pub verification_required: bool,
+    pub email_sent: bool,
+}
+
 impl LoginReply {
     fn into_session(self, refresh_token: String, requested_at: Instant) -> Session {
         let renew_at = self.renew_at(requested_at);
@@ -415,13 +426,23 @@ impl std::fmt::Display for ApiError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "HTTP {}", self.status.as_u16())?;
         if let Some(code) = &self.code {
-            write!(formatter, " — {code}")?;
+            let message = match code.as_str() {
+                "embed_permission_required" => tr("Нет права создавать Embed.", "You do not have permission to create embeds."),
+                "empty_message" => tr("Добавьте текст или карточку.", "Add text or a card."),
+                value if value.starts_with("invalid_embeds:") => tr("Проверьте поля Embed и длину текста.", "Check the embed fields and text limits."),
+                _ => code,
+            };
+            write!(formatter, " — {message}")?;
         }
         Ok(())
     }
 }
 
 impl std::error::Error for ApiError {}
+
+pub fn auth_error_code(error: &anyhow::Error) -> Option<&str> {
+    error.downcast_ref::<ApiError>()?.code.as_deref()
+}
 
 pub fn is_unauthorized(error: &anyhow::Error) -> bool {
     error
@@ -433,6 +454,8 @@ pub fn is_unauthorized(error: &anyhow::Error) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct Member {
     pub user_id: String,
+    #[serde(default)]
+    pub status: Option<String>,
     pub username: String,
     pub legacy_role: Option<String>,
     #[serde(default)]
@@ -482,6 +505,25 @@ impl Api {
         let path = format!("{}/", base.path().trim_end_matches('/'));
         base.set_path(&path);
         format!("Postline session · {base}")
+    }
+
+    pub async fn register(&self, email: &str, username: &str, password: &str) -> Result<Registration> {
+        response(
+            self.client
+                .post(append(&self.base, &["auth", "register"]))
+                .json(&json!({ "email": email, "username": username, "password": password })),
+        )
+        .await
+    }
+
+    pub async fn resend_verification(&self, email: &str) -> Result<()> {
+        let _: serde_json::Value = response(
+            self.client
+                .post(append(&self.base, &["auth", "resend-verification"]))
+                .json(&json!({ "email": email })),
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn login(&self, email: &str, password: &str) -> Result<Session> {
@@ -552,6 +594,27 @@ impl Api {
         )
         .await?;
         Ok(())
+    }
+
+    /// User-wide preference. Not tied to an active channel or server.
+    pub async fn my_presence(&self, session: &Session) -> Result<String> {
+        #[derive(Deserialize)]
+        struct MeStatus { status: String }
+        let me: MeStatus = response(self.get(session, &["me"]).await?).await?;
+        Ok(me.status)
+    }
+
+    pub async fn set_presence(&self, session: &Session, status: &str) -> Result<String> {
+        let body = self.write_layout(
+            session,
+            reqwest::Method::PATCH,
+            &["me"],
+            json!({ "status": status }),
+        ).await?;
+        Ok(body["user"]["status"]
+            .as_str()
+            .context("server did not return the saved status")?
+            .to_owned())
     }
 
     pub async fn profile(&self, session: &Session, user_id: &str) -> Result<Profile> {
@@ -999,6 +1062,22 @@ impl Api {
         Ok(serde_json::from_value(result["role"].clone())?)
     }
 
+    pub async fn reorder_roles(
+        &self,
+        session: &Session,
+        server: &str,
+        role_ids: &[String],
+    ) -> Result<Vec<Role>> {
+        self.write_layout(
+            session,
+            reqwest::Method::PUT,
+            &["servers", server, "roles", "order"],
+            json!({ "roleIds": role_ids }),
+        )
+        .await?;
+        self.server_roles(session, server).await
+    }
+
     pub async fn set_member_role(
         &self,
         session: &Session,
@@ -1128,12 +1207,12 @@ impl Api {
         response(request).await
     }
 
-    pub async fn send(&self, session: &Session, channel_id: &str, content: &str) -> Result<()> {
+    pub async fn send(&self, session: &Session, channel_id: &str, content: &str, embeds: &[crate::Embed]) -> Result<()> {
         let _: serde_json::Value = response(
             self.client
                 .post(append(&self.base, &["channels", channel_id, "messages"]))
                 .bearer_auth(self.access_token(session).await?)
-                .json(&json!({ "content": content })),
+                .json(&json!({ "content": content, "embeds": embeds })),
         )
         .await?;
         Ok(())
@@ -1147,6 +1226,12 @@ impl Api {
                 .json(&json!({ "content": content })),
         )
         .await?;
+        Ok(())
+    }
+
+    pub async fn edit_embeds(&self, session: &Session, id: u64, embeds: &[crate::Embed]) -> Result<()> {
+        let _: serde_json::Value = response(self.client.patch(append(&self.base, &["messages", &id.to_string()]))
+            .bearer_auth(self.access_token(session).await?).json(&json!({ "embeds": embeds }))).await?;
         Ok(())
     }
 

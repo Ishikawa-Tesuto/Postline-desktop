@@ -49,6 +49,7 @@ fn decode_image(bytes: Vec<u8>, width: u32, height: u32) -> Option<Arc<RenderIma
 pub(crate) const FLIP: &str = "rail/flip.svg";
 pub(crate) const ROTATE_RIGHT: &str = "rail/rotate-right.svg";
 pub(crate) const ROTATE_LEFT: &str = "rail/rotate-left.svg";
+pub(crate) const EMBED: &str = "rail/embed.svg";
 pub(crate) const IMAGE: &str = "rail/image.svg";
 pub(crate) const MORE: &str = "rail/more.svg";
 pub(crate) const EDIT: &str = "rail/edit.svg";
@@ -81,6 +82,7 @@ impl AssetSource for RailAssets {
         let asset = match path {
             MORE => include_bytes!("rail/more.svg").as_slice(),
             EDIT => include_bytes!("rail/edit.svg").as_slice(),
+            EMBED => include_bytes!("rail/embed.svg").as_slice(),
             IMAGE => include_bytes!("rail/image.svg").as_slice(),
             ROTATE_LEFT => include_bytes!("rail/rotate-left.svg").as_slice(),
             ROTATE_RIGHT => include_bytes!("rail/rotate-right.svg").as_slice(),
@@ -123,6 +125,7 @@ impl AssetSource for RailAssets {
             EDIT,
             MORE,
             IMAGE,
+            EMBED,
             ROTATE_LEFT,
             ROTATE_RIGHT,
             FLIP,

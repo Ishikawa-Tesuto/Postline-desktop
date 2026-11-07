@@ -9,6 +9,8 @@ pub struct Message {
     pub author_id: String,
     pub author_avatar_url: Option<String>,
     pub content: String,
+    #[serde(default)]
+    pub embeds: Vec<crate::Embed>,
     pub kind: String,
     pub ts: Option<u64>,
     pub edited_at: Option<u64>,
@@ -133,10 +135,22 @@ mod tests {
             author_id: "author".into(),
             author_avatar_url: None,
             content: content.into(),
+            embeds: vec![],
             kind: "text".into(),
             ts: None,
             edited_at: None,
         }
+    }
+
+    #[test]
+    fn legacy_messages_and_embed_updates_share_the_timeline() {
+        let legacy: Message = serde_json::from_str(r#"{"id":"1","channelId":"channel","authorId":"author","content":"Old message","kind":"text"}"#).unwrap();
+        assert!(legacy.embeds.is_empty());
+        let mut timeline = Timeline::default(); timeline.replace(vec![legacy]);
+        let mut updated = message(1, "");
+        updated.embeds = vec![crate::Embed { title: Some("Card".into()), ..Default::default() }];
+        assert!(matches!(timeline.apply(Delta::Update(updated)), Some(TimelineChange::Update(0))));
+        assert_eq!(timeline.items()[0].embeds[0].title.as_deref(), Some("Card"));
     }
 
     #[test]
