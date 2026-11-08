@@ -1,16 +1,13 @@
 //! Inline controls: GPUI 0.2.2 cannot nest a deferred popup inside a deferred modal.
 use super::{CardInputs, Workspace};
 use crate::locale::tr;
+use crate::ui::controls::Button;
 use gpui::prelude::*;
 use gpui::{
     canvas, div, linear_color_stop, linear_gradient, px, rgb, rgba, Bounds, Context, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, Point, Window,
 };
-use gpui_component::{
-    button::{Button, ButtonVariants},
-    input::Input,
-    Colorize, Disableable, Theme,
-};
+use gpui_component::{button::ButtonVariants, input::Input, Colorize, Disableable, Theme};
 use std::{cell::Cell, rc::Rc};
 
 use crate::appearance::Hsv;
@@ -50,7 +47,7 @@ impl Workspace {
                             .h(px(32.))
                             .min_w(px(32.))
                             .p_1()
-                            .tooltip(tr("Выбрать цвет", "Choose color"))
+                            .tooltip(tr("embeds.choose_color"))
                             .child(
                                 div()
                                     .size(px(22.))
@@ -81,7 +78,7 @@ impl Workspace {
                     div()
                         .text_xs()
                         .text_color(colors.danger)
-                        .child(tr("Формат: #RRGGBB", "Format: #RRGGBB")),
+                        .child(tr("embeds.format_rrggbb")),
                 )
             })
             .when(card.picker_open, |control| {

@@ -46,7 +46,7 @@ impl Config {
 }
 
 fn endpoint(value: &str, secure: &str, insecure: &str) -> Result<Url> {
-    let url = Url::parse(value).context(tr("неверный адрес", "invalid address"))?;
+    let url = Url::parse(value).context(tr("errors.api.invalid_address"))?;
     let loopback = match url.host() {
         Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
@@ -60,7 +60,11 @@ fn endpoint(value: &str, secure: &str, insecure: &str) -> Result<Url> {
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none(),
-        "нужен адрес {secure}:// без логина, запроса и фрагмента ({insecure}:// разрешён для localhost)"
+        crate::tf!(
+            "errors.api.endpoint_requirements",
+            secure = secure,
+            insecure = insecure
+        )
     );
     Ok(url)
 }
@@ -185,12 +189,14 @@ where
 {
     let raw = serde_json::Value::deserialize(deserializer)?;
     match raw {
-        serde_json::Value::Number(value) => value.as_u64().ok_or_else(|| {
-            serde::de::Error::custom("invalid unread count")
-        }),
+        serde_json::Value::Number(value) => value
+            .as_u64()
+            .ok_or_else(|| serde::de::Error::custom(tr("errors.api.invalid_unread_count"))),
         serde_json::Value::String(value) => value.parse::<u64>().map_err(serde::de::Error::custom),
         serde_json::Value::Null => Ok(0),
-        _ => Err(serde::de::Error::custom("invalid unread count")),
+        _ => Err(serde::de::Error::custom(tr(
+            "errors.api.invalid_unread_count",
+        ))),
     }
 }
 
@@ -269,7 +275,7 @@ impl DirectMessage {
             })
             .or_else(|| self.recipient_display_name.clone())
             .or_else(|| self.recipient_username.clone())
-            .unwrap_or_else(|| tr("Переписка", "Conversation").into());
+            .unwrap_or_else(|| tr("common.conversation").into());
         Channel {
             id: self.id.clone(),
             name,
@@ -515,10 +521,14 @@ impl std::fmt::Display for ApiError {
         write!(formatter, "HTTP {}", self.status.as_u16())?;
         if let Some(code) = &self.code {
             let message = match code.as_str() {
-                "embed_permission_required" => tr("Нет права создавать Embed.", "You do not have permission to create embeds."),
-                "empty_message" => tr("Добавьте текст или карточку.", "Add text or a card."),
-                value if value.starts_with("invalid_embeds:") => tr("Проверьте поля Embed и длину текста.", "Check the embed fields and text limits."),
-                _ => code,
+                "embed_permission_required" => {
+                    tr("errors.api.you_do_not_have_permission_to_create_embeds")
+                }
+                "empty_message" => tr("errors.api.add_text_or_a_card"),
+                value if value.starts_with("invalid_embeds:") => {
+                    tr("errors.api.check_the_embed_fields_and_text_limits")
+                }
+                _ => crate::locale::translated_error(code).unwrap_or(code),
             };
             write!(formatter, " — {message}")?;
         }
@@ -595,7 +605,12 @@ impl Api {
         format!("Postline session · {base}")
     }
 
-    pub async fn register(&self, email: &str, username: &str, password: &str) -> Result<Registration> {
+    pub async fn register(
+        &self,
+        email: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<Registration> {
         response(
             self.client
                 .post(append(&self.base, &["auth", "register"]))
@@ -626,10 +641,10 @@ impl Api {
                 .json(&json!({ "email": email, "password": password })),
         )
         .await?;
-        let refresh_token = reply.refresh_token.take().context(tr(
-            "сервер не выдал токен восстановления",
-            "the server did not issue a refresh token",
-        ))?;
+        let refresh_token = reply
+            .refresh_token
+            .take()
+            .context(tr("errors.api.the_server_did_not_issue_a_refresh_token"))?;
         Ok(reply.into_session(refresh_token, requested_at))
     }
 
@@ -687,21 +702,25 @@ impl Api {
     /// User-wide preference. Not tied to an active channel or server.
     pub async fn my_presence(&self, session: &Session) -> Result<String> {
         #[derive(Deserialize)]
-        struct MeStatus { status: String }
+        struct MeStatus {
+            status: String,
+        }
         let me: MeStatus = response(self.get(session, &["me"]).await?).await?;
         Ok(me.status)
     }
 
     pub async fn set_presence(&self, session: &Session, status: &str) -> Result<String> {
-        let body = self.write_layout(
-            session,
-            reqwest::Method::PATCH,
-            &["me"],
-            json!({ "status": status }),
-        ).await?;
+        let body = self
+            .write_layout(
+                session,
+                reqwest::Method::PATCH,
+                &["me"],
+                json!({ "status": status }),
+            )
+            .await?;
         Ok(body["user"]["status"]
             .as_str()
-            .context("server did not return the saved status")?
+            .context(tr("errors.api.status_not_returned"))?
             .to_owned())
     }
 
@@ -771,43 +790,64 @@ impl Api {
     }
 
     pub async fn dm_folders(&self, session: &Session) -> Result<Vec<DmFolder>> {
-        let data: Items<DmFolder> = response(self.get(session, &["me", "dm-folders"]).await?).await?;
+        let data: Items<DmFolder> =
+            response(self.get(session, &["me", "dm-folders"]).await?).await?;
         Ok(data.items)
     }
 
     pub async fn create_dm_folder(&self, session: &Session, name: &str) -> Result<DmFolder> {
         let data: Item<DmFolder> = response(
-            self.client.post(append(&self.base, &["me", "dm-folders"]))
+            self.client
+                .post(append(&self.base, &["me", "dm-folders"]))
                 .bearer_auth(self.access_token(session).await?)
                 .json(&json!({"name": name})),
-        ).await?;
+        )
+        .await?;
         Ok(data.item)
     }
 
-    pub async fn rename_dm_folder(&self, session: &Session, id: &str, name: &str) -> Result<DmFolder> {
+    pub async fn rename_dm_folder(
+        &self,
+        session: &Session,
+        id: &str,
+        name: &str,
+    ) -> Result<DmFolder> {
         let data: Item<DmFolder> = response(
-            self.client.patch(append(&self.base, &["me", "dm-folders", id]))
+            self.client
+                .patch(append(&self.base, &["me", "dm-folders", id]))
                 .bearer_auth(self.access_token(session).await?)
                 .json(&json!({"name": name})),
-        ).await?;
+        )
+        .await?;
         Ok(data.item)
     }
 
     pub async fn delete_dm_folder(&self, session: &Session, id: &str) -> Result<()> {
         let _: serde_json::Value = response(
-            self.client.delete(append(&self.base, &["me", "dm-folders", id]))
+            self.client
+                .delete(append(&self.base, &["me", "dm-folders", id]))
                 .bearer_auth(self.access_token(session).await?),
-        ).await?;
+        )
+        .await?;
         Ok(())
     }
 
-    pub async fn update_dm_preferences(&self, session: &Session, channel_id: &str,
-        patch: serde_json::Value) -> Result<DmPreferences> {
+    pub async fn update_dm_preferences(
+        &self,
+        session: &Session,
+        channel_id: &str,
+        patch: serde_json::Value,
+    ) -> Result<DmPreferences> {
         let reply: Item<DmPreferences> = response(
-            self.client.patch(append(&self.base, &["me", "dms", channel_id, "preferences"]))
+            self.client
+                .patch(append(
+                    &self.base,
+                    &["me", "dms", channel_id, "preferences"],
+                ))
                 .bearer_auth(self.access_token(session).await?)
                 .json(&patch),
-        ).await?;
+        )
+        .await?;
         Ok(reply.item)
     }
 
@@ -826,13 +866,13 @@ impl Api {
                 .await?,
         )
         .await?;
-        let id = profile.user.id.context(tr(
-            "сервер не вернул ID пользователя",
-            "the server did not return a user ID",
-        ))?;
+        let id = profile
+            .user
+            .id
+            .context(tr("errors.api.the_server_did_not_return_a_user_id"))?;
         ensure!(
             id != session.user.id,
-            tr("Нельзя добавить себя.", "You cannot add yourself.")
+            tr("errors.api.you_cannot_add_yourself")
         );
         let reply: Reply = response(
             self.client
@@ -938,13 +978,12 @@ impl Api {
         } else {
             &reply[result]
         };
-        let url = value.as_str().context(tr(
-            "сервер не вернул адрес изображения",
-            "the server did not return an image URL",
-        ))?;
+        let url = value
+            .as_str()
+            .context(tr("errors.api.the_server_did_not_return_an_image_url"))?;
         ensure!(
             url.starts_with("/uploads/"),
-            tr("неверный адрес изображения", "invalid image URL")
+            tr("errors.api.invalid_image_url")
         );
         Ok(url.to_owned())
     }
@@ -956,19 +995,19 @@ impl Api {
             (url.scheme() == "https" || url.origin() == self.base.origin())
                 && url.username().is_empty()
                 && url.password().is_none(),
-            tr("неподдерживаемый адрес иконки", "unsupported image URL")
+            tr("errors.api.unsupported_image_url")
         );
 
         let mut reply = self.client.get(url).send().await?.error_for_status()?;
         ensure!(
             reply.content_length().unwrap_or(0) <= MAX_ICON_BYTES as u64,
-            tr("иконка слишком большая", "the image is too large")
+            tr("errors.api.the_image_is_too_large")
         );
         let mut bytes = Vec::new();
         while let Some(chunk) = reply.chunk().await? {
             ensure!(
                 bytes.len() + chunk.len() <= MAX_ICON_BYTES,
-                tr("иконка слишком большая", "the image is too large")
+                tr("errors.api.the_image_is_too_large")
             );
             bytes.extend_from_slice(&chunk);
         }
@@ -1311,30 +1350,29 @@ impl Api {
             };
             ensure!(
                 !next.is_empty() && next != cursor,
-                tr(
-                    "неверный курсор списка участников",
-                    "invalid member list cursor"
-                )
+                tr("errors.api.invalid_member_list_cursor")
             );
             cursor = next;
         }
     }
 
     pub async fn search_messages(
-        &self, session: &Session, filters: &SearchFilters, before_id: Option<&str>,
+        &self,
+        session: &Session,
+        filters: &SearchFilters,
+        before_id: Option<&str>,
     ) -> Result<SearchPage> {
-        let mut request = self.get(session, &["messages", "search"]).await?
-            .query(&[
-                ("q", filters.query.as_str()),
-                ("author", filters.author.as_str()),
-                ("channelName", filters.channel_name.as_str()),
-                ("serverName", filters.server_name.as_str()),
-                ("serverId", filters.server_id.as_str()),
-                ("channelId", filters.channel_id.as_str()),
-                ("from", filters.from_date.as_str()),
-                ("to", filters.to_date.as_str()),
-                ("exact", if filters.exact { "true" } else { "false" }),
-            ]);
+        let mut request = self.get(session, &["messages", "search"]).await?.query(&[
+            ("q", filters.query.as_str()),
+            ("author", filters.author.as_str()),
+            ("channelName", filters.channel_name.as_str()),
+            ("serverName", filters.server_name.as_str()),
+            ("serverId", filters.server_id.as_str()),
+            ("channelId", filters.channel_id.as_str()),
+            ("from", filters.from_date.as_str()),
+            ("to", filters.to_date.as_str()),
+            ("exact", if filters.exact { "true" } else { "false" }),
+        ]);
         if let Some(cursor) = before_id {
             request = request.query(&[("beforeId", cursor)]);
         }
@@ -1360,11 +1398,18 @@ impl Api {
     /// Returns the acknowledged message (and its client nonce), including when
     /// this request replays an already-committed send after a lost HTTP response.
     pub async fn send(
-        &self, session: &Session, channel_id: &str, content: &str,
-        embeds: &[crate::Embed], reply_to: Option<u64>, client_nonce: &str,
+        &self,
+        session: &Session,
+        channel_id: &str,
+        content: &str,
+        embeds: &[crate::Embed],
+        reply_to: Option<u64>,
+        client_nonce: &str,
     ) -> Result<crate::Message> {
         #[derive(Deserialize)]
-        struct Ack { item: crate::Message }
+        struct Ack {
+            item: crate::Message,
+        }
         let ack: Ack = response(
             self.client
                 .post(append(&self.base, &["channels", channel_id, "messages"]))
@@ -1374,27 +1419,44 @@ impl Api {
                     "replyToId": reply_to.map(|id| id.to_string()),
                     "clientNonce": client_nonce,
                 })),
-        ).await?;
+        )
+        .await?;
         Ok(ack.item)
     }
 
     /// Mark exactly the newest message the user has actually seen, never "latest".
-    pub async fn mark_read(&self, session: &Session, channel_id: &str, message_id: u64) -> Result<()> {
+    pub async fn mark_read(
+        &self,
+        session: &Session,
+        channel_id: &str,
+        message_id: u64,
+    ) -> Result<()> {
         let _: serde_json::Value = response(
             self.client
                 .put(append(&self.base, &["channels", channel_id, "read"]))
                 .bearer_auth(self.access_token(session).await?)
                 .json(&json!({ "messageId": message_id.to_string() })),
-        ).await?;
+        )
+        .await?;
         Ok(())
     }
 
     /// Load a page ending at the referenced message (for jump-to-original).
-    pub async fn history_through(&self, session: &Session, channel_id: &str, message_id: u64) -> Result<History> {
+    pub async fn history_through(
+        &self,
+        session: &Session,
+        channel_id: &str,
+        message_id: u64,
+    ) -> Result<History> {
         response(
-            self.get(session, &["channels", channel_id, "messages"]).await?
-                .query(&[("limit", PAGE_SIZE.to_string()), ("beforeId", message_id.saturating_add(1).to_string())]),
-        ).await
+            self.get(session, &["channels", channel_id, "messages"])
+                .await?
+                .query(&[
+                    ("limit", PAGE_SIZE.to_string()),
+                    ("beforeId", message_id.saturating_add(1).to_string()),
+                ]),
+        )
+        .await
     }
 
     pub async fn edit_message(&self, session: &Session, id: u64, content: &str) -> Result<()> {
@@ -1408,9 +1470,19 @@ impl Api {
         Ok(())
     }
 
-    pub async fn edit_embeds(&self, session: &Session, id: u64, embeds: &[crate::Embed]) -> Result<()> {
-        let _: serde_json::Value = response(self.client.patch(append(&self.base, &["messages", &id.to_string()]))
-            .bearer_auth(self.access_token(session).await?).json(&json!({ "embeds": embeds }))).await?;
+    pub async fn edit_embeds(
+        &self,
+        session: &Session,
+        id: u64,
+        embeds: &[crate::Embed],
+    ) -> Result<()> {
+        let _: serde_json::Value = response(
+            self.client
+                .patch(append(&self.base, &["messages", &id.to_string()]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&json!({ "embeds": embeds })),
+        )
+        .await?;
         Ok(())
     }
 
@@ -1436,7 +1508,7 @@ async fn response<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
     let reply = request
         .send()
         .await
-        .context(tr("сервер недоступен", "server unavailable"))?;
+        .context(tr("errors.api.server_unavailable"))?;
     let status = reply.status();
     if !status.is_success() {
         let payload = reply.json::<serde_json::Value>().await.unwrap_or_default();
@@ -1451,32 +1523,57 @@ async fn response<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
         }
         .into());
     }
-    reply.json().await.context(tr(
-        "неожиданный ответ Postline",
-        "unexpected server response",
-    ))
+    reply
+        .json()
+        .await
+        .context(tr("errors.api.unexpected_server_response"))
 }
 
 impl Api {
     pub async fn notifications(&self, session: &Session) -> Result<crate::NotificationPreferences> {
-        #[derive(Deserialize)] struct Reply { notifications: crate::NotificationPreferences }
+        #[derive(Deserialize)]
+        struct Reply {
+            notifications: crate::NotificationPreferences,
+        }
         let reply: Reply = response(self.get(session, &["me", "notifications"]).await?).await?;
         Ok(reply.notifications)
     }
-    pub async fn update_notifications(&self, session: &Session, scope: &str, target_id: Option<&str>, changes: serde_json::Value) -> Result<crate::NotificationPreferences> {
-        #[derive(Deserialize)] struct Reply { notifications: crate::NotificationPreferences }
-        let reply: Reply = response(self.client.patch(append(&self.base, &["me", "notifications"]))
-            .bearer_auth(self.access_token(session).await?)
-            .json(&json!({"scope":scope,"targetId":target_id,"changes":changes}))).await?;
+    pub async fn update_notifications(
+        &self,
+        session: &Session,
+        scope: &str,
+        target_id: Option<&str>,
+        changes: serde_json::Value,
+    ) -> Result<crate::NotificationPreferences> {
+        #[derive(Deserialize)]
+        struct Reply {
+            notifications: crate::NotificationPreferences,
+        }
+        let reply: Reply = response(
+            self.client
+                .patch(append(&self.base, &["me", "notifications"]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&json!({"scope":scope,"targetId":target_id,"changes":changes})),
+        )
+        .await?;
         Ok(reply.notifications)
     }
 }
 
 impl Api {
-    pub async fn inbox(&self, session: &Session, mentions: bool, before: Option<&str>) -> Result<crate::InboxPage> {
-        let mut request = self.get(session, &["me", "inbox"]).await?
-            .query(&[("filter", if mentions { "mentions" } else { "unread" }), ("limit", "30")]);
-        if let Some(before) = before { request = request.query(&[("beforeId", before)]); }
+    pub async fn inbox(
+        &self,
+        session: &Session,
+        mentions: bool,
+        before: Option<&str>,
+    ) -> Result<crate::InboxPage> {
+        let mut request = self.get(session, &["me", "inbox"]).await?.query(&[
+            ("filter", if mentions { "mentions" } else { "unread" }),
+            ("limit", "30"),
+        ]);
+        if let Some(before) = before {
+            request = request.query(&[("beforeId", before)]);
+        }
         response(request).await
     }
 }

@@ -1,18 +1,19 @@
+use super::menus::MenuKind;
+use crate::ui::controls::Button;
+use crate::ui::menu::{Item as PopupMenuItem, Menu as PopupMenu};
 use std::time::Duration;
 
 use crate::locale::tr;
 use chrono::{DateTime, Local};
 use gpui::prelude::*;
 use gpui::{
-    actions, anchored, deferred, div, list, px, Animation, AnimationExt, AnyElement, AnyView, App,
-    ClipboardItem, Context, DismissEvent, Entity, FocusHandle, Focusable, KeyBinding, MouseButton,
-    Pixels, Point, Subscription, Window,
+    actions, div, list, px, Animation, AnimationExt, AnyElement, AnyView, App, ClipboardItem,
+    Context, Entity, Focusable, KeyBinding, MouseButton, Pixels, Point, Window,
 };
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::{
-    button::{Button, ButtonVariants},
+    button::ButtonVariants,
     input::{Enter, Input, InputState},
-    menu::{PopupMenu, PopupMenuItem},
     tooltip::Tooltip,
     Disableable, Theme,
 };
@@ -20,7 +21,6 @@ use postline_core::Message;
 
 use super::{
     modals::ModalContent,
-    motion::Motion,
     render::{channel_title, icon_button, notice},
     selection::{self, CopyChatSelection},
     Workspace,
@@ -56,45 +56,6 @@ pub(super) struct EditingMessage {
     input: Entity<InputState>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) enum MenuKind {
-    Message(u64),
-    Server,
-    ChannelList(String),
-}
-
-pub(super) struct ContextMenu {
-    kind: MenuKind,
-    position: Point<Pixels>,
-    popup: Entity<PopupMenu>,
-    motion: Motion,
-    restore_focus: Option<FocusHandle>,
-    _dismiss: Subscription,
-}
-
-impl ContextMenu {
-    pub(super) fn is_server(&self) -> bool {
-        self.kind == MenuKind::Server
-    }
-    pub(super) fn is_channel_list(&self, id: &str) -> bool {
-        matches!(&self.kind, MenuKind::ChannelList(current) if current.as_str() == id)
-    }
-    pub(super) fn closing(&self) -> bool {
-        self.motion.closing()
-    }
-
-    fn restore_focus(&mut self, window: &mut Window, cx: &App) {
-        if self.popup.focus_handle(cx).contains_focused(window, cx)
-            || self.popup.focus_handle(cx).is_focused(window)
-        {
-            match self.restore_focus.take() {
-                Some(focus) => focus.focus(window),
-                None => window.blur(),
-            }
-        }
-    }
-}
-
 impl Workspace {
     pub(super) fn focus_composer_on_typing(
         &mut self,
@@ -105,12 +66,13 @@ impl Workspace {
         let keys = &event.keystroke;
         let modifiers = keys.modifiers;
         if self.channel.is_none()
+            || self.mini_profile.is_some()
             || self.inbox.visible()
             || self.modal.is_some()
             || self
                 .context_menu
                 .as_ref()
-                .is_some_and(|menu| !menu.motion.closing())
+                .is_some_and(|menu| !menu.closing())
             || self.panel_drag.is_some()
             || (self.editing.is_some() && self.send_pending)
             || event.action.is_some()
@@ -149,17 +111,11 @@ impl Workspace {
             .min_h(px(0.0));
         let Some(channel) = &self.channel else {
             let hint = if self.servers.is_empty() {
-                tr(
-                    "В аккаунте пока нет серверов.",
-                    "This account has no servers yet.",
-                )
+                tr("messages.this_account_has_no_servers_yet")
             } else if self.channels_pending {
-                tr("Загружаем каналы…", "Loading channels…")
+                tr("messages.loading_channels")
             } else {
-                tr(
-                    "Выберите сервер и текстовый канал.",
-                    "Select a server and a text channel.",
-                )
+                tr("messages.select_a_server_and_a_text_channel")
             };
             return area
                 .p_4()
@@ -238,7 +194,7 @@ impl Workspace {
                                 .truncate()
                                 .max_w(px(150.0))
                                 .text_color(colors.muted_foreground)
-                                .child(self.connection.clone()),
+                                .child(self.connection.render()),
                         )
                     })
                     .when(self.before.is_some(), |tools| {
@@ -246,9 +202,9 @@ impl Workspace {
                             icon_button(
                                 "older",
                                 if self.older.is_some() {
-                                    tr("Загрузка истории…", "Loading history…")
+                                    tr("messages.loading_history")
                                 } else {
-                                    tr("Загрузить историю", "Load history")
+                                    tr("messages.load_history")
                                 },
                                 HISTORY,
                             )
@@ -265,7 +221,7 @@ impl Workspace {
                         .p_4()
                         .text_sm()
                         .text_color(colors.muted_foreground)
-                        .child(tr("Сообщений пока нет.", "No messages yet.")),
+                        .child(tr("messages.no_messages_yet")),
                 )
             })
             // The scrim blocks interaction with the history while its paint is
@@ -300,7 +256,8 @@ impl Workspace {
     fn outgoing_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = Theme::global(cx).colors;
         let channel_id = self.channel.as_ref().map(|channel| channel.id.clone());
-        let entries = channel_id.as_deref()
+        let entries = channel_id
+            .as_deref()
             .and_then(|id| self.outbox.get(id))
             .cloned()
             .unwrap_or_default();
@@ -309,105 +266,118 @@ impl Workspace {
             return div().into_any_element();
         }
 
-        let panel = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .children(entries.into_iter().map(|entry| {
-                let retry_channel = channel_id.clone().unwrap_or_default();
-                let drop_channel = retry_channel.clone();
-                let retry_nonce = entry.nonce.clone();
-                let drop_nonce = entry.nonce.clone();
-                let is_sending = entry.sending;
-                let status = if is_sending {
-                    tr("Отправляется…", "Sending…").to_string()
-                } else {
-                    entry.error.clone().unwrap_or_else(||
-                        tr("Не удалось отправить", "Could not send").to_string())
-                };
-                let description = if entry.content.is_empty() {
-                    tr("Сообщение с Embed", "Message with embeds").to_string()
-                } else {
-                    entry.content.clone()
-                };
-                let row = div()
-                    .id(gpui::SharedString::from(format!("outgoing-{}", entry.nonce)))
-                    .w_full()
-                    .flex_shrink_0()
-                    // Match the text column of an ordinary chat message.
-                    .pl(px(56.0))
-                    .pr_4()
-                    .py_2()
-                    // Sending messages are borderless; keep the error indicator for failures.
-                    .when(!is_sending, |row| {
-                        row.border_t_1()
-                            .border_color(colors.border)
-                            .border_l_2()
-                            .border_color(colors.danger)
-                    })
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
+        let panel =
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .children(entries.into_iter().map(|entry| {
+                    let retry_channel = channel_id.clone().unwrap_or_default();
+                    let drop_channel = retry_channel.clone();
+                    let retry_nonce = entry.nonce.clone();
+                    let drop_nonce = entry.nonce.clone();
+                    let is_sending = entry.sending;
+                    let status = if is_sending {
+                        tr("messages.sending").to_string()
+                    } else {
+                        entry
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| tr("messages.could_not_send").to_string())
+                    };
+                    let description = if entry.content.is_empty() {
+                        tr("messages.message_with_embeds").to_string()
+                    } else {
+                        entry.content.clone()
+                    };
+                    let row =
                         div()
-                            .flex_1()
-                            .min_w(px(0.0))
+                            .id(gpui::SharedString::from(format!(
+                                "outgoing-{}",
+                                entry.nonce
+                            )))
+                            .w_full()
+                            .flex_shrink_0()
+                            // Match the text column of an ordinary chat message.
+                            .pl(px(56.0))
+                            .pr_4()
+                            .py_2()
+                            // Sending messages are borderless; keep the error indicator for failures.
+                            .when(!is_sending, |row| {
+                                row.border_t_1()
+                                    .border_color(colors.border)
+                                    .border_l_2()
+                                    .border_color(colors.danger)
+                            })
                             .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_sm().truncate().child(description))
+                            .items_center()
+                            .gap_3()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .truncate()
-                                    .text_color(if is_sending {
-                                        colors.muted_foreground
-                                    } else {
-                                        colors.danger
-                                    })
-                                    .child(status),
-                            ),
-                    )
-                    .when(!is_sending, |row| {
-                        row.child(
-                            Button::new(gpui::SharedString::from(format!("retry-{}", retry_nonce)))
-                                .ghost()
-                                .compact()
-                                .label(tr("Повторить", "Retry"))
-                                .disabled(!self.live)
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.retry_outgoing(&retry_channel, &retry_nonce, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new(gpui::SharedString::from(format!("discard-{}", drop_nonce)))
-                                .ghost()
-                                .compact()
-                                .label(tr("Удалить", "Discard"))
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.discard_outgoing(&drop_channel, &drop_nonce, cx);
-                                })),
-                        )
-                    });
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(div().text_sm().truncate().child(description))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .truncate()
+                                            .text_color(if is_sending {
+                                                colors.muted_foreground
+                                            } else {
+                                                colors.danger
+                                            })
+                                            .child(status),
+                                    ),
+                            )
+                            .when(!is_sending, |row| {
+                                row.child(
+                                    Button::new(gpui::SharedString::from(format!(
+                                        "retry-{}",
+                                        retry_nonce
+                                    )))
+                                    .ghost()
+                                    .compact()
+                                    .label(tr("common.retry"))
+                                    .disabled(!self.live)
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.retry_outgoing(&retry_channel, &retry_nonce, cx);
+                                    })),
+                                )
+                                .child(
+                                    Button::new(gpui::SharedString::from(format!(
+                                        "discard-{}",
+                                        drop_nonce
+                                    )))
+                                    .ghost()
+                                    .compact()
+                                    .label(tr("messages.discard"))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.discard_outgoing(&drop_channel, &drop_nonce, cx);
+                                    })),
+                                )
+                            });
 
-                if is_sending {
-                    // A smooth 2.6-second breathe cycle (1.0 -> 0.48 -> 1.0).
-                    // The stable nonce keeps the animation phase across renders,
-                    // and the animation disappears as soon as sending ends.
-                    row.with_animation(
-                        gpui::SharedString::from(format!("sending-pulse-{}", entry.nonce)),
-                        Animation::new(Duration::from_millis(2600)).repeat(),
-                        |row, progress| {
-                            let wave = (std::f32::consts::TAU * progress).cos();
-                            row.opacity(0.74 + 0.26 * wave)
-                        },
-                    )
-                    .into_any_element()
-                } else {
-                    row.into_any_element()
-                }
-            }));
+                    if is_sending {
+                        // A smooth 2.6-second breathe cycle (1.0 -> 0.48 -> 1.0).
+                        // The stable nonce keeps the animation phase across renders,
+                        // and the animation disappears as soon as sending ends.
+                        row.with_animation(
+                            gpui::SharedString::from(format!("sending-pulse-{}", entry.nonce)),
+                            Animation::new(Duration::from_millis(2600)).repeat(),
+                            |row, progress| {
+                                let wave = (std::f32::consts::TAU * progress).cos();
+                                row.opacity(0.74 + 0.26 * wave)
+                            },
+                        )
+                        .into_any_element()
+                    } else {
+                        row.into_any_element()
+                    }
+                }));
 
         // A normal one-to-three-message outbox takes only its natural height.
         // Allow scrolling only once there are enough entries to justify a cap.
@@ -470,22 +440,37 @@ impl Workspace {
             // intercepting the first wheel ticks using that range consumed
             // input or jumped when more items became measured.
             .child(timeline)
-            .when(self.looking_at_history || self.new_messages_away > 0, |history| {
-                let label = if self.looking_at_history {
-                    tr("К последним сообщениям", "Back to latest messages").to_owned()
-                } else {
-                    crate::locale::localized_format!(
-                        "Новые сообщения · {}", "New messages · {}", self.new_messages_away
+            .when(
+                self.looking_at_history || self.new_messages_away > 0,
+                |history| {
+                    let label = if self.looking_at_history {
+                        tr("messages.back_to_latest_messages").to_owned()
+                    } else {
+                        crate::locale::plural(
+                            "messages.new_messages",
+                            self.new_messages_away as u64,
+                        )
+                    };
+                    history.child(
+                        div()
+                            .absolute()
+                            .bottom_3()
+                            .left_4()
+                            .right_4()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                Button::new("jump-to-latest")
+                                    .primary()
+                                    .label(label)
+                                    .disabled(self.jump_pending)
+                                    .on_click(
+                                        cx.listener(|view, _, _, cx| view.return_to_latest(cx)),
+                                    ),
+                            ),
                     )
-                };
-                history.child(
-                    div().absolute().bottom_3().left_4().right_4()
-                        .flex().justify_center()
-                        .child(Button::new("jump-to-latest").primary().label(label)
-                            .disabled(self.jump_pending)
-                            .on_click(cx.listener(|view, _, _, cx| view.return_to_latest(cx))))
-                )
-            })
+                },
+            )
     }
 
     pub(super) fn composer_input(&self) -> &Entity<InputState> {
@@ -534,12 +519,12 @@ impl Workspace {
                         .items_center()
                         .text_sm()
                         .text_color(colors.muted_foreground)
-                        .child(tr("Редактирование сообщения", "Editing message"))
+                        .child(tr("messages.editing_message"))
                         .child(
                             Button::new("cancel-message-edit")
                                 .ghost()
                                 .compact()
-                                .label(tr("Отмена", "Cancel"))
+                                .label(tr("common.cancel"))
                                 .disabled(self.send_pending)
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.finish_edit(window, cx);
@@ -549,7 +534,8 @@ impl Workspace {
             })
             .when(!editing, |composer| {
                 if let Some(reply_id) = self.reply_target() {
-                    let description = self.message(reply_id)
+                    let description = self
+                        .message(reply_id)
                         .map(|target| {
                             let author = author_name(self, target);
                             let preview: String = target.content.chars().take(85).collect();
@@ -557,51 +543,73 @@ impl Workspace {
                         })
                         .unwrap_or_else(|| format!("#{}", reply_id));
                     composer.child(
-                        div().flex().items_center().gap_2().px_2().py_1()
-                            .border_l_2().border_color(colors.primary)
-                            .child(div().flex_1().min_w(px(0.0)).truncate().text_sm()
-                                .child(format!("{} · {description}", tr("Ответ", "Reply"))))
-                            .child(Button::new("cancel-reply").ghost().compact()
-                                .label(tr("Отмена", "Cancel"))
-                                .on_click(cx.listener(|view, _, _, cx| view.cancel_reply(cx)))),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .border_l_2()
+                            .border_color(colors.primary)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_sm()
+                                    .child(format!("{} · {description}", tr("messages.reply"))),
+                            )
+                            .child(
+                                Button::new("cancel-reply")
+                                    .ghost()
+                                    .compact()
+                                    .label(tr("common.cancel"))
+                                    .on_click(cx.listener(|view, _, _, cx| view.cancel_reply(cx))),
+                            ),
                     )
                 } else {
                     composer
                 }
             })
-            .when(!editing, |composer| composer.child(self.embed_draft_strip(cx)))
+            .when(!editing, |composer| {
+                composer.child(self.embed_draft_strip(cx))
+            })
             .child(
                 div()
                     .flex()
                     .items_end()
                     .gap_2()
-                    .child(div().flex_1().min_w(px(0.0)).child(
-                        Input::new(self.composer_input())
-                            .disabled(editing && self.send_pending)
-                            .when(!editing && self.can_create_embeds(), |input| {
-                                input.suffix(
-                                    super::controls::icon_action(
-                                        "compose-embed",
-                                        tr("Создать Embed", "Create embed"),
-                                        crate::server_icons::EMBED,
+                    .child(
+                        div().flex_1().min_w(px(0.0)).child(
+                            Input::new(self.composer_input())
+                                .disabled(editing && self.send_pending)
+                                .when(!editing && self.can_create_embeds(), |input| {
+                                    input.suffix(
+                                        super::controls::icon_action(
+                                            "compose-embed",
+                                            tr("messages.create_embed"),
+                                            crate::server_icons::EMBED,
+                                        )
+                                        .size(px(24.))
+                                        .min_w(px(24.))
+                                        .disabled(self.send_pending || !self.live)
+                                        .on_click(
+                                            cx.listener(|view, _, window, cx| {
+                                                view.open_embed_editor(None, window, cx)
+                                            }),
+                                        ),
                                     )
-                                    .size(px(24.))
-                                    .min_w(px(24.))
-                                    .disabled(self.send_pending || !self.live)
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.open_embed_editor(None, window, cx)
-                                    })),
-                                )
-                            }),
-                    ))
+                                }),
+                        ),
+                    )
                     .when(editing, |row| {
                         row.child(
                             Button::new("save-message-edit")
                                 .primary()
                                 .label(if self.send_pending {
-                                    tr("Сохраняем…", "Saving…")
+                                    tr("common.saving")
                                 } else {
-                                    tr("Сохранить", "Save")
+                                    tr("common.save")
                                 })
                                 .disabled(self.send_pending || !self.live || over_limit)
                                 .on_click(cx.listener(|view, _, window, cx| view.send(window, cx))),
@@ -646,9 +654,11 @@ impl Workspace {
         if self.modal.is_some() {
             return;
         }
-        if self.context_menu.as_ref().is_some_and(|menu| {
-            menu.kind == MenuKind::Message(id)
-        }) {
+        if self
+            .context_menu
+            .as_ref()
+            .is_some_and(|menu| menu.kind == MenuKind::Message(id))
+        {
             self.close_context_menu(window, cx);
             return;
         }
@@ -685,155 +695,51 @@ impl Workspace {
         let popup = PopupMenu::build(window, cx, |menu, _, _| {
             menu.min_w(px(208.0))
                 .when(has_selection, |menu| {
-                    menu.item(item(
-                        tr("Копировать выделенное", "Copy selection"),
-                        |view, _, _, cx| view.copy_selection(cx),
-                    ))
-                })
-                .when(!content.is_empty(), |menu| {
                     menu.item(
-                        PopupMenuItem::new(tr("Копировать текст", "Copy text")).on_click(
-                            move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
-                            },
-                        ),
+                        item(tr("messages.copy_selection"), |view, _, _, cx| {
+                            view.copy_selection(cx)
+                        })
+                        .shortcut("Ctrl+C"),
                     )
                 })
-                .item(PopupMenuItem::new(tr("Копировать ID", "Copy ID")).on_click(
-                    move |_, _, cx| {
+                .when(!content.is_empty(), |menu| {
+                    menu.item(PopupMenuItem::new(tr("messages.copy_text")).on_click(
+                        move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
+                        },
+                    ))
+                })
+                .item(
+                    PopupMenuItem::new(tr("messages.copy_id")).on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(id.to_string()));
-                    },
-                ))
-                .when(own && has_embeds && can_write && can_embed, |menu| menu.item(item(tr("Изменить Embed", "Edit embeds"), Self::edit_message_embeds)))
+                    }),
+                )
+                .when(own && has_embeds && can_write && can_embed, |menu| {
+                    menu.item(item(tr("messages.edit_embeds"), Self::edit_message_embeds))
+                })
+                .item(
+                    item(tr("messages.reply_2"), Self::start_reply_to_message).disabled(!can_write),
+                )
                 .item(item(
-                    tr("Ответить", "Reply"),
-                    Self::start_reply_to_message,
-                ).disabled(!can_write))
-                .item(item(
-                    tr("Профиль автора", "Author profile"),
+                    tr("messages.author_profile"),
                     Self::show_message_author,
                 ))
                 .when(own, |menu| {
                     menu.separator()
                         .when(can_edit, |menu| {
                             menu.item(
-                                item(tr("Редактировать", "Edit"), Self::start_edit)
-                                    .disabled(!can_start_edit),
+                                item(tr("common.edit"), Self::start_edit).disabled(!can_start_edit),
                             )
                         })
                         .item(
-                            item(tr("Удалить…", "Delete…"), Self::confirm_delete_message)
+                            item(tr("common.delete"), Self::confirm_delete_message)
+                                .danger(true)
                                 .disabled(!can_write),
                         )
                 })
         });
 
         self.show_context_menu(MenuKind::Message(id), popup, position, window, cx);
-    }
-
-    pub(super) fn show_context_menu(
-        &mut self,
-        kind: MenuKind,
-        popup: Entity<PopupMenu>,
-        position: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.dismiss_context_menu_now(window, cx);
-        let restore_focus = window.focused(cx);
-        popup.focus_handle(cx).focus(window);
-        let view = cx.entity().downgrade();
-        let dismiss = window.subscribe(&popup, cx, move |popup, _: &DismissEvent, window, cx| {
-            let _ = view.update(cx, |view, cx| {
-                if view
-                    .context_menu
-                    .as_ref()
-                    .is_some_and(|menu| menu.popup == popup)
-                {
-                    view.close_context_menu(window, cx);
-                }
-            });
-        });
-        self.context_menu = Some(ContextMenu {
-            kind,
-            position,
-            popup,
-            motion: Motion::new(
-                cx.global::<AppearancePreferences>().options.animate_modals,
-                120,
-                100,
-            ),
-            restore_focus,
-            _dismiss: dismiss,
-        });
-        cx.notify();
-    }
-
-    pub(super) fn close_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(menu) = self.context_menu.as_mut() else {
-            return;
-        };
-        if menu.motion.closing() {
-            return;
-        }
-        let animated = cx.global::<AppearancePreferences>().options.animate_modals;
-        let Some(duration) = menu.motion.close(animated) else {
-            self.dismiss_context_menu_now(window, cx);
-            return;
-        };
-        menu.restore_focus(window, cx);
-        let popup_id = menu.popup.entity_id();
-        let timer = cx.background_executor().timer(duration);
-        cx.spawn_in(window, async move |view, cx| {
-            timer.await;
-            let _ = view.update_in(cx, |view, window, cx| {
-                if view
-                    .context_menu
-                    .as_ref()
-                    .is_some_and(|menu| menu.popup.entity_id() == popup_id)
-                {
-                    view.dismiss_context_menu_now(window, cx);
-                }
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    pub(super) fn dismiss_context_menu_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(mut menu) = self.context_menu.take() {
-            menu.restore_focus(window, cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn context_menu_layer(
-        &self,
-        window: &Window,
-        surface: gpui::EntityId,
-    ) -> Option<AnyElement> {
-        let menu = self.context_menu.as_ref()?;
-        let progress = menu.motion.frame(window, surface);
-        let position = menu.position - gpui::point(px(0.0), px(5.0 * (1.0 - progress)));
-        Some(
-            deferred(
-                anchored()
-                    .position(position)
-                    .snap_to_window_with_margin(px(8.0))
-                    .child(
-                        div()
-                            .relative()
-                            .occlude()
-                            .opacity(progress)
-                            .child(menu.popup.clone())
-                            .when(menu.motion.closing(), |body| {
-                                body.child(div().absolute().inset_0().occlude())
-                            }),
-                    ),
-            )
-            .with_priority(1)
-            .into_any_element(),
-        )
     }
 
     fn start_reply_to_message(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -935,16 +841,12 @@ impl Workspace {
                         }
                     }
                     Ok(Err(error)) => {
-                        view.delete_error = Some(crate::locale::localized_format!(
-                            "Удаление: {error}",
-                            "Delete: {error}"
-                        ))
+                        view.delete_error =
+                            Some(crate::locale::tf!("messages.delete", error = error))
                     }
                     Err(error) => {
-                        view.delete_error = Some(crate::locale::localized_format!(
-                            "Удаление: {error}",
-                            "Delete: {error}"
-                        ))
+                        view.delete_error =
+                            Some(crate::locale::tf!("messages.delete", error = error))
                     }
                 }
                 cx.notify();
@@ -973,7 +875,7 @@ impl Workspace {
                     .gap_2()
                     .child(
                         Button::new("cancel-message-delete")
-                            .label(tr("Отмена", "Cancel"))
+                            .label(tr("common.cancel"))
                             .disabled(pending)
                             .on_click(
                                 cx.listener(|view, _, window, cx| view.close_modal(window, cx)),
@@ -983,9 +885,9 @@ impl Workspace {
                         Button::new("confirm-message-delete")
                             .danger()
                             .label(if pending {
-                                tr("Удаляем…", "Deleting…")
+                                tr("messages.deleting")
                             } else {
-                                tr("Удалить", "Delete")
+                                tr("common.delete_2")
                             })
                             .disabled(pending || !self.live)
                             .on_click(
@@ -1018,21 +920,30 @@ fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &A
                 .zip(time)
                 .is_some_and(|(previous, current)| previous.date_naive() == current.date_naive())
     });
-    let last_read = workspace.channel.as_ref()
+    let last_read = workspace
+        .channel
+        .as_ref()
         .and_then(|channel| channel.last_read_message_id.as_deref())
-        .and_then(|id| id.parse::<u64>().ok()).unwrap_or(0);
-    let is_first_unread = message.id > last_read &&
-        (previous.is_some_and(|previous| previous.id <= last_read)
+        .and_then(|id| id.parse::<u64>().ok())
+        .unwrap_or(0);
+    let is_first_unread = message.id > last_read
+        && (previous.is_some_and(|previous| previous.id <= last_read)
             || (index == 0 && workspace.before.is_none()));
     let name = author_name(workspace, message);
     let selectable = !message.content.is_empty();
-    let replied_to = message.reply_to_id.as_deref().and_then(|value| value.parse::<u64>().ok());
+    let replied_to = message
+        .reply_to_id
+        .as_deref()
+        .and_then(|value| value.parse::<u64>().ok());
     let reply_preview = replied_to.map(|target_id| {
-        workspace.message(target_id).map(|target| {
-            let author = author_name(workspace, target);
-            let snippet: String = target.content.chars().take(100).collect();
-            format!("{author}: {snippet}")
-        }).unwrap_or_else(|| format!("#{}", target_id))
+        workspace
+            .message(target_id)
+            .map(|target| {
+                let author = author_name(workspace, target);
+                let snippet: String = target.content.chars().take(100).collect();
+                format!("{author}: {snippet}")
+            })
+            .unwrap_or_else(|| format!("#{}", target_id))
     });
     let (text, text_layout) = selection::message_text(view, message, cx);
     let drag_view = view.downgrade();
@@ -1042,14 +953,16 @@ fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &A
     let row_view = menu_view.clone();
     let jump_view = menu_view.clone();
     let profile_view = menu_view.clone();
+    let avatar_view = menu_view.clone();
+    let avatar_author = author_id.clone();
     let active = workspace.editing.as_ref().is_some_and(|edit| edit.id == id);
     let timestamp = time.map(|time| {
         let format = if time.date_naive() == Local::now().date_naive() {
-            "%H:%M"
+            crate::locale::DateStyle::Time
         } else {
-            "%d.%m.%Y · %H:%M"
+            crate::locale::DateStyle::MessageDateTime
         };
-        time.format(format).to_string()
+        crate::locale::date(&time, format)
     });
 
     let row = div()
@@ -1079,19 +992,35 @@ fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &A
                 });
             })
         })
-        .child(div().w(px(32.)).flex_shrink_0().when(!grouped, |avatar| {
-            avatar.child(
-                workspace.person_avatar(
-                    name,
-                    workspace.author_avatar_source(
-                        &message.author_id,
-                        message.author_avatar_url.as_deref(),
-                    ),
-                    px(32.),
-                    view.downgrade(),
-                ),
-            )
-        }))
+        .child(
+            div()
+                .id("message-avatar-profile")
+                .w(px(32.))
+                .flex_shrink_0()
+                .when(!grouped, |avatar| {
+                    avatar
+                        .cursor_pointer()
+                        .on_click(move |event, window, cx| {
+                            let _ = avatar_view.update(cx, |view, cx| {
+                                view.show_mini_profile(
+                                    avatar_author.clone(),
+                                    super::controls::menu_position(event),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                        .child(workspace.person_avatar(
+                            name,
+                            workspace.author_avatar_source(
+                                &message.author_id,
+                                message.author_avatar_url.as_deref(),
+                            ),
+                            px(32.),
+                            view.downgrade(),
+                        ))
+                }),
+        )
         .child(
             div()
                 .flex_1()
@@ -1122,10 +1051,15 @@ fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &A
                                             )
                                             .child(name.to_owned()),
                                     )
-                                    .tooltip(tr("Профиль", "Profile"))
-                                    .on_click(move |_, window, cx| {
+                                    .tooltip(tr("common.profile"))
+                                    .on_click(move |event, window, cx| {
                                         let _ = profile_view.update(cx, |view, cx| {
-                                            view.show_profile(author_id.clone(), window, cx);
+                                            view.show_mini_profile(
+                                                author_id.clone(),
+                                                super::controls::menu_position(event),
+                                                window,
+                                                cx,
+                                            );
                                         });
                                     }),
                             )
@@ -1138,35 +1072,49 @@ fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &A
                             })),
                     )
                 })
-                .when_some(replied_to.zip(reply_preview), |body, (target_id, description)| {
-                    body.child(
-                        Button::new(("message-reply", id)).ghost().compact().justify_start()
-                            .tooltip(tr("Перейти к сообщению", "Jump to original message"))
-                            .child(div().min_w(px(0.0)).truncate().text_xs()
-                                .text_color(colors.muted_foreground)
-                                .child(format!("↪ {description}")))
-                            .on_click(move |_, _, cx| {
-                                let _ = jump_view.update(cx, |view, cx| view.jump_to_message(target_id, cx));
-                            }),
-                    )
-                })
+                .when_some(
+                    replied_to.zip(reply_preview),
+                    |body, (target_id, description)| {
+                        body.child(
+                            Button::new(("message-reply", id))
+                                .ghost()
+                                .compact()
+                                .justify_start()
+                                .tooltip(tr("messages.jump_to_original_message"))
+                                .child(
+                                    div()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(colors.muted_foreground)
+                                        .child(format!("↪ {description}")),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    let _ = jump_view
+                                        .update(cx, |view, cx| view.jump_to_message(target_id, cx));
+                                }),
+                        )
+                    },
+                )
                 .when(selectable, |body| body.child(text))
                 .when(message.kind != "text", |body| {
                     body.child(div().text_sm().text_color(colors.muted_foreground).child(
-                        crate::locale::localized_format!(
-                            "Вложение · {}",
-                            "Attachment · {}",
-                            message.kind
-                        ),
+                        crate::locale::tf!("messages.attachment", name = message.kind),
                     ))
                 })
-                .children(message.embeds.iter().enumerate().map(|(index, embed)| super::embeds::render_embed(embed, &format!("message-{id}-{index}"), view.downgrade())))
+                .children(message.embeds.iter().enumerate().map(|(index, embed)| {
+                    super::embeds::render_embed(
+                        embed,
+                        &format!("message-{id}-{index}"),
+                        view.downgrade(),
+                    )
+                }))
                 .when(message.edited_at.is_some(), |body| {
                     body.child(
                         div()
                             .text_xs()
                             .text_color(colors.muted_foreground)
-                            .child(tr("изменено", "edited")),
+                            .child(tr("messages.edited")),
                     )
                 }),
         )
@@ -1183,7 +1131,7 @@ fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &A
                         .compact()
                         .h(px(24.0))
                         .label("⋯")
-                        .tooltip(tr("Действия", "Actions"))
+                        .tooltip(tr("messages.actions"))
                         .on_click(move |_, window, cx| {
                             let _ = menu_view.update(cx, |view, cx| {
                                 let position = view
@@ -1195,18 +1143,30 @@ fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &A
                             });
                         }),
                 ),
-        )
-        ;
+        );
     // GPUI ListState sizes each item from its root element. Ensure the root
     // takes the whole chat width, not the intrinsic width of the message text.
-    div().flex().flex_col().w_full().min_w(px(0.0))
-        .when(is_first_unread, |wrapper| wrapper.child(
-            div().flex().items_center().gap_2().px_4().pt_2().pb_1()
-                .text_xs().text_color(colors.danger)
-                .child(div().flex_1().border_t_1().border_color(colors.danger))
-                .child(tr("НЕПРОЧИТАННЫЕ", "UNREAD"))
-                .child(div().flex_1().border_t_1().border_color(colors.danger))
-        ))
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w(px(0.0))
+        .when(is_first_unread, |wrapper| {
+            wrapper.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .pt_2()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(colors.danger)
+                    .child(div().flex_1().border_t_1().border_color(colors.danger))
+                    .child(tr("messages.unread"))
+                    .child(div().flex_1().border_t_1().border_color(colors.danger)),
+            )
+        })
         .child(row)
         .into_any_element()
 }

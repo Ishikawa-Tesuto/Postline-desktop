@@ -1,42 +1,31 @@
-pub(crate) use postline_core::locale::{english, tr};
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum Language {
-    #[default]
-    Russian,
-    English,
+pub(crate) use postline_core::locale::{current_language, number, plural, tr, Language};
+pub(crate) use postline_core::tf;
+#[derive(Clone, Copy)]
+pub(crate) enum DateStyle {
+    Date,
+    ShortDate,
+    DateTime,
+    ShortDateTime,
+    MessageDateTime,
+    Time,
 }
-
-impl Language {
-    pub(crate) const ALL: [Self; 2] = [Self::Russian, Self::English];
-
-    pub(crate) fn key(self) -> &'static str {
-        match self {
-            Self::Russian => "ru",
-            Self::English => "en",
-        }
-    }
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Russian => "Русский",
-            Self::English => "English",
-        }
-    }
-
-    pub(crate) fn activate(self) {
-        postline_core::locale::set_english(self == Self::English);
-    }
-}
-
-macro_rules! localized_format {
-    ($ru:literal, $en:literal $(, $args:expr)* $(,)?) => {
-        if $crate::locale::english() {
-            format!($en $(, $args)*)
-        } else {
-            format!($ru $(, $args)*)
-        }
+pub(crate) fn date<T: chrono::TimeZone>(time: &chrono::DateTime<T>, style: DateStyle) -> String
+where
+    T::Offset: std::fmt::Display,
+{
+    let formats = postline_core::locale::formats();
+    let format = match style {
+        DateStyle::Date => formats.date,
+        DateStyle::ShortDate => formats.short_date,
+        DateStyle::DateTime => formats.date_time,
+        DateStyle::ShortDateTime => formats.short_date_time,
+        DateStyle::MessageDateTime => formats.message_date_time,
+        DateStyle::Time => formats.time,
     };
+    time.format(format).to_string()
 }
 
-pub(crate) use localized_format;
+pub(crate) fn activate_language(language: Language) {
+    language.activate();
+    gpui_component::set_locale(current_language().key());
+}

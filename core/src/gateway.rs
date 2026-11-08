@@ -4,7 +4,11 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::{net::TcpStream, sync::{mpsc, watch}, time};
+use tokio::{
+    net::TcpStream,
+    sync::{mpsc, watch},
+    time,
+};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, http::header, Message as Frame},
@@ -97,24 +101,23 @@ async fn watch_once(
         .gateway
         .as_str()
         .into_client_request()
-        .context(tr("неверный адрес шлюза", "invalid gateway address"))?;
+        .context(tr("errors.connection.invalid_gateway_address"))?;
     let mut authorization = format!("Bearer {}", api.access_token(session).await?)
         .parse::<header::HeaderValue>()
-        .context(tr("неверная сессия", "invalid session"))?;
+        .context(tr("errors.connection.invalid_session"))?;
     authorization.set_sensitive(true);
     request
         .headers_mut()
         .insert(header::AUTHORIZATION, authorization);
     let (mut socket, _) = time::timeout(Duration::from_secs(10), connect_async(request))
         .await
-        .context(tr("шлюз не отвечает", "gateway timed out"))?
-        .context(tr("шлюз недоступен", "gateway unavailable"))?;
+        .context(tr("errors.connection.gateway_timed_out"))?
+        .context(tr("errors.connection.gateway_unavailable"))?;
 
     time::timeout(Duration::from_secs(10), subscribe(&mut socket, channel))
         .await
         .context(tr(
-            "шлюз не подтвердил подписку",
-            "gateway did not acknowledge the subscription",
+            "errors.connection.gateway_did_not_acknowledge_the_subscription",
         ))??;
     // Read the snapshot after subscribing. Events emitted during the HTTP request
     // are queued on the socket and applied after the snapshot.
@@ -131,11 +134,11 @@ async fn watch_once(
     loop {
         tokio::select! {
             _ = updates.closed() => return Ok(()),
-            _ = &mut watchdog => return Err(anyhow!(tr("шлюз перестал отвечать", "gateway stopped responding")).into()),
+            _ = &mut watchdog => return Err(anyhow!(tr("errors.connection.gateway_stopped_responding")).into()),
             _ = ping.tick() => {
                 time::timeout(Duration::from_secs(5), socket.send(Frame::Ping(Vec::new().into())))
-                    .await.context(tr("шлюз перестал принимать данные", "gateway stopped accepting data"))?
-                    .context(tr("связь со шлюзом прервалась", "gateway connection lost"))?;
+                    .await.context(tr("errors.connection.gateway_stopped_accepting_data"))?
+                    .context(tr("errors.connection.gateway_connection_lost"))?;
             }
             frame = socket.next() => {
                 watchdog.as_mut().reset(time::Instant::now() + idle);
@@ -164,11 +167,8 @@ async fn subscribe(socket: &mut Socket, channel: &str) -> Result<(), Failure> {
             Some("READY") if !sent => {
                 if !event["d"]["channelId"].is_null() {
                     return Err(Failure::Stop(
-                        tr(
-                            "сервер не поддерживает подключение без канала",
-                            "the server requires a channel when connecting",
-                        )
-                        .into(),
+                        tr("errors.connection.the_server_requires_a_channel_when_connecting")
+                            .into(),
                     ));
                 }
                 socket
@@ -181,10 +181,7 @@ async fn subscribe(socket: &mut Socket, channel: &str) -> Result<(), Failure> {
                         .into(),
                     ))
                     .await
-                    .context(tr(
-                        "не удалось подписаться на канал",
-                        "could not subscribe to the channel",
-                    ))?;
+                    .context(tr("errors.connection.could_not_subscribe_to_the_channel"))?;
                 sent = true;
             }
             Some("SUBSCRIBED") if sent && event["d"]["channelId"].as_str() == Some(channel) => {
@@ -196,7 +193,7 @@ async fn subscribe(socket: &mut Socket, channel: &str) -> Result<(), Failure> {
                 }
                 let reason = event["d"]["message"]
                     .as_str()
-                    .unwrap_or(tr("подписка отклонена", "subscription rejected"));
+                    .unwrap_or(tr("errors.connection.subscription_rejected"));
                 return Err(Failure::Stop(reason.to_owned()));
             }
             _ => {}
@@ -213,19 +210,13 @@ fn text_frame(
             4401 => Err(Failure::SessionEnded),
             4001 => Err(Failure::Renew),
             4403 => Err(Failure::ChannelUnavailable),
-            _ => Err(anyhow!(tr(
-                "шлюз закрыл соединение",
-                "gateway closed the connection"
-            ))
-            .into()),
+            _ => Err(anyhow!(tr("errors.connection.gateway_closed_the_connection")).into()),
         },
-        Some(Ok(Frame::Close(None))) | None => Err(anyhow!(tr(
-            "шлюз закрыл соединение",
-            "gateway closed the connection"
-        ))
-        .into()),
+        Some(Ok(Frame::Close(None))) | None => {
+            Err(anyhow!(tr("errors.connection.gateway_closed_the_connection")).into())
+        }
         Some(Err(error)) => Err(anyhow::Error::new(error)
-            .context(tr("связь со шлюзом прервалась", "gateway connection lost"))
+            .context(tr("errors.connection.gateway_connection_lost"))
             .into()),
         Some(Ok(_)) => Ok(None),
     }
@@ -238,8 +229,14 @@ fn text_frame(
 pub enum PresenceEvent {
     Connected,
     InboxUpdate,
-    ReadState { channel_id: String, last_read_id: u64 },
-    Update { user_id: String, status: String },
+    ReadState {
+        channel_id: String,
+        last_read_id: u64,
+    },
+    Update {
+        user_id: String,
+        status: String,
+    },
     Preference(String),
     Notification(Box<crate::MessageNotification>),
     NotificationSettings(crate::NotificationPreferences),
@@ -252,7 +249,9 @@ pub async fn watch_presence(
     mut idle_rx: watch::Receiver<bool>,
 ) {
     loop {
-        if updates.is_closed() { return; }
+        if updates.is_closed() {
+            return;
+        }
         if let Err(_error) = watch_presence_once(&api, &session, &updates, &mut idle_rx).await {
             // A gateway restart or temporary outage must not end the session.
         } else {
@@ -272,12 +271,13 @@ async fn watch_presence_once(
     idle_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let mut request = api.gateway.as_str().into_client_request()?;
-    let mut token = format!("Bearer {}", api.access_token(session).await?)
-        .parse::<header::HeaderValue>()?;
+    let mut token =
+        format!("Bearer {}", api.access_token(session).await?).parse::<header::HeaderValue>()?;
     token.set_sensitive(true);
     request.headers_mut().insert(header::AUTHORIZATION, token);
     let (mut socket, _) = time::timeout(Duration::from_secs(10), connect_async(request))
-        .await.context("presence gateway timeout")??;
+        .await
+        .context(tr("errors.connection.presence_timeout"))??;
 
     // Wait for READY rather than counting an unauthenticated or rejected socket.
     time::timeout(Duration::from_secs(10), async {
@@ -285,21 +285,37 @@ async fn watch_presence_once(
             match socket.next().await {
                 Some(Ok(Frame::Text(text))) => {
                     let message: Value = serde_json::from_str(&text)?;
-                    if message["t"] == "READY" { return Ok::<(), anyhow::Error>(()); }
-                    if message["t"] == "ERROR" { return Err(anyhow!("presence gateway rejected")); }
+                    if message["t"] == "READY" {
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                    if message["t"] == "ERROR" {
+                        return Err(anyhow!(tr("errors.connection.presence_rejected")));
+                    }
                 }
-                Some(Ok(Frame::Close(_))) | None => return Err(anyhow!("presence gateway closed")),
+                Some(Ok(Frame::Close(_))) | None => {
+                    return Err(anyhow!(tr("errors.connection.presence_closed")))
+                }
                 Some(Err(error)) => return Err(anyhow!(error)),
                 _ => {}
             }
         }
-    }).await.context("presence gateway READY timeout")??;
+    })
+    .await
+    .context(tr("errors.connection.presence_not_ready"))??;
 
-    if updates.send(PresenceEvent::Connected).await.is_err() { return Ok(()); }
+    if updates.send(PresenceEvent::Connected).await.is_err() {
+        return Ok(());
+    }
     let initial_idle = *idle_rx.borrow();
-    socket.send(Frame::Text(json!({
-        "op": "PRESENCE_ACTIVITY", "d": { "idle": initial_idle },
-    }).to_string().into())).await?;
+    socket
+        .send(Frame::Text(
+            json!({
+                "op": "PRESENCE_ACTIVITY", "d": { "idle": initial_idle },
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
 
     let mut ping = time::interval(Duration::from_secs(15));
     ping.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
@@ -315,7 +331,7 @@ async fn watch_presence_once(
                     "op": "PRESENCE_ACTIVITY", "d": { "idle": now_idle },
                 }).to_string().into())).await?;
             }
-            _ = &mut watchdog => return Err(anyhow!("presence gateway stopped responding")),
+            _ = &mut watchdog => return Err(anyhow!(tr("errors.connection.presence_unresponsive"))),
             _ = ping.tick() => {
                 socket.send(Frame::Ping(Vec::new().into())).await?;
             }
@@ -353,7 +369,7 @@ async fn watch_presence_once(
                             }
                         }
                     }
-                    Some(Ok(Frame::Close(_))) | None => return Err(anyhow!("presence gateway closed")),
+                    Some(Ok(Frame::Close(_))) | None => return Err(anyhow!(tr("errors.connection.presence_closed"))),
                     Some(Err(error)) => return Err(anyhow!(error)),
                     _ => {},
                 }

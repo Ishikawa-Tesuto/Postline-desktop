@@ -2,7 +2,9 @@ pub(super) const PROFILE_WIDTH: f32 = 300.;
 pub(super) const PROFILE_BANNER_HEIGHT: f32 = PROFILE_WIDTH * 240. / 600.;
 
 mod menu;
+mod mini;
 pub(in crate::workspace) use menu::{init, ProfilePopover};
+pub(in crate::workspace) use mini::{init as init_mini, MiniProfile};
 
 use super::{
     artwork::ArtworkTarget,
@@ -14,11 +16,7 @@ use crate::locale::tr;
 use chrono::{DateTime, Local};
 use gpui::prelude::*;
 use gpui::{div, px, Context, Div, Entity, SharedString, Window};
-use gpui_component::{
-    button::ButtonVariants,
-    input::{Input, InputState},
-    Disableable, Theme,
-};
+use gpui_component::{button::ButtonVariants, input::InputState, Disableable, Theme};
 use postline_core::{Profile, Role, ServerProfile};
 
 pub(super) struct ProfileScope {
@@ -167,8 +165,7 @@ impl Workspace {
             }
         };
         if save && (count(&name) > 64 || count(&bio) > 190 || (!selected && count(&name) == 1)) {
-            editor.error = Some(tr("Имя — до 64 символов, описание — до 190. Глобальное имя — от двух символов или пустое.",
-                "Name up to 64 characters, bio up to 190. A global name needs two characters or can be empty.").into());
+            editor.error = Some(tr("profiles.name_up_to_64_characters_bio_up_to_190_a_global_name_needs_two_characters_o").into());
             cx.notify();
             return;
         }
@@ -250,10 +247,7 @@ impl Workspace {
                         }
                     }
                     Err(error) => {
-                        editor.error = Some(crate::locale::localized_format!(
-                            "Профиль · {error}",
-                            "Profile · {error}"
-                        ))
+                        editor.error = Some(crate::locale::tf!("profiles.profile", error = error))
                     }
                 }
                 if save {
@@ -321,47 +315,47 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_3()
-            .when(editor.loading, |body| {
-                body.child(tr("Загрузка…", "Loading…"))
-            })
+            .when(editor.loading, |body| body.child(tr("common.loading")))
             .when(fields.ready, |body| {
-                body.child(div().text_sm().child(if editor.selected {
-                    tr("Ник на сервере", "Server nickname")
-                } else {
-                    tr("Отображаемое имя", "Display name")
-                }))
-                .child(Input::new(&fields.name).disabled(editor.saving))
-                .child(div().text_sm().child(tr("О себе", "About me")))
-                .child(Input::new(&fields.bio).disabled(editor.saving))
+                body.child(
+                    crate::ui::controls::Field::new(&fields.name)
+                        .label(if editor.selected {
+                            tr("profiles.server_nickname")
+                        } else {
+                            tr("profiles.display_name")
+                        })
+                        .disabled(editor.saving),
+                )
+                .child(
+                    crate::ui::controls::Field::new(&fields.bio)
+                        .multiline()
+                        .label(tr("profiles.about_me"))
+                        .disabled(editor.saving),
+                )
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .gap_2()
                         .child(
-                            super::controls::labelled_action(
-                                "save-profile",
-                                tr("Сохранить", "Save"),
-                            )
-                            .primary()
-                            .disabled(editor.saving)
-                            .on_click(cx.listener(
-                                |view, _, window, cx| {
+                            super::controls::labelled_action("save-profile", tr("common.save"))
+                                .primary()
+                                .disabled(editor.saving)
+                                .on_click(cx.listener(|view, _, window, cx| {
                                     let selected = view
                                         .profile_editor
                                         .as_ref()
                                         .is_some_and(|editor| editor.selected);
                                     view.edit_profile(selected, true, window, cx);
-                                },
-                            )),
+                                })),
                         )
                         .child(
                             super::controls::labelled_action(
                                 "cancel-profile-edit",
                                 if editor.saved {
-                                    tr("Готово", "Done")
+                                    tr("profiles.done")
                                 } else {
-                                    tr("Отмена", "Cancel")
+                                    tr("common.cancel")
                                 },
                             )
                             .ghost()
@@ -378,7 +372,7 @@ impl Workspace {
                     div()
                         .text_sm()
                         .text_color(colors.success)
-                        .child(tr("Сохранено", "Saved")),
+                        .child(tr("profiles.saved")),
                 )
             })
             .children(editor.error.as_ref().map(|error| {
@@ -501,10 +495,7 @@ impl Workspace {
                         scope.roles = roles;
                     }
                     Err(error) => {
-                        scope.error = Some(crate::locale::localized_format!(
-                            "Профиль · {error}",
-                            "Profile · {error}"
-                        ))
+                        scope.error = Some(crate::locale::tf!("profiles.profile", error = error))
                     }
                 }
                 cx.notify();
@@ -526,7 +517,7 @@ impl Workspace {
         if !scope.selected {
             return body
                 .child(section(
-                    tr("О себе", "About me"),
+                    tr("profiles.about_me"),
                     profile.and_then(|profile| profile.bio.as_deref()),
                     cx,
                 ))
@@ -537,9 +528,7 @@ impl Workspace {
                 );
         }
         let body = body
-            .when(scope.loading, |body| {
-                body.child(tr("Загрузка…", "Loading…"))
-            })
+            .when(scope.loading, |body| body.child(tr("common.loading")))
             .children(scope.error.as_ref().map(|error| {
                 div()
                     .text_sm()
@@ -550,7 +539,7 @@ impl Workspace {
             return body;
         };
         body.child(section(
-            tr("О себе на сервере", "Server bio"),
+            tr("profiles.server_bio"),
             member
                 .bio
                 .as_deref()
@@ -578,7 +567,7 @@ impl Workspace {
                 div()
                     .text_xs()
                     .text_color(colors.muted_foreground)
-                    .child(tr("Роли", "Roles")),
+                    .child(tr("common.roles")),
             )
             .child(
                 div()
@@ -604,7 +593,7 @@ impl Workspace {
                         row.child(
                             super::controls::icon_action(
                                 "manage-profile-roles",
-                                tr("Добавить роль", "Add role"),
+                                tr("profiles.add_role"),
                                 crate::server_icons::ADD,
                             )
                             .on_click(cx.listener(
@@ -675,10 +664,7 @@ impl Workspace {
                             }
                         }
                         Err(ref error) => {
-                            scope.error = Some(crate::locale::localized_format!(
-                                "Роль · {error}",
-                                "Role · {error}"
-                            ))
+                            scope.error = Some(crate::locale::tf!("profiles.role", error = error))
                         }
                     }
                 }
@@ -711,24 +697,23 @@ fn section(label: &'static str, body: Option<&str>, cx: &gpui::App) -> Div {
                 .child(label),
         )
         .child(
-            div().text_sm().child(
-                body.unwrap_or(tr("Описание пока пустое", "No bio yet"))
-                    .to_owned(),
-            ),
+            div()
+                .text_sm()
+                .child(body.unwrap_or(tr("profiles.no_bio_yet")).to_owned()),
         )
 }
 
 fn date_line(time: i64, server: bool, cx: &gpui::App) -> Option<Div> {
     let time = DateTime::from_timestamp_millis(time)?.with_timezone(&Local);
-    let date = time.format("%d.%m.%Y");
+    let date = crate::locale::date(&time, crate::locale::DateStyle::Date);
     Some(
         div()
             .text_xs()
             .text_color(Theme::global(cx).colors.muted_foreground)
             .child(if server {
-                crate::locale::localized_format!("На сервере с {date}", "Joined server on {date}")
+                crate::locale::tf!("profiles.joined_server_on", date = date)
             } else {
-                crate::locale::localized_format!("В Postline с {date}", "On Postline since {date}")
+                crate::locale::tf!("profiles.on_postline_since", date = date)
             }),
     )
 }

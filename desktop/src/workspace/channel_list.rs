@@ -1,15 +1,13 @@
 use crate::locale::tr;
+use crate::ui::menu::{Item as PopupMenuItem, Menu as PopupMenu};
 use gpui::prelude::*;
 use gpui::{div, px, Context, MouseButton, Pixels, Point, Render, SharedString, Window};
-use gpui_component::{
-    menu::{PopupMenu, PopupMenuItem},
-    Theme,
-};
+use gpui_component::Theme;
 use postline_core::{Category, Channel};
 
 use super::{
     channel_layout::LayoutAction,
-    chat::MenuKind,
+    menus::MenuKind,
     render::{channel_title, icon_button},
     Workspace,
 };
@@ -84,7 +82,11 @@ impl Workspace {
             .rounded(radius)
             .cursor_pointer()
             .border_l_1()
-            .border_color(if selected { accent } else { gpui::transparent_black() })
+            .border_color(if selected {
+                accent
+            } else {
+                gpui::transparent_black()
+            })
             .hover(move |row| row.bg(colors.list_hover))
             .when(selected, |row| row.bg(colors.list_active))
             .when(manage, |row| {
@@ -128,21 +130,34 @@ impl Workspace {
             )
             .child(
                 div()
-                .id(SharedString::from(format!("channel-{}", channel.id)))
-                .flex_1()
-                .min_w(px(0.0))
-                .px_2()
-                .py_1()
-                .text_sm()
-                .child(div().flex().items_center().justify_between().gap_2()
-                    .child(channel_title(channel).flex_1().min_w(px(0.0)))
-                    .when(channel.unread_count > 0, |label| label.child(
-                        div().px_2().rounded_full().bg(accent).text_color(colors.background)
-                            .text_xs().child(channel.unread_count.min(999).to_string())
-                    )))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.select_channel(select.clone(), window, cx);
-                })),
+                    .id(SharedString::from(format!("channel-{}", channel.id)))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .px_2()
+                    .py_1()
+                    .text_sm()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(channel_title(channel).flex_1().min_w(px(0.0)))
+                            .when(channel.unread_count > 0, |label| {
+                                label.child(
+                                    div()
+                                        .px_2()
+                                        .rounded_full()
+                                        .bg(accent)
+                                        .text_color(colors.background)
+                                        .text_xs()
+                                        .child(channel.unread_count.min(999).to_string()),
+                                )
+                            }),
+                    )
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.select_channel(select.clone(), window, cx);
+                    })),
             )
             .when(settings || manage, |row| {
                 row.child(
@@ -155,22 +170,16 @@ impl Workspace {
                                 .group_hover(group, |button| button.visible())
                         })
                         .child(
-                            icon_button(
-                                "edit-channel",
-                                tr("Настройки канала", "Channel settings"),
-                                SETTINGS,
-                            )
-                            .size(px(24.0))
-                            .on_click(cx.listener(
-                                move |view, _, window, cx| {
+                            icon_button("edit-channel", tr("channels.channel_settings"), SETTINGS)
+                                .size(px(24.0))
+                                .on_click(cx.listener(move |view, _, window, cx| {
                                     let action = if view.can_manage_channels() {
                                         LayoutAction::Channel(Some(edit.clone()))
                                     } else {
                                         LayoutAction::Access(edit.clone())
                                     };
                                     view.open_layout_editor(action, window, cx);
-                                },
-                            )),
+                                })),
                         ),
                 )
             })
@@ -248,17 +257,11 @@ impl Workspace {
                             .invisible()
                             .group_hover(group, |button| button.visible())
                             .child(
-                                icon_button(
-                                    "create-in-category",
-                                    tr("Создать канал", "Create channel"),
-                                    ADD,
-                                )
-                                .size(px(24.0))
-                                .on_click(cx.listener(
-                                    move |view, _, window, cx| {
+                                icon_button("create-in-category", tr("common.create_channel"), ADD)
+                                    .size(px(24.0))
+                                    .on_click(cx.listener(move |view, _, window, cx| {
                                         view.create_channel_in(create_in.clone(), window, cx);
-                                    },
-                                )),
+                                    })),
                             ),
                     )
             })
@@ -335,10 +338,7 @@ impl Workspace {
                     return;
                 }
                 if let Err(error) = result {
-                    view.notice = Some(crate::locale::localized_format!(
-                        "Перемещение · {error}",
-                        "Move · {error}"
-                    ));
+                    view.notice = Some(crate::locale::tf!("channels.move", error = error));
                 }
                 view.reload_layout(None, window, cx);
             });
@@ -358,9 +358,11 @@ impl Workspace {
         if self.modal.is_some() {
             return;
         }
-        if self.context_menu.as_ref().is_some_and(|menu| {
-            menu.is_channel_list(&item.id)
-        }) {
+        if self
+            .context_menu
+            .as_ref()
+            .is_some_and(|menu| menu.is_channel_list(&item.id))
+        {
             self.close_context_menu(window, cx);
             return;
         }
@@ -382,7 +384,14 @@ impl Workspace {
                         view.close_context_menu(window, cx);
                         match action.as_ref() {
                             ListAction::Notifications(channel) => view.open_notification_settings(
-                                Some(super::notifications::Target::channel(channel.id.clone(), channel.name.clone(), false)), window, cx),
+                                Some(super::notifications::Target::channel(
+                                    channel.id.clone(),
+                                    channel.name.clone(),
+                                    false,
+                                )),
+                                window,
+                                cx,
+                            ),
                             ListAction::Open(action) => {
                                 view.open_layout_editor(action.clone(), window, cx)
                             }
@@ -403,7 +412,10 @@ impl Workspace {
         };
         let mut options = Vec::new();
         if let Some(channel) = channel {
-            options.push(make(tr("Уведомления", "Notifications").into(), ListAction::Notifications(channel.clone())));
+            options.push(make(
+                tr("common.notifications").into(),
+                ListAction::Notifications(channel.clone()),
+            ));
             if manage || self.can_change_channel_access() {
                 let action = if manage {
                     LayoutAction::Channel(Some(channel))
@@ -411,18 +423,18 @@ impl Workspace {
                     LayoutAction::Access(channel)
                 };
                 options.push(make(
-                    tr("Настройки канала", "Channel settings").into(),
+                    tr("channels.channel_settings").into(),
                     ListAction::Open(action),
                 ));
             }
         }
         if let Some(category) = category {
             options.push(make(
-                tr("Создать канал", "Create channel").into(),
+                tr("common.create_channel").into(),
                 ListAction::CreateIn(category.id.clone()),
             ));
             options.push(make(
-                tr("Настройки категории", "Category settings").into(),
+                tr("channels.category_settings").into(),
                 ListAction::Open(LayoutAction::Category(Some(category))),
             ));
         }
@@ -442,13 +454,13 @@ impl Workspace {
             if let Some(index) = siblings.iter().position(|id| **id == item.id) {
                 if index > 0 {
                     options.push(make(
-                        tr("Выше", "Move up").into(),
+                        tr("channels.move_up").into(),
                         ListAction::Move(item.parent.clone(), Some(siblings[index - 1].clone())),
                     ));
                 }
                 if index + 1 < siblings.len() {
                     options.push(make(
-                        tr("Ниже", "Move down").into(),
+                        tr("channels.move_down").into(),
                         ListAction::Move(
                             item.parent.clone(),
                             siblings.get(index + 2).map(|id| (*id).clone()),
@@ -457,7 +469,7 @@ impl Workspace {
                 }
             }
         }
-        let destinations = std::iter::once((None, tr("Без категории", "No category").to_owned()))
+        let destinations = std::iter::once((None, tr("channels.no_category").to_owned()))
             .chain(
                 self.categories
                     .iter()
@@ -477,14 +489,17 @@ impl Workspace {
                 .into_iter()
                 .fold(menu.min_w(px(200.0)), |menu, option| menu.item(option));
             if let Some(destinations) = destinations {
-                menu.item(PopupMenuItem::submenu(
-                    tr("Переместить в…", "Move to…"),
-                    destinations,
-                ))
+                menu.item(PopupMenuItem::submenu(tr("channels.move_to"), destinations))
             } else {
                 menu
             }
         });
-        self.show_context_menu(MenuKind::ChannelList(item.id.clone()), popup, position, window, cx);
+        self.show_context_menu(
+            MenuKind::ChannelList(item.id.clone()),
+            popup,
+            position,
+            window,
+            cx,
+        );
     }
 }

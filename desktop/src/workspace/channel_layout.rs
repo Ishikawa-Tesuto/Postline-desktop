@@ -1,8 +1,9 @@
 use crate::locale::tr;
+use crate::ui::controls::Button;
 use gpui::prelude::*;
 use gpui::{div, AppContext, Context, Entity, IntoElement, SharedString, Window};
 use gpui_component::{
-    button::{Button, ButtonVariants},
+    button::ButtonVariants,
     input::{Input, InputState},
     switch::Switch,
     Disableable, Selectable, Theme,
@@ -23,13 +24,13 @@ pub(super) enum LayoutAction {
 impl LayoutAction {
     pub(super) fn title(&self) -> &'static str {
         match self {
-            Self::Channel(None) => tr("Создать канал", "Create channel"),
-            Self::Channel(Some(_)) => tr("Настройки канала", "Channel settings"),
-            Self::Category(None) => tr("Создать категорию", "Create category"),
-            Self::Category(Some(_)) => tr("Изменить категорию", "Edit category"),
-            Self::DeleteChannel(_) => tr("Удалить канал?", "Delete channel?"),
-            Self::DeleteCategory(_) => tr("Удалить категорию?", "Delete category?"),
-            Self::Access(_) => tr("Доступ к каналу", "Channel access"),
+            Self::Channel(None) => tr("common.create_channel"),
+            Self::Channel(Some(_)) => tr("channels.channel_settings"),
+            Self::Category(None) => tr("common.create_category"),
+            Self::Category(Some(_)) => tr("channels.edit_category"),
+            Self::DeleteChannel(_) => tr("channels.delete_channel"),
+            Self::DeleteCategory(_) => tr("channels.delete_category"),
+            Self::Access(_) => tr("channels.channel_access"),
         }
     }
 }
@@ -115,11 +116,12 @@ impl Workspace {
                 view.channels_pending = false;
                 match result {
                     Ok(Ok((channels, categories))) => {
-                        if view.search_jump_target.as_ref().is_some_and(|(id, _)|
-                            !channels.iter().any(|channel| channel.id == *id)) {
+                        if view.search_jump_target.as_ref().is_some_and(|(id, _)| {
+                            !channels.iter().any(|channel| channel.id == *id)
+                        }) {
                             view.search_jump_target = None;
-                            view.notice = Some(tr("Канал больше недоступен.",
-                                "Channel is no longer available.").into());
+                            view.notice =
+                                Some(tr("channels.channel_is_no_longer_available").into());
                         }
                         let current = view.channel.as_ref().map(|channel| channel.id.as_str());
                         let chosen = preferred
@@ -145,16 +147,10 @@ impl Workspace {
                         }
                     }
                     Ok(Err(error)) => {
-                        view.notice = Some(crate::locale::localized_format!(
-                            "Каналы · {error}",
-                            "Channels · {error}"
-                        ))
+                        view.notice = Some(crate::locale::tf!("channels.channels", error = error))
                     }
                     Err(error) => {
-                        view.notice = Some(crate::locale::localized_format!(
-                            "Каналы · {error}",
-                            "Channels · {error}"
-                        ))
+                        view.notice = Some(crate::locale::tf!("channels.channels", error = error))
                     }
                 }
                 cx.notify();
@@ -272,7 +268,7 @@ impl Workspace {
             LayoutAction::Channel(_) | LayoutAction::Category(_)
         );
         if needs_name && name.is_empty() {
-            dialog.error = Some(tr("Введите название.", "Enter a name.").into());
+            dialog.error = Some(tr("channels.enter_a_name").into());
             cx.notify();
             return;
         }
@@ -281,13 +277,7 @@ impl Workspace {
         let unchanged_icon = matches!(&dialog.action,
             LayoutAction::Channel(Some(channel)) if channel.icon.as_deref() == Some(icon.as_str()));
         if topic.encode_utf16().count() > 1024 || (!unchanged_icon && icon.chars().count() > 16) {
-            dialog.error = Some(
-                tr(
-                    "Тема — до 1024 символов. Значок — до 16.",
-                    "Topic: up to 1,024 characters. Icon: up to 16.",
-                )
-                .into(),
-            );
+            dialog.error = Some(tr("channels.topic_up_to_1_024_characters_icon_up_to_16").into());
             cx.notify();
             return;
         }
@@ -510,18 +500,12 @@ impl Workspace {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(tr("Закрытый канал", "Private channel"))
+                            .child(tr("channels.private_channel"))
                             .child(div().text_xs().text_color(colors.muted_foreground).child(
                                 if dialog.private {
-                                    tr(
-                                        "Доступ зависит от прав ролей.",
-                                        "Access depends on role permissions.",
-                                    )
+                                    tr("channels.access_depends_on_role_permissions")
                                 } else {
-                                    tr(
-                                        "Канал виден участникам по умолчанию.",
-                                        "Members can see this channel by default.",
-                                    )
+                                    tr("channels.members_can_see_this_channel_by_default")
                                 },
                             )),
                     )
@@ -542,14 +526,14 @@ impl Workspace {
                 div()
                     .text_sm()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(tr("Права ролей", "Role permissions")),
+                    .child(tr("channels.role_permissions")),
             );
         let Some(role) = role else {
             return panel
                 .child(if dialog.pending {
-                    tr("Загрузка ролей…", "Loading roles…")
+                    tr("channels.loading_roles")
                 } else {
-                    tr("Нет доступных ролей.", "No roles available.")
+                    tr("channels.no_roles_available")
                 })
                 .into_any_element();
         };
@@ -599,32 +583,23 @@ impl Workspace {
                 [
                     (
                         "viewChannel",
-                        tr("Видеть канал", "View channel"),
-                        tr(
-                            "Открывать канал и читать историю.",
-                            "Open the channel and read its history.",
-                        ),
+                        tr("channels.view_channel"),
+                        tr("channels.open_the_channel_and_read_its_history"),
                     ),
                     (
                         "sendMessages",
-                        tr("Отправлять сообщения", "Send messages"),
-                        tr(
-                            "Писать сообщения в этом канале.",
-                            "Write messages in this channel.",
-                        ),
+                        tr("common.send_messages"),
+                        tr("channels.write_messages_in_this_channel"),
                     ),
                     (
                         "createEmbeds",
-                        tr("Создавать Embed", "Create embeds"),
-                        tr("Публиковать карточки в этом канале.", "Publish cards in this channel."),
+                        tr("common.create_embeds"),
+                        tr("channels.publish_cards_in_this_channel"),
                     ),
                     (
                         "manageMessages",
-                        tr("Управлять сообщениями", "Manage messages"),
-                        tr(
-                            "Удалять чужие сообщения и управлять закреплениями.",
-                            "Delete others’ messages and manage pins.",
-                        ),
+                        tr("common.manage_messages"),
+                        tr("common.delete_others_messages_and_manage_pins"),
                     ),
                 ]
                 .into_iter()
@@ -655,9 +630,9 @@ impl Workspace {
                         .child(
                             div().flex().flex_wrap().gap_1().children(
                                 [
-                                    ("deny", tr("Запретить", "Deny"), deny),
-                                    ("default", tr("По умолчанию", "Default"), !allow && !deny),
-                                    ("allow", tr("Разрешить", "Allow"), allow),
+                                    ("deny", tr("channels.deny"), deny),
+                                    ("default", tr("common.default"), !allow && !deny),
+                                    ("allow", tr("channels.allow"), allow),
                                 ]
                                 .into_iter()
                                 .map(|(state, label, active)| {
@@ -705,48 +680,45 @@ impl Workspace {
         match &page {
             LayoutAction::Channel(_) | LayoutAction::Category(_) => {
                 body = body
-                    .child(div().text_sm().child(tr("Название", "Name")))
+                    .child(div().text_sm().child(tr("common.name")))
                     .child(Input::new(&dialog.name).disabled(pending));
                 if matches!(dialog.action, LayoutAction::Channel(_)) {
                     body = body
-                        .child(div().text_sm().child(tr("Значок канала", "Channel icon")))
+                        .child(div().text_sm().child(tr("channels.channel_icon")))
                         .child(Input::new(&dialog.icon).disabled(pending))
-                        .child(div().text_sm().child(tr("Тема канала", "Channel topic")))
+                        .child(div().text_sm().child(tr("channels.channel_topic")))
                         .child(Input::new(&dialog.topic).disabled(pending));
                 }
                 if matches!(dialog.action, LayoutAction::Channel(_)) {
-                    body = body
-                        .child(div().text_sm().child(tr("Категория", "Category")))
-                        .child(
-                            div().flex().flex_wrap().gap_2().children(
-                                std::iter::once((
-                                    None,
-                                    tr("Без категории", "No category").to_owned(),
-                                ))
-                                .chain(self.categories.iter().map(|category| {
-                                    (Some(category.id.clone()), category.name.clone())
-                                }))
-                                .map(|(id, name)| {
-                                    Button::new(SharedString::from(format!(
-                                        "pick-category-{}",
-                                        id.as_deref().unwrap_or("none")
-                                    )))
-                                    .label(name)
-                                    .selected(dialog.category == id)
-                                    .disabled(pending)
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        if let Some(dialog) = view.layout_dialog_mut() {
-                                            dialog.category = id.clone();
-                                            cx.notify();
-                                        }
-                                    }))
-                                }),
-                            ),
-                        );
+                    body =
+                        body.child(div().text_sm().child(tr("channels.category")))
+                            .child(
+                                div().flex().flex_wrap().gap_2().children(
+                                    std::iter::once((None, tr("channels.no_category").to_owned()))
+                                        .chain(self.categories.iter().map(|category| {
+                                            (Some(category.id.clone()), category.name.clone())
+                                        }))
+                                        .map(|(id, name)| {
+                                            Button::new(SharedString::from(format!(
+                                                "pick-category-{}",
+                                                id.as_deref().unwrap_or("none")
+                                            )))
+                                            .label(name)
+                                            .selected(dialog.category == id)
+                                            .disabled(pending)
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                if let Some(dialog) = view.layout_dialog_mut() {
+                                                    dialog.category = id.clone();
+                                                    cx.notify();
+                                                }
+                                            }))
+                                        }),
+                                ),
+                            );
                     if matches!(dialog.action, LayoutAction::Channel(None)) {
                         body = body.child(
                             Button::new("private-channel")
-                                .label(tr("Закрытый канал", "Private channel"))
+                                .label(tr("channels.private_channel"))
                                 .selected(dialog.private)
                                 .disabled(pending)
                                 .on_click(cx.listener(|view, _, window, cx| {
@@ -773,20 +745,15 @@ impl Workspace {
                         .child(
                             div()
                                 .text_sm()
-                                .child(tr("Кто сможет видеть канал", "Who can see this channel")),
+                                .child(tr("channels.who_can_see_this_channel")),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(colors.muted_foreground)
-                                .child(tr(
-                                    "Выберите роли, которым нужен доступ.",
-                                    "Select roles that need access.",
-                                )),
+                                .child(tr("channels.select_roles_that_need_access")),
                         )
-                        .when(pending, |body| {
-                            body.child(tr("Загрузка ролей…", "Loading roles…"))
-                        })
+                        .when(pending, |body| body.child(tr("channels.loading_roles")))
                         .child(
                             div().flex().flex_wrap().gap_2().children(
                                 dialog
@@ -831,7 +798,7 @@ impl Workspace {
                     body = body.child(
                         Button::new("confirm-layout-delete")
                             .danger()
-                            .label(tr("Удалить…", "Delete…"))
+                            .label(tr("common.delete"))
                             .disabled(pending)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.open_layout_editor(delete.clone(), window, cx)
@@ -840,17 +807,15 @@ impl Workspace {
                 }
             }
             LayoutAction::DeleteChannel(channel) => {
-                body = body.child(crate::locale::localized_format!(
-                    "Удалить «{}»? История канала станет недоступна.",
-                    "Delete “{}”? Its message history will become unavailable.",
-                    channel.name
+                body = body.child(crate::locale::tf!(
+                    "channels.delete_its_message_history_will_become_unavailable",
+                    name = channel.name
                 ))
             }
             LayoutAction::DeleteCategory(category) => {
-                body = body.child(crate::locale::localized_format!(
-                    "Удалить «{}»? Её каналы переместятся в общий список.",
-                    "Delete “{}”? Its channels will move to the main list.",
-                    category.name
+                body = body.child(crate::locale::tf!(
+                    "channels.delete_its_channels_will_move_to_the_main_list",
+                    name = category.name
                 ))
             }
             LayoutAction::Access(_) => {
@@ -877,9 +842,9 @@ impl Workspace {
                     .child(
                         Button::new("close-layout-editor")
                             .label(if access {
-                                tr("Закрыть", "Close")
+                                tr("common.close")
                             } else {
-                                tr("Отмена", "Cancel")
+                                tr("common.cancel")
                             })
                             .disabled(pending)
                             .on_click(
@@ -890,14 +855,14 @@ impl Workspace {
                         row.child(
                             Button::new("save-layout-editor")
                                 .label(if deleting {
-                                    tr("Удалить", "Delete")
+                                    tr("common.delete_2")
                                 } else if matches!(
                                     dialog.action,
                                     LayoutAction::Channel(None) | LayoutAction::Category(None)
                                 ) {
-                                    tr("Создать", "Create")
+                                    tr("common.create")
                                 } else {
-                                    tr("Сохранить", "Save")
+                                    tr("common.save")
                                 })
                                 .disabled(pending)
                                 .map(|button| {
@@ -922,14 +887,10 @@ impl Workspace {
                     .gap_1()
                     .children(
                         [
-                            (
-                                false,
-                                tr("Основное", "Overview"),
-                                self.can_manage_channels(),
-                            ),
+                            (false, tr("channels.overview"), self.can_manage_channels()),
                             (
                                 true,
-                                tr("Доступ", "Access"),
+                                tr("channels.access"),
                                 self.can_change_channel_access(),
                             ),
                         ]
@@ -964,7 +925,7 @@ impl Workspace {
                                         .ghost()
                                         .w_full()
                                         .justify_start()
-                                        .label(tr("Удалить канал…", "Delete channel…"))
+                                        .label(tr("channels.delete_channel_2"))
                                         .disabled(pending)
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             view.open_layout_editor(

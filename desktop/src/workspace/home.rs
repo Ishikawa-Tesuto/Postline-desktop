@@ -1,17 +1,18 @@
 use crate::locale::tr;
+use crate::ui::controls::Button;
+use crate::ui::menu::{Item, Menu};
+use chrono::{DateTime, Local};
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use chrono::{DateTime, Local};
 
 use gpui::prelude::*;
 use gpui::{
-    div, point, px, App, AppContext, Context, Entity, IntoElement, ScrollHandle, WeakEntity,
-    Window,
+    div, point, px, App, AppContext, Context, Entity, IntoElement, ScrollHandle, WeakEntity, Window,
 };
 use gpui_component::{
-    button::{Button, ButtonVariants},
+    button::ButtonVariants,
     input::{Enter, Input, InputState},
     Disableable, Selectable, Theme,
 };
@@ -20,9 +21,9 @@ use serde_json::json;
 
 use super::{
     motion,
-    smooth_scroll::VerticalRegion,
     panels::PanelLayout,
     render::{icon_button, navigation, notice},
+    smooth_scroll::VerticalRegion,
     Workspace,
 };
 use crate::{
@@ -87,6 +88,8 @@ pub(super) struct Home {
     folders: Vec<DmFolder>,
     chat_filter: ChatFilter,
     folder_menu_open: bool,
+    folder_popup: Option<FolderPopup>,
+    folder_sequence: u64,
     folder_trigger: Arc<Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
     // Reuse the handle across renders so folder scrolling never snaps back.
     folder_scroll: ScrollHandle,
@@ -117,7 +120,8 @@ impl Home {
 
     fn sort_dms(&mut self) {
         self.dms.sort_by(|a, b| {
-            a.archived.cmp(&b.archived)
+            a.archived
+                .cmp(&b.archived)
                 .then_with(|| b.pinned.cmp(&a.pinned))
                 .then_with(|| b.last_message_at.cmp(&a.last_message_at))
                 .then_with(|| b.id.cmp(&a.id))
@@ -127,8 +131,11 @@ impl Home {
     pub(super) fn mark_dm_read(&mut self, channel_id: &str, up_to: u64) {
         for dm in &mut self.dms {
             if dm.id == channel_id {
-                let current = dm.last_read_message_id.as_deref()
-                    .and_then(|id| id.parse::<u64>().ok()).unwrap_or(0);
+                let current = dm
+                    .last_read_message_id
+                    .as_deref()
+                    .and_then(|id| id.parse::<u64>().ok())
+                    .unwrap_or(0);
                 if up_to > current {
                     dm.last_read_message_id = Some(up_to.to_string());
                     dm.unread_count = 0;
@@ -167,11 +174,17 @@ impl Home {
     }
 
     pub(super) fn update_language(&self, window: &mut Window, cx: &mut Context<Workspace>) {
+        self.tag.update(cx, |input, cx| {
+            input.set_placeholder(tr("home.user_tag_placeholder"), window, cx)
+        });
+        self.folder_name.update(cx, |input, cx| {
+            input.set_placeholder(tr("home.folder_name"), window, cx)
+        });
         self.friend_search.update(cx, |input, cx| {
-            input.set_placeholder(tr("Поиск друзей", "Search friends"), window, cx);
+            input.set_placeholder(tr("home.search_friends"), window, cx);
         });
         self.conversation_search.update(cx, |input, cx| {
-            input.set_placeholder(tr("Найти переписку", "Find a conversation"), window, cx);
+            input.set_placeholder(tr("home.find_a_conversation"), window, cx);
         });
     }
 
@@ -179,19 +192,19 @@ impl Home {
         Self {
             view: HomeView::Chats,
             tab: Tab::All,
-            tag: cx.new(|cx| InputState::new(window, cx).placeholder("username#tag")),
-            friend_search: cx.new(|cx| {
-                InputState::new(window, cx).placeholder(tr("Поиск друзей", "Search friends"))
-            }),
-            conversation_search: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(tr("Найти переписку", "Find a conversation"))
-            }),
+            tag: cx
+                .new(|cx| InputState::new(window, cx).placeholder(tr("home.user_tag_placeholder"))),
+            friend_search: cx
+                .new(|cx| InputState::new(window, cx).placeholder(tr("home.search_friends"))),
+            conversation_search: cx
+                .new(|cx| InputState::new(window, cx).placeholder(tr("home.find_a_conversation"))),
             friends: Vec::new(),
             dms: Vec::new(),
             folders: Vec::new(),
             chat_filter: ChatFilter::All,
             folder_menu_open: false,
+            folder_popup: None,
+            folder_sequence: 0,
             folder_trigger: Arc::default(),
             folder_scroll: ScrollHandle::new(),
             folder_scroll_motion: None,
@@ -199,8 +212,8 @@ impl Home {
             manage_dm: None,
             dm_action_pending: false,
             folder_edit: None,
-            folder_name: cx.new(|cx| InputState::new(window, cx)
-                .placeholder(tr("Название папки", "Folder name"))),
+            folder_name: cx
+                .new(|cx| InputState::new(window, cx).placeholder(tr("home.folder_name"))),
             folder_busy: false,
             confirm_folder_delete: None,
             loading: false,
@@ -229,14 +242,24 @@ impl Workspace {
     /// Queue a mouse-wheel step for the folder strip. Precise pixel deltas
     /// (touchpads) must bypass this path and remain native GPUI scrolling.
     /// Returns false if the strip cannot scroll, allowing the wheel to bubble.
-    fn ease_folder_scroll(&mut self, amount: f32, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn ease_folder_scroll(
+        &mut self,
+        amount: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let handle = &self.home.folder_scroll;
         let max = f32::from(handle.max_offset().width).max(0.0);
-        if max <= 0.0 || amount.abs() < f32::EPSILON { return false; }
+        if max <= 0.0 || amount.abs() < f32::EPSILON {
+            return false;
+        }
 
         let current = f32::from(handle.offset().x);
-        let base = self.home.folder_scroll_motion
-            .map(|motion| motion.target).unwrap_or(current);
+        let base = self
+            .home
+            .folder_scroll_motion
+            .map(|motion| motion.target)
+            .unwrap_or(current);
         let target = (base + amount).clamp(-max, 0.0);
         if (target - current).abs() < 0.1 && self.home.folder_scroll_motion.is_none() {
             return false;
@@ -259,47 +282,57 @@ impl Workspace {
 
     fn animate_folder_scroll(weak: WeakEntity<Self>, epoch: u64, window: &Window) {
         window.on_next_frame(move |window, cx| {
-            let next = weak.update(cx, |view, cx| {
-                if view.home.folder_scroll_epoch != epoch { return false; }
-                let handle = view.home.folder_scroll.clone();
-                let Some(motion) = &mut view.home.folder_scroll_motion else { return false; };
+            let next = weak
+                .update(cx, |view, cx| {
+                    if view.home.folder_scroll_epoch != epoch {
+                        return false;
+                    }
+                    let handle = view.home.folder_scroll.clone();
+                    let Some(motion) = &mut view.home.folder_scroll_motion else {
+                        return false;
+                    };
 
-                let now = Instant::now();
-                // Avoid a large leap after lagging frames or window suspension.
-                let dt = now.duration_since(motion.last_frame)
-                    .as_secs_f32().clamp(0.001, 0.05);
-                motion.last_frame = now;
-                let max = f32::from(handle.max_offset().width).max(0.0);
-                let current = f32::from(handle.offset().x);
-                let target = motion.target.clamp(-max, 0.0);
+                    let now = Instant::now();
+                    // Avoid a large leap after lagging frames or window suspension.
+                    let dt = now
+                        .duration_since(motion.last_frame)
+                        .as_secs_f32()
+                        .clamp(0.001, 0.05);
+                    motion.last_frame = now;
+                    let max = f32::from(handle.max_offset().width).max(0.0);
+                    let current = f32::from(handle.offset().x);
+                    let target = motion.target.clamp(-max, 0.0);
 
-                // Critically damped spring: smooth initial acceleration, smooth
-                // braking and continuous velocity when more wheel ticks arrive.
-                // omega = 2 / response_time, response_time = 100 ms.
-                let omega = 20.0_f32;
-                let decay = (-omega * dt).exp();
-                let displacement = current - target;
-                let acceleration_term = (motion.velocity + omega * displacement) * dt;
-                let mut velocity = (motion.velocity - omega * acceleration_term) * decay;
-                let mut position = (target + (displacement + acceleration_term) * decay)
-                    .clamp(-max, 0.0);
+                    // Critically damped spring: smooth initial acceleration, smooth
+                    // braking and continuous velocity when more wheel ticks arrive.
+                    // omega = 2 / response_time, response_time = 100 ms.
+                    let omega = 20.0_f32;
+                    let decay = (-omega * dt).exp();
+                    let displacement = current - target;
+                    let acceleration_term = (motion.velocity + omega * displacement) * dt;
+                    let mut velocity = (motion.velocity - omega * acceleration_term) * decay;
+                    let mut position =
+                        (target + (displacement + acceleration_term) * decay).clamp(-max, 0.0);
 
-                let finished = (position - target).abs() < 0.15 && velocity.abs() < 2.0;
-                if finished || max <= 0.0 {
-                    position = target;
-                    velocity = 0.0;
-                }
-                let y = handle.offset().y;
-                handle.set_offset(point(px(position), y));
-                if finished || max <= 0.0 {
-                    view.home.folder_scroll_motion = None;
-                } else {
-                    motion.velocity = velocity;
-                }
-                cx.notify();
-                !(finished || max <= 0.0)
-            }).unwrap_or(false);
-            if next { Self::animate_folder_scroll(weak, epoch, window); }
+                    let finished = (position - target).abs() < 0.15 && velocity.abs() < 2.0;
+                    if finished || max <= 0.0 {
+                        position = target;
+                        velocity = 0.0;
+                    }
+                    let y = handle.offset().y;
+                    handle.set_offset(point(px(position), y));
+                    if finished || max <= 0.0 {
+                        view.home.folder_scroll_motion = None;
+                    } else {
+                        motion.velocity = velocity;
+                    }
+                    cx.notify();
+                    !(finished || max <= 0.0)
+                })
+                .unwrap_or(false);
+            if next {
+                Self::animate_folder_scroll(weak, epoch, window);
+            }
         });
     }
 
@@ -325,7 +358,9 @@ impl Workspace {
             executor.timer(Duration::from_secs(15)).await;
             if view
                 .update_in(cx, |view, window, cx| {
-                    if view.update_presence_idle() { cx.notify(); }
+                    if view.update_presence_idle() {
+                        cx.notify();
+                    }
                     if view.channel.is_none() {
                         view.load_security_sessions(false, window, cx);
                     }
@@ -357,7 +392,11 @@ impl Workspace {
         let revision = self.account_revision;
         let api = self.api.clone();
         let task = self.runtime.spawn(async move {
-            tokio::join!(api.friends(&session), api.direct_messages(&session), api.dm_folders(&session))
+            tokio::join!(
+                api.friends(&session),
+                api.direct_messages(&session),
+                api.dm_folders(&session)
+            )
         });
         cx.spawn(async move |view, cx| {
             let result = task.await;
@@ -377,11 +416,10 @@ impl Workspace {
                                     }
                                 }
                                 view.home.folders = folders;
-                            },
+                            }
                             Err(error) => {
-                                view.home.load_error = Some(crate::locale::localized_format!(
-                                    "Папки: {error}", "Folders: {error}"
-                                ));
+                                view.home.load_error =
+                                    Some(crate::locale::tf!("home.folders_2", error = error));
                             }
                         }
                         match friends {
@@ -389,10 +427,8 @@ impl Workspace {
                                 view.home.friends = friends;
                             }
                             Err(error) => {
-                                view.home.load_error = Some(crate::locale::localized_format!(
-                                    "Друзья: {error}",
-                                    "Friends: {error}"
-                                ))
+                                view.home.load_error =
+                                    Some(crate::locale::tf!("home.friends_2", error = error))
                             }
                         }
                         match dms {
@@ -413,10 +449,7 @@ impl Workspace {
                             }
                             Err(error) => {
                                 view.home.load_error.get_or_insert_with(|| {
-                                    crate::locale::localized_format!(
-                                        "Переписки: {error}",
-                                        "Conversations: {error}"
-                                    )
+                                    crate::locale::tf!("home.conversations", error = error)
                                 });
                             }
                         }
@@ -438,9 +471,7 @@ impl Workspace {
                 && tag.len() == 4
                 && tag.bytes().all(|byte| byte.is_ascii_hexdigit())
         }) else {
-            self.home.feedback = Some(Err(
-                tr("Введите username#tag.", "Enter username#tag.").into()
-            ));
+            self.home.feedback = Some(Err(tr("home.enter_username_tag").into()));
             cx.notify();
             return;
         };
@@ -541,11 +572,11 @@ impl Workspace {
                     Ok(Err(error)) => {
                         let message = error.to_string();
                         let hint = if message.contains("user_not_found") {
-                            tr("Пользователь не найден.", "User not found.").into()
+                            tr("home.user_not_found").into()
                         } else if message.contains("already_friends") {
-                            tr("Вы уже друзья.", "You are already friends.").into()
+                            tr("home.you_are_already_friends").into()
                         } else if message.contains("already_pending") {
-                            tr("Заявка уже отправлена.", "A request has already been sent.").into()
+                            tr("home.a_request_has_already_been_sent").into()
                         } else {
                             message
                         };
@@ -565,9 +596,9 @@ impl Workspace {
                             .tag
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         view.home.feedback = Some(Ok(if accepted {
-                            tr("Заявка принята.", "Request accepted.")
+                            tr("home.request_accepted")
                         } else {
-                            tr("Заявка отправлена.", "Request sent.")
+                            tr("home.request_sent")
                         }
                         .into()));
                     }
@@ -595,25 +626,43 @@ impl Workspace {
         .detach();
     }
 
-    fn set_dm_preference(&mut self, channel_id: String, patch: serde_json::Value,
-        cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else { return; };
-        if self.home.dm_action_pending { return; }
+    fn set_dm_preference(
+        &mut self,
+        channel_id: String,
+        patch: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if self.home.dm_action_pending {
+            return;
+        }
         self.home.dm_action_pending = true;
         self.home.load_error = None;
         let account = self.account_revision;
         let api = self.api.clone();
         let task = self.runtime.spawn(async move {
-            api.update_dm_preferences(&session, &channel_id, patch).await
+            api.update_dm_preferences(&session, &channel_id, patch)
+                .await
                 .map(|prefs| (channel_id, prefs))
         });
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |view, cx| {
-                if view.account_revision != account { return; }
+                if view.account_revision != account {
+                    return;
+                }
                 view.home.dm_action_pending = false;
                 match result {
-                    Ok(Ok((id, DmPreferences { pinned, archived, folder_id }))) => {
+                    Ok(Ok((
+                        id,
+                        DmPreferences {
+                            pinned,
+                            archived,
+                            folder_id,
+                        },
+                    ))) => {
                         if let Some(dm) = view.home.dms.iter_mut().find(|dm| dm.id == id) {
                             dm.pinned = pinned;
                             dm.archived = archived;
@@ -627,32 +676,43 @@ impl Workspace {
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
         cx.notify();
     }
 
     fn edit_folder(&mut self, edit: FolderEdit, window: &mut Window, cx: &mut Context<Self>) {
         let initial = match &edit {
             FolderEdit::New => String::new(),
-            FolderEdit::Rename(id) => self.home.folders.iter()
-                .find(|folder| &folder.id == id).map(|folder| folder.name.clone()).unwrap_or_default(),
+            FolderEdit::Rename(id) => self
+                .home
+                .folders
+                .iter()
+                .find(|folder| &folder.id == id)
+                .map(|folder| folder.name.clone())
+                .unwrap_or_default(),
         };
-        self.home.folder_name.update(cx, |input, cx| input.set_value(initial, window, cx));
+        self.home
+            .folder_name
+            .update(cx, |input, cx| input.set_value(initial, window, cx));
         self.home.folder_edit = Some(edit);
         self.home.confirm_folder_delete = None;
         cx.notify();
     }
 
     fn save_folder_edit(&mut self, cx: &mut Context<Self>) {
-        if self.home.folder_busy { return; }
+        if self.home.folder_busy {
+            return;
+        }
         let name = self.home.folder_name.read(cx).value().trim().to_string();
         if name.is_empty() || name.chars().count() > 32 {
-            self.home.load_error = Some(tr("Название папки: 1–32 символа.",
-                "Folder name must be 1–32 characters.").into());
+            self.home.load_error = Some(tr("home.folder_name_must_be_1_32_characters").into());
             cx.notify();
             return;
         }
-        let Some(edit) = self.home.folder_edit.clone() else { return; };
+        let Some(edit) = self.home.folder_edit.clone() else {
+            return;
+        };
         let action = match edit {
             FolderEdit::New => FolderAction::Create(name),
             FolderEdit::Rename(id) => FolderAction::Rename(id, name),
@@ -661,8 +721,12 @@ impl Workspace {
     }
 
     fn perform_folder_action(&mut self, action: FolderAction, cx: &mut Context<Self>) {
-        if self.home.folder_busy { return; }
-        let Some(session) = self.session.clone() else { return; };
+        if self.home.folder_busy {
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
         self.home.folder_busy = true;
         self.home.load_error = None;
         let account = self.account_revision;
@@ -670,14 +734,18 @@ impl Workspace {
         let task = self.runtime.spawn(async move {
             match action {
                 FolderAction::Create(name) => api.create_dm_folder(&session, &name).await.map(Some),
-                FolderAction::Rename(id, name) => api.rename_dm_folder(&session, &id, &name).await.map(Some),
+                FolderAction::Rename(id, name) => {
+                    api.rename_dm_folder(&session, &id, &name).await.map(Some)
+                }
                 FolderAction::Delete(id) => api.delete_dm_folder(&session, &id).await.map(|_| None),
             }
         });
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |view, cx| {
-                if view.account_revision != account { return; }
+                if view.account_revision != account {
+                    return;
+                }
                 view.home.folder_busy = false;
                 match result {
                     Ok(Ok(_)) => {
@@ -693,7 +761,8 @@ impl Workspace {
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -757,7 +826,12 @@ impl Workspace {
         )
     }
 
-    pub(super) fn select_dm(&mut self, dm: DirectMessage, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_dm(
+        &mut self,
+        dm: DirectMessage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.home.view = HomeView::Chats;
         if self.server.is_some() {
             self.clear_server(window, cx);
@@ -768,319 +842,497 @@ impl Workspace {
 
     pub(super) fn dm_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
-        let search = self.home.conversation_search.read(cx).value().trim().to_lowercase();
+        let search = self
+            .home
+            .conversation_search
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
         let active_filter = self.home.chat_filter.clone();
-        let dms: Vec<DirectMessage> = self.home.dms.iter().filter(|dm| {
-            let matches_text = dm.channel().name.to_lowercase().contains(&search)
-                || dm.recipients.iter().any(|user| user.username.to_lowercase().contains(&search));
-            let matches_filter = match &active_filter {
-                ChatFilter::All => !dm.archived,
-                ChatFilter::Archived => dm.archived,
-                ChatFilter::Folder(id) => !dm.archived && dm.folder_id.as_deref() == Some(id.as_str()),
-            };
-            matches_text && matches_filter
-        }).cloned().collect();
-        let people: Vec<Relationship> = self.home.friends.iter().filter(|friend| {
-            matches!(&active_filter, ChatFilter::All)
-                && !search.is_empty()
-                && friend.relationship_type == RelationshipType::Friend
-                && matches_friend(friend, &search)
-                && !self.home.dms.iter().any(|dm| {
-                    !dm.is_group && dm.recipient_id.as_deref() == Some(friend.user_id.as_str())
-                })
-        }).cloned().collect();
+        let dms: Vec<DirectMessage> = self
+            .home
+            .dms
+            .iter()
+            .filter(|dm| {
+                let matches_text = dm.channel().name.to_lowercase().contains(&search)
+                    || dm
+                        .recipients
+                        .iter()
+                        .any(|user| user.username.to_lowercase().contains(&search));
+                let matches_filter = match &active_filter {
+                    ChatFilter::All => !dm.archived,
+                    ChatFilter::Archived => dm.archived,
+                    ChatFilter::Folder(id) => {
+                        !dm.archived && dm.folder_id.as_deref() == Some(id.as_str())
+                    }
+                };
+                matches_text && matches_filter
+            })
+            .cloned()
+            .collect();
+        let people: Vec<Relationship> = self
+            .home
+            .friends
+            .iter()
+            .filter(|friend| {
+                matches!(&active_filter, ChatFilter::All)
+                    && !search.is_empty()
+                    && friend.relationship_type == RelationshipType::Friend
+                    && matches_friend(friend, &search)
+                    && !self.home.dms.iter().any(|dm| {
+                        !dm.is_group && dm.recipient_id.as_deref() == Some(friend.user_id.as_str())
+                    })
+            })
+            .cloned()
+            .collect();
         let no_people = people.is_empty();
-        let own_id = self.session.as_ref().map(|session| session.user.id.as_str());
+        let own_id = self
+            .session
+            .as_ref()
+            .map(|session| session.user.id.as_str());
         let friends_selected = self.channel.is_none() && self.home.view == HomeView::Friends;
-        let disabled = self.home.folder_busy || self.home.dm_action_pending;
+        let folder_popup_surface = self.folder_popup_surface.entity_id();
         let folder_trigger = self.home.folder_trigger.clone();
 
         div()
             .id("dms")
             .relative()
-            .flex().flex_col().flex_shrink_0()
-            .w(px(width)).min_h(px(0.0)).p_2().gap_1()
-            .bg(crate::appearance::themes::surface(crate::appearance::themes::Surface::Panel, cx))
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w(px(width))
+            .min_h(px(0.0))
+            .p_2()
+            .gap_1()
+            .bg(crate::appearance::themes::surface(
+                crate::appearance::themes::Surface::Panel,
+                cx,
+            ))
             // Search, Friends and folder controls share a single toolbar.
-            .child(div().flex().items_center().gap_1().w_full()
-                .child(div().flex_1().min_w(px(0.0))
-                    .child(Input::new(&self.home.conversation_search)
-                        .prefix(action_icon(SEARCH).size(px(16.0)))))
-                .child(Button::new("sidebar-friends")
-                    .ghost().size(px(30.0)).p_0().flex_shrink_0()
-                    .selected(friends_selected)
-                    .child(action_icon(PEOPLE).size(px(17.0)))
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        if view.home.view == HomeView::Friends && view.channel.is_none() {
-                            view.show_home(window, cx);
-                        } else {
-                            view.show_friends(window, cx);
-                        }
-                    })))
-                .child(div().relative().flex_shrink_0()
-                    .child(Button::new("sidebar-folders")
-                        .ghost().size(px(30.0)).p_0()
-                        .selected(self.home.folder_menu_open)
-                        .child("⋯")
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.home.folder_menu_open = !view.home.folder_menu_open;
-                            if view.home.folder_menu_open {
-                                view.home.manage_dm = None;
-                            } else {
-                                view.home.folder_edit = None;
-                                view.home.confirm_folder_delete = None;
-                            }
-                            cx.notify();
-                        })))
-                    .child(gpui::canvas(move |bounds, _, _| {
-                        if let Ok(mut stored) = folder_trigger.lock() {
-                            *stored = Some(bounds);
-                        }
-                    }, |_, _, _, _| {}).absolute().inset_0())))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .w_full()
+                    .child(
+                        div().flex_1().min_w(px(0.0)).child(
+                            Input::new(&self.home.conversation_search)
+                                .prefix(action_icon(SEARCH).size(px(16.0))),
+                        ),
+                    )
+                    .child(
+                        Button::new("sidebar-friends")
+                            .ghost()
+                            .size(px(30.0))
+                            .p_0()
+                            .flex_shrink_0()
+                            .selected(friends_selected)
+                            .child(action_icon(PEOPLE).size(px(17.0)))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                if view.home.view == HomeView::Friends && view.channel.is_none() {
+                                    view.show_home(window, cx);
+                                } else {
+                                    view.show_friends(window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("sidebar-folders")
+                                    .ghost()
+                                    .size(px(30.0))
+                                    .p_0()
+                                    .selected(self.home.folder_menu_open)
+                                    .child("⋯")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.home.folder_menu_open = !view.home.folder_menu_open;
+                                        if view.home.folder_menu_open {
+                                            view.home.manage_dm = None;
+                                        } else {
+                                            view.home.folder_edit = None;
+                                            view.home.confirm_folder_delete = None;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                gpui::canvas(
+                                    move |bounds, window, _| {
+                                        if let Ok(mut stored) = folder_trigger.lock() {
+                                            if *stored != Some(bounds) {
+                                                *stored = Some(bounds);
+                                                window.on_next_frame(move |_, cx| {
+                                                    cx.notify(folder_popup_surface)
+                                                });
+                                            }
+                                        }
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            ),
+                    ),
+            )
             // The pinned flag is a priority WITHIN each folder, not a tab of its own.
             // System views stay at the edges; user folders are grouped between them.
             // The canvas is a sibling of the scrollable strip, not inside it:
             // native GPUI handles precise touchpad gestures, while our capture
             // listener intercepts *line wheel* events before native scrolling.
             // This prevents two handlers from moving the same ScrollHandle.
-            .child(div().relative().w_full().flex_shrink_0()
-                .child(div().id("dm-filter-tabs")
-                    .w_full().min_w(px(0.0)).flex_shrink_0()
-                    .flex().items_center().gap_1().overflow_x_scroll()
-                    .track_scroll(&self.home.folder_scroll)
-                    .child(navigation("chat-filter-all".to_string(), tr("Все", "All"),
-                        active_filter == ChatFilter::All, cx)
-                        .flex_shrink_0()
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.home.chat_filter = ChatFilter::All;
-                            view.home.view = HomeView::Chats;
-                            view.home.manage_dm = None;
-                            view.home.folder_menu_open = false;
-                            cx.notify();
-                        })))
-                    .children(self.home.folders.iter().cloned().map(|folder| {
-                        let id = folder.id.clone();
-                        let selected = active_filter == ChatFilter::Folder(id.clone());
-                        navigation(format!("folder-tab-{id}"), folder.name, selected, cx)
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("dm-filter-tabs")
+                            .w_full()
+                            .min_w(px(0.0))
                             .flex_shrink_0()
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.home.chat_filter = ChatFilter::Folder(id.clone());
-                                view.home.view = HomeView::Chats;
-                                view.home.manage_dm = None;
-                                view.home.folder_menu_open = false;
-                                cx.notify();
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.home.folder_scroll)
+                            .child(
+                                navigation(
+                                    "chat-filter-all".to_string(),
+                                    tr("home.all"),
+                                    active_filter == ChatFilter::All,
+                                    cx,
+                                )
+                                .flex_shrink_0()
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| {
+                                        view.home.chat_filter = ChatFilter::All;
+                                        view.home.view = HomeView::Chats;
+                                        view.home.manage_dm = None;
+                                        view.home.folder_menu_open = false;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .children(self.home.folders.iter().cloned().map(|folder| {
+                                let id = folder.id.clone();
+                                let selected = active_filter == ChatFilter::Folder(id.clone());
+                                navigation(format!("folder-tab-{id}"), folder.name, selected, cx)
+                                    .flex_shrink_0()
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.home.chat_filter = ChatFilter::Folder(id.clone());
+                                        view.home.view = HomeView::Chats;
+                                        view.home.manage_dm = None;
+                                        view.home.folder_menu_open = false;
+                                        cx.notify();
+                                    }))
                             }))
-                    }))
-                    .child(navigation("chat-filter-archive".to_string(), tr("Архив", "Archive"),
-                        active_filter == ChatFilter::Archived, cx)
-                        .flex_shrink_0()
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.home.chat_filter = ChatFilter::Archived;
-                            view.home.view = HomeView::Chats;
-                            view.home.manage_dm = None;
-                            view.home.folder_menu_open = false;
-                            cx.notify();
-                        }))))
-                .child(gpui::canvas(|_, _, _| {}, {
-                    let weak = cx.weak_entity();
-                    move |bounds, _, window, _| {
-                        window.on_mouse_event(move |event: &gpui::ScrollWheelEvent, phase, window, cx| {
-                            if phase != gpui::DispatchPhase::Capture || !bounds.contains(&event.position) {
-                                return;
+                            .child(
+                                navigation(
+                                    "chat-filter-archive".to_string(),
+                                    tr("home.archive"),
+                                    active_filter == ChatFilter::Archived,
+                                    cx,
+                                )
+                                .flex_shrink_0()
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| {
+                                        view.home.chat_filter = ChatFilter::Archived;
+                                        view.home.view = HomeView::Chats;
+                                        view.home.manage_dm = None;
+                                        view.home.folder_menu_open = false;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(
+                        gpui::canvas(|_, _, _| {}, {
+                            let weak = cx.weak_entity();
+                            move |bounds, _, window, _| {
+                                window.on_mouse_event(
+                                    move |event: &gpui::ScrollWheelEvent, phase, window, cx| {
+                                        if phase != gpui::DispatchPhase::Capture
+                                            || !bounds.contains(&event.position)
+                                        {
+                                            return;
+                                        }
+                                        if event.delta.precise() {
+                                            // Let GPUI process precise gestures, and cancel
+                                            // any pending wheel interpolation first.
+                                            let _ = weak.update(cx, |view, _| {
+                                                view.home.folder_scroll_motion = None;
+                                                view.home.folder_scroll_epoch =
+                                                    view.home.folder_scroll_epoch.wrapping_add(1);
+                                            });
+                                            return;
+                                        }
+                                        let delta = event.delta.pixel_delta(px(12.0));
+                                        let dx = f32::from(delta.x);
+                                        let dy = f32::from(delta.y);
+                                        let amount = if dx.abs() > dy.abs() { dx } else { dy };
+                                        if amount.abs() < f32::EPSILON {
+                                            return;
+                                        }
+                                        let handled = weak
+                                            .update(cx, |view, cx| {
+                                                view.ease_folder_scroll(
+                                                    amount.clamp(-32.0, 32.0),
+                                                    window,
+                                                    cx,
+                                                )
+                                            })
+                                            .unwrap_or(false);
+                                        if handled {
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                );
                             }
-                            if event.delta.precise() {
-                                // Let GPUI process precise gestures, and cancel
-                                // any pending wheel interpolation first.
-                                let _ = weak.update(cx, |view, _| {
-                                    view.home.folder_scroll_motion = None;
-                                    view.home.folder_scroll_epoch =
-                                        view.home.folder_scroll_epoch.wrapping_add(1);
-                                });
-                                return;
-                            }
-                            let delta = event.delta.pixel_delta(px(12.0));
-                            let dx = f32::from(delta.x);
-                            let dy = f32::from(delta.y);
-                            let amount = if dx.abs() > dy.abs() { dx } else { dy };
-                            if amount.abs() < f32::EPSILON { return; }
-                            let handled = weak.update(cx, |view, cx| {
-                                view.ease_folder_scroll(amount.clamp(-32.0, 32.0), window, cx)
-                            }).unwrap_or(false);
-                            if handled { cx.stop_propagation(); }
-                        });
-                    }
-                }).absolute().inset_0()))
+                        })
+                        .absolute()
+                        .inset_0(),
+                    ),
+            )
             .children(self.home.load_error.as_ref().map(|error| {
-                div().text_xs().text_color(colors.danger).child(error.clone())
+                div()
+                    .text_xs()
+                    .text_color(colors.danger)
+                    .child(error.clone())
             }))
-            .child(div().relative().flex().flex_col().flex_1().min_h(px(0.0))
-                .child(div().id("dm-list").flex().flex_col().flex_1()
-                .min_h(px(0.0)).overflow_y_scroll()
-                .track_scroll(&self.dm_wheel.handle).gap_1().pt_2()
-                .border_t_1().border_color(colors.border)
-                .children(dms.iter().cloned().map(|dm| {
-                    let channel = dm.channel();
-                    let selected = self.channel.as_ref()
-                        .is_some_and(|current| current.id == dm.id);
-                    let peer_status = dm.recipient_id.as_deref()
-                        .and_then(|id| self.home.friends.iter()
-                            .find(|friend| friend.user_id == id))
-                        .map(|friend| friend.status.as_str())
-                        .unwrap_or("offline");
-                    let draft_text = self.drafts.get(&dm.id)
-                        .map(|entry| entry.text.trim()).filter(|text| !text.is_empty());
-                    let preview = if let Some(text) = draft_text {
-                        format!("{}: {}", tr("Черновик", "Draft"),
-                            text.split_whitespace().collect::<Vec<_>>().join(" "))
-                    } else {
-                        dm_preview(&dm, own_id)
-                    };
-                    let timestamp = dm.last_message_at.and_then(dm_time_label);
-                    let menu_open = self.home.manage_dm.as_deref() == Some(dm.id.as_str());
-                    let notification_target = super::notifications::Target::channel(
-                        dm.id.clone(), channel.name.clone(), true);
-                    let row_id = dm.id.clone();
-                    let selected_dm = dm.clone();
-                    // Give the text column a *definite* width. In GPUI a
-                    // flex child containing only `truncate()` children can be
-                    // measured at its minimum (ellipsis-only) intrinsic size.
-                    // Reserve space for the avatar, gaps, padding and time.
-                    let text_width = (width - 140.0).max(48.0);
-                    div().flex().flex_col().gap_1()
-                        .child(navigation(format!("dm-{}", dm.id),
-                            div().w_full().min_w(px(0.0)).flex().items_center().gap_3().py_2()
-                                .child(home_avatar(peer_status,
-                                    self.person_avatar(&channel.name,
-                                        dm.recipient_avatar_url.as_deref().filter(|_| !dm.is_group),
-                                        px(40.), cx.weak_entity()), 40., cx)
-                                    .flex_shrink_0())
-                                .child(div().flex().flex_col().flex_shrink_0()
-                                    .w(px(text_width)).min_w(px(0.0)).gap_1()
-                                    .child(div().w_full().min_w(px(0.0))
-                                        .whitespace_nowrap().overflow_hidden()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(channel.name))
-                                    .child(div().w_full().min_w(px(0.0))
-                                        .whitespace_nowrap().overflow_hidden().text_xs()
-                                        .text_color(if draft_text.is_some() {
-                                            colors.list_active_border
-                                        } else if dm.unread_count > 0 {
-                                            colors.foreground
-                                        } else { colors.muted_foreground })
-                                        .child(preview)))
-                                .child(div().flex().flex_col().flex_shrink_0()
-                                    .items_end().gap_2()
-                                    .children(timestamp.map(|time| div().text_xs()
-                                        .text_color(colors.muted_foreground).child(time)))
-                                    .when(dm.pinned && !dm.archived, |col| col.child(
-                                        div().text_xs().text_color(colors.muted_foreground)
-                                            .child("📌")))
-                                    .when(dm.unread_count > 0, |col| col.child(
-                                        div().px_2().rounded_full()
-                                            .bg(colors.list_active_border)
-                                            .text_color(colors.background).text_xs()
-                                            .child(dm.unread_count.min(999).to_string())))),
-                            selected, cx)
-                            .w_full().min_w(px(0.0))
-                            .on_mouse_down(gpui::MouseButton::Right,
-                                cx.listener(move |view, _, _, cx| {
-                                    view.home.manage_dm = if view.home.manage_dm.as_deref()
-                                        == Some(row_id.as_str()) { None } else { Some(row_id.clone()) };
-                                    view.home.folder_menu_open = false;
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }))
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.home.manage_dm = None;
-                                view.select_dm(selected_dm.clone(), window, cx);
-                            })))
-                        .when(menu_open, |col| {
-                            let id = dm.id.clone();
-                            let pinned = dm.pinned;
-                            let archived = dm.archived;
-                            col.child(div().flex().flex_col().gap_1().p_1()
-                                .bg(colors.popover).rounded(Theme::global(cx).radius)
-                                .child(Button::new(gpui::SharedString::from(format!("dm-pin-{id}")))
-                                    .ghost().w_full().justify_start().h(px(26.0))
-                                    .disabled(disabled)
-                                    .child(if pinned { tr("Открепить", "Unpin") }
-                                        else { tr("Закрепить", "Pin") })
-                                    .on_click(cx.listener({
-                                        let id = id.clone();
-                                        move |view, _, _, cx| view.set_dm_preference(
-                                            id.clone(), json!({"pinned": !pinned, "archived": false}), cx)
-                                    })))
-                                .child(Button::new(gpui::SharedString::from(format!("dm-archive-{id}")))
-                                    .ghost().w_full().justify_start().h(px(26.0))
-                                    .disabled(disabled)
-                                    .child(if archived { tr("Разархивировать", "Unarchive") }
-                                        else { tr("В архив", "Archive") })
-                                    .on_click(cx.listener({
-                                        let id = id.clone();
-                                        move |view, _, _, cx| view.set_dm_preference(
-                                            id.clone(), json!({"archived": !archived, "pinned": false}), cx)
-                                    })))
-                                .child(Button::new(gpui::SharedString::from(format!("dm-notify-{id}")))
-                                    .ghost().w_full().justify_start().h(px(26.0))
-                                    .child(tr("Уведомления", "Notifications"))
-                                    .on_click(cx.listener({
-                                        let target = notification_target.clone();
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(
+                        div()
+                            .id("dm-list")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.dm_wheel.handle)
+                            .gap_1()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(colors.border)
+                            .children(dms.iter().cloned().map(|dm| {
+                                let channel = dm.channel();
+                                let selected = self
+                                    .channel
+                                    .as_ref()
+                                    .is_some_and(|current| current.id == dm.id);
+                                let peer_status = dm
+                                    .recipient_id
+                                    .as_deref()
+                                    .and_then(|id| {
+                                        self.home.friends.iter().find(|friend| friend.user_id == id)
+                                    })
+                                    .map(|friend| friend.status.as_str())
+                                    .unwrap_or("offline");
+                                let draft_text = self
+                                    .drafts
+                                    .get(&dm.id)
+                                    .map(|entry| entry.text.trim())
+                                    .filter(|text| !text.is_empty());
+                                let preview = if let Some(text) = draft_text {
+                                    format!(
+                                        "{}: {}",
+                                        tr("home.draft"),
+                                        text.split_whitespace().collect::<Vec<_>>().join(" ")
+                                    )
+                                } else {
+                                    dm_preview(&dm, own_id)
+                                };
+                                let timestamp = dm.last_message_at.and_then(dm_time_label);
+                                let selected_dm = dm.clone();
+                                // Give the text column a *definite* width. In GPUI a
+                                // flex child containing only `truncate()` children can be
+                                // measured at its minimum (ellipsis-only) intrinsic size.
+                                // Reserve space for the avatar, gaps, padding and time.
+                                let text_width = (width - 140.0).max(48.0);
+                                div().flex().flex_col().gap_1().child(
+                                    navigation(
+                                        format!("dm-{}", dm.id),
+                                        div()
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap_3()
+                                            .py_2()
+                                            .child(
+                                                home_avatar(
+                                                    peer_status,
+                                                    self.person_avatar(
+                                                        &channel.name,
+                                                        dm.recipient_avatar_url
+                                                            .as_deref()
+                                                            .filter(|_| !dm.is_group),
+                                                        px(40.),
+                                                        cx.weak_entity(),
+                                                    ),
+                                                    40.,
+                                                    cx,
+                                                )
+                                                .flex_shrink_0(),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .flex_shrink_0()
+                                                    .w(px(text_width))
+                                                    .min_w(px(0.0))
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .min_w(px(0.0))
+                                                            .whitespace_nowrap()
+                                                            .overflow_hidden()
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .child(channel.name),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .min_w(px(0.0))
+                                                            .whitespace_nowrap()
+                                                            .overflow_hidden()
+                                                            .text_xs()
+                                                            .text_color(if draft_text.is_some() {
+                                                                colors.list_active_border
+                                                            } else if dm.unread_count > 0 {
+                                                                colors.foreground
+                                                            } else {
+                                                                colors.muted_foreground
+                                                            })
+                                                            .child(preview),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .flex_shrink_0()
+                                                    .items_end()
+                                                    .gap_2()
+                                                    .children(timestamp.map(|time| {
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(colors.muted_foreground)
+                                                            .child(time)
+                                                    }))
+                                                    .when(dm.pinned && !dm.archived, |col| {
+                                                        col.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(colors.muted_foreground)
+                                                                .child("📌"),
+                                                        )
+                                                    })
+                                                    .when(dm.unread_count > 0, |col| {
+                                                        col.child(
+                                                            div()
+                                                                .px_2()
+                                                                .rounded_full()
+                                                                .bg(colors.list_active_border)
+                                                                .text_color(colors.background)
+                                                                .text_xs()
+                                                                .child(
+                                                                    dm.unread_count
+                                                                        .min(999)
+                                                                        .to_string(),
+                                                                ),
+                                                        )
+                                                    }),
+                                            ),
+                                        selected,
+                                        cx,
+                                    )
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Right,
+                                        cx.listener({
+                                            let dm = dm.clone();
+                                            move |view, event: &gpui::MouseDownEvent, window, cx| {
+                                                view.open_dm_menu(
+                                                    dm.clone(),
+                                                    event.position,
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.stop_propagation();
+                                            }
+                                        }),
+                                    )
+                                    .on_click(cx.listener(
                                         move |view, _, window, cx| {
                                             view.home.manage_dm = None;
-                                            view.open_notification_settings(Some(target.clone()), window, cx);
-                                        }
-                                    })))
-                                .child(div().text_xs().text_color(colors.muted_foreground)
-                                    .child(tr("Переместить в папку", "Move to folder")))
-                                .child(Button::new(gpui::SharedString::from(format!("dm-folder-none-{id}")))
-                                    .ghost().w_full().justify_start().h(px(26.0))
-                                    .disabled(disabled)
-                                    .child(tr("Без папки", "No folder"))
-                                    .on_click(cx.listener({
-                                        let id = id.clone();
-                                        move |view, _, _, cx| view.set_dm_preference(
-                                            id.clone(), json!({"folderId": null}), cx)
-                                    })))
-                                .children(self.home.folders.iter().cloned().map(|folder| {
-                                    let label = folder.name.clone();
-                                    let folder_id = folder.id.clone();
-                                    let id = id.clone();
-                                    let active = dm.folder_id.as_deref() == Some(folder_id.as_str());
-                                    Button::new(gpui::SharedString::from(format!("dm-folder-{}-{id}", folder_id)))
-                                        .ghost().w_full().justify_start().h(px(26.0)).selected(active)
-                                        .disabled(disabled).child(label)
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.set_dm_preference(id.clone(),
-                                                json!({"folderId": folder_id}), cx);
-                                        }))
-                                })))
-                        })
-                }))
-                .children(people.into_iter().map(|friend| {
-                    let id = friend.user_id.clone();
-                    Button::new(gpui::SharedString::from(format!("find-dm-{id}")))
-                        .ghost().w_full().justify_start()
-                        .child(div().flex().items_center().gap_2().min_w(px(0.0))
-                            .child(home_avatar(&friend.status,
-                                self.person_avatar(friend.label(),
-                                    friend.avatar_url.as_deref(), px(32.), cx.weak_entity()),
-                                32., cx))
-                            .child(div().truncate().child(friend.label().to_owned())))
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.open_direct_message(id.clone(), window, cx)
-                        }))
-                }))
-                .when(dms.is_empty() && no_people && !self.home.loading, |list| {
-                    list.child(div().px_2().py_3().text_sm()
-                        .text_color(colors.muted_foreground)
-                        .child(if search.is_empty() {
-                            tr("Переписок пока нет", "No conversations here")
-                        } else { tr("Ничего не найдено", "No results") }))
-                }))
-                .child(self.vertical_wheel_mask(VerticalRegion::Conversations, cx)))
-            .when(self.home.folder_menu_open, |sidebar| {
-                sidebar.child(self.dm_folder_menu(width, cx))
-            })
+                                            view.select_dm(selected_dm.clone(), window, cx);
+                                        },
+                                    )),
+                                )
+                            }))
+                            .children(people.into_iter().map(|friend| {
+                                let id = friend.user_id.clone();
+                                Button::new(gpui::SharedString::from(format!("find-dm-{id}")))
+                                    .ghost()
+                                    .w_full()
+                                    .justify_start()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w(px(0.0))
+                                            .child(home_avatar(
+                                                &friend.status,
+                                                self.person_avatar(
+                                                    friend.label(),
+                                                    friend.avatar_url.as_deref(),
+                                                    px(32.),
+                                                    cx.weak_entity(),
+                                                ),
+                                                32.,
+                                                cx,
+                                            ))
+                                            .child(
+                                                div().truncate().child(friend.label().to_owned()),
+                                            ),
+                                    )
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.open_direct_message(id.clone(), window, cx)
+                                    }))
+                            }))
+                            .when(dms.is_empty() && no_people && !self.home.loading, |list| {
+                                list.child(
+                                    div()
+                                        .px_2()
+                                        .py_3()
+                                        .text_sm()
+                                        .text_color(colors.muted_foreground)
+                                        .child(if search.is_empty() {
+                                            tr("home.no_conversations_here")
+                                        } else {
+                                            tr("common.no_results")
+                                        }),
+                                )
+                            }),
+                    )
+                    .child(self.vertical_wheel_mask(VerticalRegion::Conversations, cx)),
+            )
     }
 
     // Overlay: folder management is not part of the list's layout height.
@@ -1094,13 +1346,19 @@ impl Workspace {
             _ => None,
         };
 
-        div().id("dm-folders-menu")
-            .absolute().top(px(46.0)).right(px(8.0)).w(px(popup_width))
-            .flex().flex_col().gap_2().p_3()
-            .bg(colors.popover).rounded(Theme::global(cx).radius)
-            .border_1().border_color(colors.border).shadow_lg()
+        let style = crate::ui::popup::Style::get(crate::ui::popup::Kind::Menu, cx);
+        style
+            .shell("dm-folders-menu")
+            .debug_selector(|| "dm-folders-menu".into())
+            .w(px(popup_width))
+            .gap_2()
+            .p(style.padding)
             .on_mouse_down_out(cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
-                if view.home.folder_trigger.lock().ok()
+                if view
+                    .home
+                    .folder_trigger
+                    .lock()
+                    .ok()
                     .and_then(|bounds| *bounds)
                     .is_some_and(|bounds| bounds.contains(&event.position))
                 {
@@ -1112,104 +1370,223 @@ impl Workspace {
                 view.home.confirm_folder_delete = None;
                 cx.notify();
             }))
-            .child(div().flex().items_center().justify_between()
-                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(tr("Папки", "Folders")))
-                .child(Button::new("folder-menu-close")
-                    .ghost().size(px(24.0)).p_0().child("×")
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.home.folder_menu_open = false;
-                        view.home.folder_edit = None;
-                        view.home.confirm_folder_delete = None;
-                        cx.notify();
-                    }))))
-            .child(Button::new("folder-create")
-                .ghost().w_full().justify_start().h(px(30.0))
-                .child(format!("+ {}", tr("Новая папка", "New folder")))
-                .disabled(disabled || self.home.folders.len() >= 20)
-                .on_click(cx.listener(|view, _, window, cx| {
-                    view.edit_folder(FolderEdit::New, window, cx);
-                })))
-            .when(!self.home.folders.is_empty(), |menu| {
-                menu.child(div().pt_1().text_xs()
-                    .text_color(colors.muted_foreground)
-                    .child(tr("Мои папки", "My folders")))
-                .child(div().id("folder-menu-list").flex().flex_col().gap_1()
-                    .max_h(px(200.0)).overflow_y_scroll()
-                    .children(self.home.folders.iter().cloned().map(|folder| {
-                        let selected = current_folder.as_deref() == Some(folder.id.as_str());
-                        let id = folder.id.clone();
-                        let title = folder.name.clone();
-                        Button::new(gpui::SharedString::from(format!("folder-menu-select-{id}")))
-                            .ghost().w_full().justify_start().h(px(27.0))
-                            .selected(selected).child(title)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.home.chat_filter = ChatFilter::Folder(id.clone());
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(tr("home.folders")),
+                    )
+                    .child(
+                        Button::new("folder-menu-close")
+                            .ghost()
+                            .size(px(24.0))
+                            .p_0()
+                            .child("×")
+                            .on_click(cx.listener(|view, _, _, cx| {
                                 view.home.folder_menu_open = false;
                                 view.home.folder_edit = None;
-                                view.home.view = HomeView::Chats;
+                                view.home.confirm_folder_delete = None;
                                 cx.notify();
-                            }))
-                    })))
+                            })),
+                    ),
+            )
+            .child(
+                Button::new("folder-create")
+                    .ghost()
+                    .w_full()
+                    .justify_start()
+                    .min_h(style.row_height)
+                    .text_color(style.text)
+                    .custom(style.button(cx))
+                    .h_auto()
+                    .rounded(style.radius.min(px(8.)))
+                    .h(px(30.0))
+                    .child(format!("+ {}", tr("home.new_folder")))
+                    .disabled(disabled || self.home.folders.len() >= 20)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.edit_folder(FolderEdit::New, window, cx);
+                    })),
+            )
+            .when(!self.home.folders.is_empty(), |menu| {
+                menu.child(
+                    div()
+                        .pt_1()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(tr("home.my_folders")),
+                )
+                .child(
+                    div()
+                        .id("folder-menu-list")
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .max_h(px(200.0))
+                        .overflow_y_scroll()
+                        .children(self.home.folders.iter().cloned().map(|folder| {
+                            let selected = current_folder.as_deref() == Some(folder.id.as_str());
+                            let id = folder.id.clone();
+                            let title = folder.name.clone();
+                            Button::new(gpui::SharedString::from(format!(
+                                "folder-menu-select-{id}"
+                            )))
+                            .ghost()
+                            .w_full()
+                            .justify_start()
+                            .min_h(style.row_height)
+                            .text_color(style.text)
+                            .custom(style.button(cx))
+                            .h_auto()
+                            .rounded(style.radius.min(px(8.)))
+                            .h(px(27.0))
+                            .selected(selected)
+                            .child(title)
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| {
+                                    view.home.chat_filter = ChatFilter::Folder(id.clone());
+                                    view.home.folder_menu_open = false;
+                                    view.home.folder_edit = None;
+                                    view.home.view = HomeView::Chats;
+                                    cx.notify();
+                                },
+                            ))
+                        })),
+                )
             })
             .when(current_folder.is_some(), |menu| {
                 let id = current_folder.clone().unwrap_or_default();
-                menu.child(div().border_t_1().border_color(colors.border).pt_2()
-                    .text_xs().text_color(colors.muted_foreground)
-                    .child(tr("Выбранная папка", "Selected folder")))
-                    .child(Button::new("folder-rename").ghost().w_full().justify_start().h(px(28.0))
-                        .child(tr("Переименовать", "Rename"))
+                menu.child(
+                    div()
+                        .border_t_1()
+                        .border_color(colors.border)
+                        .pt_2()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(tr("home.selected_folder")),
+                )
+                .child(
+                    Button::new("folder-rename")
+                        .ghost()
+                        .w_full()
+                        .justify_start()
+                        .min_h(style.row_height)
+                        .text_color(style.text)
+                        .custom(style.button(cx))
+                        .h_auto()
+                        .rounded(style.radius.min(px(8.)))
+                        .h(px(28.0))
+                        .child(tr("home.rename"))
                         .disabled(disabled)
                         .on_click(cx.listener({
                             let id = id.clone();
                             move |view, _, window, cx| {
                                 view.edit_folder(FolderEdit::Rename(id.clone()), window, cx);
                             }
-                        })))
-                    .child(Button::new("folder-remove").ghost().w_full().justify_start().h(px(28.0))
-                        .child(tr("Удалить папку", "Delete folder"))
+                        })),
+                )
+                .child(
+                    Button::new("folder-remove")
+                        .ghost()
+                        .w_full()
+                        .justify_start()
+                        .min_h(style.row_height)
+                        .text_color(style.text)
+                        .custom(style.button(cx))
+                        .h_auto()
+                        .rounded(style.radius.min(px(8.)))
+                        .h(px(28.0))
+                        .child(tr("home.delete_folder"))
                         .disabled(disabled)
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.home.confirm_folder_delete = Some(id.clone());
                             view.home.folder_edit = None;
                             cx.notify();
-                        })))
+                        })),
+                )
             })
             .when(editing.is_some(), |menu| {
-                menu.child(div().flex().flex_col().gap_2()
-                    .child(Input::new(&self.home.folder_name))
-                    .child(div().flex().items_center().gap_1()
-                        .child(Button::new("folder-save").primary().h(px(27.0))
-                            .child(tr("Сохранить", "Save"))
-                            .disabled(self.home.folder_busy)
-                            .on_click(cx.listener(|view, _, _, cx| view.save_folder_edit(cx))))
-                        .child(Button::new("folder-cancel").ghost().h(px(27.0))
-                            .child(tr("Отмена", "Cancel"))
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.home.folder_edit = None;
-                                cx.notify();
-                            })))))
+                menu.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(Input::new(&self.home.folder_name))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("folder-save")
+                                        .primary()
+                                        .h(px(27.0))
+                                        .child(tr("common.save"))
+                                        .disabled(self.home.folder_busy)
+                                        .on_click(
+                                            cx.listener(|view, _, _, cx| view.save_folder_edit(cx)),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("folder-cancel")
+                                        .ghost()
+                                        .h(px(27.0))
+                                        .child(tr("common.cancel"))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.home.folder_edit = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
             })
             .when(self.home.confirm_folder_delete.is_some(), |menu| {
                 let id = self.home.confirm_folder_delete.clone().unwrap_or_default();
-                menu.child(div().flex().flex_col().gap_2()
-                    .child(div().text_xs().text_color(colors.muted_foreground)
-                        .child(tr("Удалить папку? Переписки останутся.",
-                            "Delete folder? Conversations will stay.")))
-                    .child(div().flex().gap_1()
-                        .child(Button::new("folder-delete-confirm").ghost().h(px(27.0))
-                            .child(tr("Удалить", "Delete"))
-                            .disabled(self.home.folder_busy)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.home.chat_filter = ChatFilter::All;
-                                view.perform_folder_action(FolderAction::Delete(id.clone()), cx);
-                            })))
-                        .child(Button::new("folder-delete-cancel").ghost().h(px(27.0))
-                            .child(tr("Отмена", "Cancel"))
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.home.confirm_folder_delete = None;
-                                cx.notify();
-                            })))))
+                menu.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(tr("home.delete_folder_conversations_will_stay")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("folder-delete-confirm")
+                                        .ghost()
+                                        .h(px(27.0))
+                                        .child(tr("common.delete_2"))
+                                        .disabled(self.home.folder_busy)
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.home.chat_filter = ChatFilter::All;
+                                            view.perform_folder_action(
+                                                FolderAction::Delete(id.clone()),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("folder-delete-cancel")
+                                        .ghost()
+                                        .h(px(27.0))
+                                        .child(tr("common.cancel"))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.home.confirm_folder_delete = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
             })
     }
 
@@ -1270,14 +1647,14 @@ impl Workspace {
                     .items_center()
                     .gap_2()
                     .child(action_icon(PEOPLE).size(px(16.0)))
-                    .child(tr("Друзья", "Friends")),
+                    .child(tr("home.friends")),
             )
             .children(
                 [
-                    (Tab::Online, tr("В сети", "Online")),
-                    (Tab::All, tr("Все", "All")),
-                    (Tab::Requests, tr("Заявки", "Requests")),
-                    (Tab::Add, tr("Добавить друга", "Add friend")),
+                    (Tab::Online, tr("common.online")),
+                    (Tab::All, tr("home.all")),
+                    (Tab::Requests, tr("home.requests")),
+                    (Tab::Add, tr("home.add_friend")),
                 ]
                 .into_iter()
                 .map(|(destination, label)| {
@@ -1309,7 +1686,8 @@ impl Workspace {
             let relationship = friend.relationship_type;
             let in_tab = match tab {
                 Tab::Online => {
-                    relationship == RelationshipType::Friend && matches!(friend.status.as_str(), "online" | "idle" | "dnd")
+                    relationship == RelationshipType::Friend
+                        && matches!(friend.status.as_str(), "online" | "idle" | "dnd")
                 }
                 Tab::All => relationship == RelationshipType::Friend,
                 Tab::Requests => matches!(
@@ -1322,10 +1700,10 @@ impl Workspace {
         });
         let count = friends.clone().count();
         let title = match tab {
-            Tab::Online => tr("В сети", "Online"),
-            Tab::All => tr("Все друзья", "All friends"),
-            Tab::Requests => tr("Заявки", "Requests"),
-            Tab::Add => tr("Добавить друга", "Add friend"),
+            Tab::Online => tr("common.online"),
+            Tab::All => tr("home.all_friends"),
+            Tab::Requests => tr("home.requests"),
+            Tab::Add => tr("home.add_friend"),
         };
         let content = motion::reveal(
             div()
@@ -1350,7 +1728,7 @@ impl Workspace {
                         div().child(
                             Button::new("refresh-home")
                                 .ghost()
-                                .label(tr("Повторить", "Retry"))
+                                .label(tr("common.retry"))
                                 .disabled(unavailable)
                                 .on_click(cx.listener(|view, _, _, cx| view.refresh_home(cx))),
                         ),
@@ -1371,10 +1749,7 @@ impl Workspace {
                         div()
                             .text_sm()
                             .text_color(colors.muted_foreground)
-                            .child(tr(
-                                "Введите имя пользователя и его тег.",
-                                "Enter the username and tag.",
-                            )),
+                            .child(tr("home.enter_the_username_and_tag")),
                     )
                     .child(
                         div()
@@ -1395,7 +1770,7 @@ impl Workspace {
                             .child(
                                 Button::new("send-friend-request")
                                     .primary()
-                                    .label(tr("Отправить заявку", "Send request"))
+                                    .label(tr("home.send_request"))
                                     .disabled(unavailable)
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.add_friend(window, cx)
@@ -1418,16 +1793,14 @@ impl Workspace {
                     .when(count == 0, |page| {
                         page.child(div().text_sm().text_color(colors.muted_foreground).child(
                             if self.home.loading {
-                                tr("Загрузка…", "Loading…")
+                                tr("common.loading")
                             } else if !search.is_empty() {
-                                tr("Ничего не найдено", "No results")
+                                tr("common.no_results")
                             } else {
                                 match tab {
-                                    Tab::Online => {
-                                        tr("Друзей в сети пока нет", "No friends online")
-                                    }
-                                    Tab::All => tr("Друзей пока нет", "No friends yet"),
-                                    _ => tr("Заявок пока нет", "No requests yet"),
+                                    Tab::Online => tr("home.no_friends_online"),
+                                    Tab::All => tr("home.no_friends_yet"),
+                                    _ => tr("home.no_requests_yet"),
                                 }
                             },
                         ))
@@ -1448,9 +1821,16 @@ impl Workspace {
             .flex()
             .flex_col()
             .child(tabs)
-            .child(div().relative().flex().flex_col().flex_1().min_h(px(0.0))
-                .child(content)
-                .child(self.vertical_wheel_mask(VerticalRegion::Friends, cx)))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(content)
+                    .child(self.vertical_wheel_mask(VerticalRegion::Friends, cx)),
+            )
             .into_any_element()
     }
 
@@ -1466,16 +1846,35 @@ impl Workspace {
             .items_center()
             .justify_center()
             .child(
-                div().flex().flex_col().items_center().gap_3().p_6()
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .p_6()
                     .child(action_icon(CHAT).size(px(34.)))
-                    .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(tr("Выберите переписку", "Choose a conversation")))
-                    .child(div().text_sm().text_color(colors.muted_foreground)
-                        .child(tr("Выберите чат слева или найдите друга, чтобы начать общение.",
-                            "Choose a chat on the left, or find a friend to start talking.")))
-                    .child(Button::new("home-find-friends").ghost()
-                        .label(tr("Открыть друзей", "Open friends"))
-                        .on_click(cx.listener(|view, _, window, cx| view.show_friends(window, cx)))),
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(tr("home.choose_a_conversation")),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(colors.muted_foreground)
+                            .child(tr(
+                                "home.choose_a_chat_on_the_left_or_find_a_friend_to_start_talking",
+                            )),
+                    )
+                    .child(
+                        Button::new("home-find-friends")
+                            .ghost()
+                            .label(tr("home.open_friends"))
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.show_friends(window, cx)),
+                            ),
+                    ),
             )
     }
 
@@ -1538,8 +1937,13 @@ impl Workspace {
                                             .truncate()
                                             .child(friend.label().to_owned()),
                                     )
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.show_profile(profile.clone(), window, cx)
+                                    .on_click(cx.listener(move |view, event, window, cx| {
+                                        view.show_mini_profile(
+                                            profile.clone(),
+                                            super::controls::menu_position(event),
+                                            window,
+                                            cx,
+                                        )
                                     })),
                             )
                             .child(
@@ -1561,16 +1965,18 @@ impl Workspace {
                     .items_center()
                     .child(div().text_xs().text_color(colors.muted_foreground).child(
                         match relationship {
-                            RelationshipType::Friend => super::people::presence_label(&friend.status),
-                            RelationshipType::PendingReceived => tr("Входящая", "Incoming"),
-                            _ => tr("Отправлена", "Sent"),
+                            RelationshipType::Friend => {
+                                super::people::presence_label(&friend.status)
+                            }
+                            RelationshipType::PendingReceived => tr("home.incoming"),
+                            _ => tr("home.sent"),
                         },
                     ))
                     .when(relationship == RelationshipType::Friend, |row| {
                         row.child(
                             icon_button(
                                 gpui::SharedString::from(format!("write-{id}")),
-                                tr("Написать", "Message"),
+                                tr("common.message"),
                                 CHAT,
                             )
                             .disabled(unavailable)
@@ -1585,7 +1991,7 @@ impl Workspace {
                         row.child(
                             icon_button(
                                 gpui::SharedString::from(format!("accept-{accept}")),
-                                tr("Принять", "Accept"),
+                                tr("home.accept"),
                                 CHECK,
                             )
                             .disabled(unavailable)
@@ -1606,9 +2012,9 @@ impl Workspace {
                             icon_button(
                                 gpui::SharedString::from(format!("remove-{id}")),
                                 if relationship == RelationshipType::PendingReceived {
-                                    tr("Отклонить", "Decline")
+                                    tr("home.decline")
                                 } else {
-                                    tr("Отозвать", "Cancel request")
+                                    tr("home.cancel_request")
                                 },
                                 CLOSE,
                             )
@@ -1637,15 +2043,19 @@ fn dm_preview(dm: &DirectMessage, own_id: Option<&str>) -> String {
     let summary = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let summary = if summary.is_empty() {
         if dm.last_message_kind.is_some() {
-            tr("Вложение", "Attachment").to_string()
+            tr("home.attachment").to_string()
         } else {
-            tr("Начните переписку", "Start a conversation").to_string()
+            tr("home.start_a_conversation").to_string()
         }
     } else {
         summary.chars().take(100).collect::<String>()
     };
-    if dm.last_message_author_id.as_deref().is_some_and(|id| Some(id) == own_id) {
-        format!("{}: {}", tr("Вы", "You"), summary)
+    if dm
+        .last_message_author_id
+        .as_deref()
+        .is_some_and(|id| Some(id) == own_id)
+    {
+        format!("{}: {}", tr("common.you"), summary)
     } else {
         summary
     }
@@ -1655,11 +2065,14 @@ fn dm_time_label(ts: i64) -> Option<String> {
     let time: DateTime<Local> = DateTime::from_timestamp_millis(ts)?.with_timezone(&Local);
     let today = Local::now().date_naive();
     if time.date_naive() == today {
-        Some(time.format("%H:%M").to_string())
+        Some(crate::locale::date(&time, crate::locale::DateStyle::Time))
     } else if today.pred_opt() == Some(time.date_naive()) {
-        Some(tr("Вчера", "Yesterday").to_string())
+        Some(tr("home.yesterday").to_string())
     } else {
-        Some(time.format("%d.%m").to_string())
+        Some(crate::locale::date(
+            &time,
+            crate::locale::DateStyle::ShortDate,
+        ))
     }
 }
 
@@ -1681,4 +2094,242 @@ fn home_avatar(
                     .right_0(),
             )
         })
+}
+
+impl Workspace {
+    fn open_dm_menu(
+        &mut self,
+        dm: DirectMessage,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = super::menus::MenuKind::DirectMessage(dm.id.clone());
+        if self
+            .context_menu
+            .as_ref()
+            .is_some_and(|menu| menu.kind == kind && !menu.closing())
+        {
+            self.close_context_menu(window, cx);
+            return;
+        }
+        self.home.folder_menu_open = false;
+        let revision = self.account_revision;
+        let disabled = self.home.dm_action_pending || self.home.folder_busy;
+        let weak = cx.weak_entity();
+        let action = |label: &str, patch: serde_json::Value| {
+            let weak = weak.clone();
+            let id = dm.id.clone();
+            Item::new(label.to_owned())
+                .disabled(disabled)
+                .on_click(move |_, window, cx| {
+                    let weak = weak.clone();
+                    let id = id.clone();
+                    let patch = patch.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            if view.account_revision == revision
+                                && view.home.dms.iter().any(|dm| dm.id == id)
+                            {
+                                view.close_context_menu(window, cx);
+                                view.set_dm_preference(id, patch, cx);
+                            }
+                        });
+                    });
+                })
+        };
+        let popup = Menu::build(window, cx, |menu, _, _| {
+            let weak = weak.clone();
+            let target =
+                super::notifications::Target::channel(dm.id.clone(), dm.channel().name, true);
+            menu.item(action(
+                if dm.pinned {
+                    tr("home.unpin")
+                } else {
+                    tr("home.pin")
+                },
+                json!({"pinned":!dm.pinned,"archived":false}),
+            ))
+            .item(action(
+                if dm.archived {
+                    tr("home.unarchive")
+                } else {
+                    tr("home.archive_2")
+                },
+                json!({"archived":!dm.archived,"pinned":false}),
+            ))
+            .item(
+                Item::new(tr("common.notifications")).on_click(move |_, window, cx| {
+                    let weak = weak.clone();
+                    let target = target.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            if view.account_revision == revision {
+                                view.close_context_menu(window, cx);
+                                view.open_notification_settings(Some(target), window, cx);
+                            }
+                        });
+                    });
+                }),
+            )
+            .separator()
+            .item(Item::label(tr("home.move_to_folder")))
+            .item(
+                action(tr("home.no_folder"), json!({"folderId":null}))
+                    .checked(dm.folder_id.is_none()),
+            )
+            .map(|menu| {
+                self.home.folders.iter().fold(menu, |menu, folder| {
+                    menu.item(
+                        action(&folder.name, json!({"folderId":folder.id}))
+                            .checked(dm.folder_id.as_deref() == Some(folder.id.as_str())),
+                    )
+                })
+            })
+        });
+        self.show_context_menu(kind, popup, position, window, cx);
+    }
+}
+
+struct FolderPopup {
+    motion: crate::ui::motion::Motion,
+    focus: gpui::FocusHandle,
+    previous: Option<gpui::FocusHandle>,
+    sequence: u64,
+}
+gpui::actions!(folder_popup, [DismissFolders]);
+pub(super) fn init(cx: &mut App) {
+    cx.bind_keys([gpui::KeyBinding::new(
+        "escape",
+        DismissFolders,
+        Some("PostlineFolders"),
+    )]);
+}
+impl Workspace {
+    pub(super) fn dismiss_folder_popup_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.home.folder_menu_open = false;
+        self.home.folder_edit = None;
+        self.home.confirm_folder_delete = None;
+        if let Some(popup) = self.home.folder_popup.take() {
+            if popup.focus.contains_focused(window, cx) {
+                if let Some(previous) = popup.previous {
+                    previous.focus(window);
+                }
+            }
+            cx.notify();
+        }
+    }
+    pub(super) fn folder_popup_visible(&self) -> bool {
+        self.home.folder_popup.is_some()
+    }
+    pub(super) fn sync_folder_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal.is_some() || self.session.is_none() || self.server.is_some() {
+            self.home.folder_menu_open = false;
+        }
+        if self.home.folder_menu_open {
+            if self
+                .home
+                .folder_popup
+                .as_ref()
+                .is_some_and(|popup| !popup.motion.closing())
+            {
+                return;
+            }
+            self.home.folder_sequence += 1;
+            let focus = cx.focus_handle();
+            let previous = window.focused(cx);
+            focus.focus(window);
+            self.home.folder_popup = Some(FolderPopup {
+                motion: crate::ui::popup::Style::get(crate::ui::popup::Kind::Menu, cx).motion(cx),
+                focus,
+                previous,
+                sequence: self.home.folder_sequence,
+            });
+        } else if let Some(popup) = self.home.folder_popup.as_mut() {
+            if popup.motion.closing() {
+                return;
+            }
+            if popup.focus.contains_focused(window, cx) {
+                if let Some(previous) = popup.previous.take() {
+                    previous.focus(window);
+                }
+            }
+            let sequence = popup.sequence;
+            let focus = popup.focus.clone();
+            if let Some(duration) = popup
+                .motion
+                .close(cx.global::<AppearancePreferences>().options.animate_modals)
+            {
+                cx.spawn(async move |view, cx| {
+                    cx.background_executor().timer(duration).await;
+                    let _ = view.update(cx, |view, cx| {
+                        if view.home.folder_popup.as_ref().is_some_and(|popup| {
+                            popup.sequence == sequence
+                                && popup.focus == focus
+                                && popup.motion.closing()
+                        }) {
+                            view.home.folder_popup = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            } else {
+                self.home.folder_popup = None;
+            }
+        }
+    }
+    pub(super) fn folder_popup_layer(
+        &self,
+        window: &mut Window,
+        surface: gpui::EntityId,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let popup = self.home.folder_popup.as_ref()?;
+        let bounds = self
+            .home
+            .folder_trigger
+            .lock()
+            .ok()
+            .and_then(|bounds| *bounds)?;
+        let right = crate::appearance::themes::ThemeLibrary::layout(cx)
+            .positions
+            .navigation
+            == crate::appearance::themes::Side::Right;
+        let (position, corner) = if right {
+            (bounds.bottom_right(), gpui::Corner::TopRight)
+        } else {
+            (bounds.bottom_left(), gpui::Corner::TopLeft)
+        };
+        let style = crate::ui::popup::Style::get(crate::ui::popup::Kind::Menu, cx);
+        let progress = popup.motion.frame(window, surface);
+        Some(
+            style.place(
+                div()
+                    .id("folder-popup-frame")
+                    .key_context("PostlineFolders")
+                    .track_focus(&popup.focus)
+                    .opacity(progress)
+                    .max_h((window.viewport_size().height - px(16.)).max(px(0.)))
+                    .overflow_y_scroll()
+                    .on_action(cx.listener(|view, _: &DismissFolders, _, cx| {
+                        view.home.folder_menu_open = false;
+                        view.home.folder_edit = None;
+                        view.home.confirm_folder_delete = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }))
+                    .child(self.dm_folder_menu(
+                        f32::from(window.viewport_size().width - px(16.)).min(260.),
+                        cx,
+                    ))
+                    .when(popup.motion.closing(), |body| {
+                        body.child(div().absolute().inset_0().occlude())
+                    }),
+                position,
+                corner,
+                progress,
+            ),
+        )
+    }
 }

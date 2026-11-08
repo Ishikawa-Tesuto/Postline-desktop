@@ -1,10 +1,8 @@
 use crate::locale::tr;
+use crate::ui::controls::Button;
 use gpui::prelude::*;
 use gpui::{div, px, uniform_list, App, Context, IntoElement, SharedString, WeakEntity};
-use gpui_component::{
-    button::{Button, ButtonVariants},
-    Theme,
-};
+use gpui_component::{button::ButtonVariants, Theme};
 
 use super::{render::parse_role_color, Workspace};
 use crate::server_icons::{action_icon, CROWN};
@@ -81,14 +79,8 @@ impl Workspace {
         let (id, count, detail) = if let Some(server) = &self.server {
             let (count, detail) = match &self.server_members {
                 Some(Ok(members)) => (members.len(), None),
-                Some(Err(_)) => (
-                    0,
-                    Some(tr(
-                        "Не удалось загрузить участников",
-                        "Could not load members",
-                    )),
-                ),
-                None => (0, Some(tr("Загрузка…", "Loading…"))),
+                Some(Err(_)) => (0, Some(tr("app.could_not_load_members"))),
+                None => (0, Some(tr("common.loading"))),
             };
             (&server.id, count, detail)
         } else if let Some(group) = self.active_group() {
@@ -108,7 +100,10 @@ impl Workspace {
             .flex_shrink_0()
             .w(px(width))
             .min_h(px(0.0))
-            .bg(crate::appearance::themes::surface(crate::appearance::themes::Surface::Panel,cx))
+            .bg(crate::appearance::themes::surface(
+                crate::appearance::themes::Surface::Panel,
+                cx,
+            ))
             .p_2()
             .gap_1()
             .child(
@@ -118,9 +113,12 @@ impl Workspace {
                     .text_xs()
                     .text_color(colors.muted_foreground)
                     .child(if detail.is_none() {
-                        crate::locale::localized_format!("УЧАСТНИКИ · {count}", "MEMBERS · {count}")
+                        crate::locale::tf!(
+                            "app.members_2",
+                            count = crate::locale::number(count as u64)
+                        )
                     } else {
-                        tr("УЧАСТНИКИ", "MEMBERS").into()
+                        tr("app.members").into()
                     }),
             )
             .children(detail.map(|message| {
@@ -176,13 +174,23 @@ impl Workspace {
     fn member_at(&self, index: usize) -> Option<(&str, &str, Option<&str>, &str)> {
         if let Some(server) = &self.server {
             let member = self.server_members.as_ref()?.as_ref().ok()?.get(index)?;
-            return Some((&member.user_id, member.label(), server.owner_id.as_deref(), member.status.as_deref().unwrap_or("offline")));
+            return Some((
+                &member.user_id,
+                member.label(),
+                server.owner_id.as_deref(),
+                member.status.as_deref().unwrap_or("offline"),
+            ));
         }
         let group = self.active_group()?;
         let owner = group.owner_id.as_deref();
         let index = if let Some(session) = &self.session {
             if index == 0 {
-                return Some((&session.user.id, session.user.label(), owner, self.own_presence_status()));
+                return Some((
+                    &session.user.id,
+                    session.user.label(),
+                    owner,
+                    self.own_presence_status(),
+                ));
             }
             index - 1
         } else {
@@ -218,14 +226,12 @@ fn member_row(
                 .gap_2()
                 .min_w(px(0.0))
                 .child(
-                    div()
-                        .relative()
-                        .flex_shrink_0()
-                        .child(avatar)
-                        .child(super::people::presence_indicator(status, px(10.), cx)
+                    div().relative().flex_shrink_0().child(avatar).child(
+                        super::people::presence_indicator(status, px(10.), cx)
                             .absolute()
                             .bottom_0()
-                            .left_0()),
+                            .left_0(),
+                    ),
                 )
                 .child(
                     div()
@@ -247,12 +253,19 @@ fn member_row(
                             .flex_shrink_0()
                             .text_xs()
                             .text_color(colors.muted_foreground)
-                            .child(tr("Вы", "You")),
+                            .child(tr("common.you")),
                     )
                 }),
         )
         .tooltip(name.to_owned())
-        .on_click(move |_, window, cx| {
-            let _ = view.update(cx, |view, cx| view.show_profile(id.clone(), window, cx));
+        .on_click(move |event, window, cx| {
+            let _ = view.update(cx, |view, cx| {
+                view.show_mini_profile(
+                    id.clone(),
+                    super::controls::menu_position(event),
+                    window,
+                    cx,
+                )
+            });
         })
 }

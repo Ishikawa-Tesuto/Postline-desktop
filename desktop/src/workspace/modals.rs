@@ -1,4 +1,5 @@
 use crate::locale::tr;
+use crate::ui::controls::Button;
 use std::sync::Arc;
 
 use gpui::prelude::*;
@@ -8,9 +9,7 @@ use gpui::{
     MouseButton, ObjectFit, Render, RenderImage, Window,
 };
 use gpui_component::{
-    button::{Button, ButtonVariants},
-    input::Input,
-    Disableable, Icon, IconName, Selectable, Theme,
+    button::ButtonVariants, input::Input, Disableable, Icon, IconName, Selectable, Theme,
 };
 use postline_core::Profile;
 
@@ -22,7 +21,7 @@ use super::{
 };
 use crate::{
     appearance::{AppearancePreferences, ThemeChoice},
-    server_icons::{decode_banner, initial},
+    server_icons::{action_icon, decode_banner, initial, BELL, CHAT, IMAGE, MONITOR, PEOPLE},
 };
 
 const MODAL_CONTEXT: &str = "PostlineModal";
@@ -39,6 +38,9 @@ actions!(
 
 pub(crate) fn init(cx: &mut App) {
     super::profiles::init(cx);
+    super::account_popover::init(cx);
+    super::home::init(cx);
+    super::profiles::init_mini(cx);
     super::inbox::init(cx);
     cx.bind_keys([
         KeyBinding::new("escape", DismissModal, Some(MODAL_CONTEXT)),
@@ -52,6 +54,9 @@ pub(super) struct OpenModal {
     pub(super) content: ModalContent,
     pub(super) focus: FocusHandle,
     restore_focus: Option<FocusHandle>,
+    // Return to the exact user-settings tab that opened a nested modal.
+    // None means the modal was opened directly, outside settings.
+    pub(super) return_to_settings: Option<SettingsTab>,
     pub(super) sequence: usize,
     motion: Motion,
 }
@@ -83,21 +88,195 @@ pub(super) enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [Self; 5] = [Self::Appearance, Self::Chat, Self::Notifications, Self::Account, Self::Security];
+    const ALL: [Self; 5] = [
+        Self::Appearance,
+        Self::Chat,
+        Self::Notifications,
+        Self::Account,
+        Self::Security,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Appearance => "settings-appearance",
+            Self::Chat => "settings-chat",
+            Self::Notifications => "settings-notifications",
+            Self::Account => "settings-account",
+            Self::Security => "settings-security",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Appearance => IMAGE,
+            Self::Chat => CHAT,
+            Self::Notifications => BELL,
+            Self::Account => PEOPLE,
+            Self::Security => MONITOR,
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Appearance => tr("settings.appearance_description"),
+            Self::Chat => tr("settings.chat_description"),
+            Self::Notifications => tr("settings.notifications_description"),
+            Self::Account => tr("settings.account_description"),
+            Self::Security => tr("settings.security_description"),
+        }
+    }
 
     fn label(self) -> &'static str {
         match self {
-            Self::Appearance => tr("Оформление", "Appearance"),
-            Self::Chat => tr("Чат", "Chat"),
-            Self::Notifications => tr("Уведомления", "Notifications"),
-            Self::Account => tr("Аккаунт", "Account"),
-            Self::Security => tr("Безопасность", "Security"),
+            Self::Appearance => tr("common.appearance"),
+            Self::Chat => tr("settings.chat"),
+            Self::Notifications => tr("common.notifications"),
+            Self::Account => tr("settings.account"),
+            Self::Security => tr("settings.security"),
         }
     }
 }
 
-pub(super) fn settings_nav_button(label: &'static str) -> Button {
+pub(super) fn settings_nav_button(label: &'static str) -> crate::ui::controls::Button {
     super::controls::navigation_row(label, label)
+        .w_full()
+        .justify_start()
+}
+
+pub(super) fn settings_icon_nav_button(
+    label: &'static str,
+    icon: &'static str,
+) -> crate::ui::controls::Button {
+    super::controls::row_button(label)
+        .w_full()
+        .justify_start()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .w_full()
+                .min_w(px(0.))
+                .child(action_icon(icon).size(px(17.)))
+                .child(div().flex_1().min_w(px(0.)).text_sm().child(label)),
+        )
+}
+
+fn user_settings_nav_button(
+    tab: SettingsTab,
+    selected: SettingsTab,
+    busy: bool,
+    cx: &Context<Workspace>,
+) -> crate::ui::controls::Button {
+    super::controls::row_button(tab.id())
+        .w_full()
+        .justify_start()
+        .selected(tab == selected)
+        .disabled(busy)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .w_full()
+                .min_w(px(0.))
+                .child(action_icon(tab.icon()).size(px(17.)))
+                .child(div().min_w(px(0.)).flex_1().text_sm().child(tab.label())),
+        )
+        .on_click(cx.listener(move |view, _, window, cx| {
+            if let Some(OpenModal {
+                content: ModalContent::Settings(active),
+                ..
+            }) = &mut view.modal
+            {
+                if *active == tab {
+                    return;
+                }
+                *active = tab;
+                if tab == SettingsTab::Notifications {
+                    view.notifications.selected = None;
+                    if !view.notifications.loaded {
+                        view.load_notifications(cx);
+                    }
+                }
+                if tab == SettingsTab::Security {
+                    view.load_security_sessions(true, window, cx);
+                }
+                cx.notify();
+            }
+        }))
+}
+
+fn settings_nav_heading(label: &'static str, cx: &App) -> impl IntoElement {
+    div()
+        .px_2()
+        .pb_1()
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(Theme::global(cx).colors.muted_foreground)
+        .child(label)
+}
+
+pub(super) fn settings_page_intro(
+    title: impl Into<gpui::SharedString>,
+    description: &'static str,
+    cx: &App,
+) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .min_w(px(0.))
+        .pb_1()
+        .child(
+            div()
+                .text_xl()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(Theme::global(cx).colors.muted_foreground)
+                .child(description),
+        )
+}
+
+pub(super) fn settings_card(
+    title: impl Into<gpui::SharedString>,
+    description: &'static str,
+    cx: &App,
+) -> gpui::Div {
+    let theme = Theme::global(cx);
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_4()
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(theme.colors.border)
+        .bg(theme.colors.sidebar)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(title.into()),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.colors.muted_foreground)
+                        .child(description),
+                ),
+        )
 }
 
 pub(super) fn entity_settings(
@@ -105,24 +284,28 @@ pub(super) fn entity_settings(
     body: impl IntoElement,
     cx: &Context<Workspace>,
 ) -> impl IntoElement {
-    let border = Theme::global(cx).colors.border;
+    let theme = Theme::global(cx);
     let framed = tabs.is_some();
     div()
         .flex()
-        .gap_4()
-        .when(framed, |shell| shell.size_full().min_h(px(0.0)))
+        .gap_3()
+        .when(framed, |shell| shell.size_full().min_h(px(0.)))
         .when_some(tabs, |shell, tabs| {
             shell.child(
                 div()
                     .id("entity-settings-tabs")
-                    .overflow_y_scroll()
-                    .w(rems(12.0))
-                    .max_w(gpui::relative(0.36))
+                    .w(px(205.))
+                    .max_w(gpui::relative(0.34))
                     .flex_shrink_0()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
                     .overflow_x_hidden()
-                    .border_r_1()
-                    .border_color(border)
-                    .child(div().min_w(px(0.)).mr_3().child(tabs)),
+                    .p_3()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(theme.colors.border)
+                    .bg(theme.colors.sidebar)
+                    .child(tabs),
             )
         })
         .child(
@@ -131,7 +314,7 @@ pub(super) fn entity_settings(
                 .flex_1()
                 .min_w(px(0.0))
                 .when(framed, |pane| {
-                    pane.min_h(px(0.0)).overflow_y_scroll().pr_2()
+                    pane.min_h(px(0.0)).overflow_y_scroll().pr_2().pb_3()
                 })
                 .child(body),
         )
@@ -144,9 +327,28 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.modal.as_ref().map(|modal|&modal.content),Some(ModalContent::ThemeWorkshop)) && !matches!(&content,ModalContent::ThemeWorkshop) {
-            crate::appearance::themes::ThemeLibrary::end_preview(window,cx);
+        // Opening a child of Settings remembers where to return. Keep the
+        // origin through further nested modals, but never when explicitly
+        // opening another Settings screen from elsewhere in the app.
+        let return_to_settings = if matches!(&content, ModalContent::Settings(_)) {
+            None
+        } else {
+            self.modal.as_ref().and_then(|previous| match &previous.content {
+                ModalContent::Settings(tab) => Some(*tab),
+                _ => previous.return_to_settings,
+            })
+        };
+        if matches!(
+            self.modal.as_ref().map(|modal| &modal.content),
+            Some(ModalContent::ThemeWorkshop)
+        ) && !matches!(&content, ModalContent::ThemeWorkshop)
+        {
+            crate::appearance::themes::ThemeLibrary::end_preview(window, cx);
         }
+        self.dismiss_mini_profile_now(window, cx);
+        self.dismiss_account_popup_now(window, cx);
+        self.dismiss_folder_popup_now(window, cx);
+        self.presence_menu_open = false;
         self.dismiss_inbox_now(window, cx);
         self.close_context_menu(window, cx);
         self.search.quick_open = false;
@@ -167,6 +369,7 @@ impl Workspace {
             content,
             focus,
             restore_focus,
+            return_to_settings,
             sequence: self.modal_sequence,
             motion: Motion::new(
                 cx.global::<AppearancePreferences>().options.animate_modals,
@@ -213,7 +416,7 @@ impl Workspace {
         }
         let animated = cx.global::<AppearancePreferences>().options.animate_modals;
         let Some(duration) = modal.motion.close(animated) else {
-            self.dismiss_modal_now(window, cx);
+            self.finish_modal_close(window, cx);
             return;
         };
         let sequence = modal.sequence;
@@ -227,7 +430,7 @@ impl Workspace {
                     .as_ref()
                     .is_some_and(|modal| modal.sequence == sequence)
                 {
-                    view.dismiss_modal_now(window, cx);
+                    view.finish_modal_close(window, cx);
                 }
             });
         })
@@ -235,10 +438,22 @@ impl Workspace {
         cx.notify();
     }
 
+    fn finish_modal_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.modal.as_ref().and_then(|modal| modal.return_to_settings) {
+            // open_modal handles ending any temporary theme preview and keeps
+            // the original focus-restoration target for when Settings closes.
+            self.open_modal(ModalContent::Settings(tab), window, cx);
+        } else {
+            self.dismiss_modal_now(window, cx);
+        }
+    }
+
+    // A forced dismissal (logout, navigation to a search result, etc.) must
+    // NOT navigate back into Settings.
     pub(super) fn dismiss_modal_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(modal) = self.modal.take() {
-            if matches!(&modal.content,ModalContent::ThemeWorkshop) {
-                crate::appearance::themes::ThemeLibrary::end_preview(window,cx);
+            if matches!(&modal.content, ModalContent::ThemeWorkshop) {
+                crate::appearance::themes::ThemeLibrary::end_preview(window, cx);
             }
             self.discard_artwork_editor(window);
             self.profile_popover = None;
@@ -304,27 +519,26 @@ impl Workspace {
             return Some(self.artwork_body(editor, window, cx).into_any_element());
         }
         let body = match &modal.content {
-            ModalContent::ThemeWorkshop => self.theme_workshop_body(window,cx).into_any_element(),
+            ModalContent::ThemeWorkshop => self.theme_workshop_body(window, cx).into_any_element(),
             ModalContent::EmbedEditor => self
                 .embed_editor_body(window.viewport_size().width >= px(760.0), cx)
                 .into_any_element(),
-            ModalContent::ServerAction => {
-                self.server_action_body(cx).into_any_element()
-            }
+            ModalContent::ServerAction => self.server_action_body(cx).into_any_element(),
             ModalContent::Search => self.search_body(cx).into_any_element(),
-            ModalContent::Layout(dialog) => {
-                self.layout_editor_body(dialog, cx).into_any_element()
-            }
-            ModalContent::ServerSettings(settings) => self.server_settings_body(
-                settings,
-                window.viewport_size().width >= px(790.0),
-                cx,
-            ).into_any_element(),
+            ModalContent::Layout(dialog) => self.layout_editor_body(dialog, cx).into_any_element(),
+            ModalContent::ServerSettings(settings) => self
+                .server_settings_body(settings, window.viewport_size().width >= px(790.0), cx)
+                .into_any_element(),
             ModalContent::Settings(tab) => self.settings_body(*tab, cx).into_any_element(),
             ModalContent::DeleteMessage(_) => self.delete_message_body(cx).into_any_element(),
-            ModalContent::Profile { card, own, user_id, scope } => {
-                self.profile_body(card, *own, user_id, scope, cx).into_any_element()
-            }
+            ModalContent::Profile {
+                card,
+                own,
+                user_id,
+                scope,
+            } => self
+                .profile_body(card, *own, user_id, scope, cx)
+                .into_any_element(),
         };
         Some(body)
     }
@@ -349,31 +563,34 @@ impl Workspace {
         // Dimensions stay constant throughout the animation. Resizing the rem
         // base on every frame reflows all controls and text inside settings.
         let (title, width, height) = if self.artwork.is_some() {
-            (tr("Редактор изображения", "Image editor"), 500.0, 510.0)
+            (tr("settings.image_editor"), 500.0, 510.0)
         } else {
             match &modal.content {
-                ModalContent::ThemeWorkshop => (tr("Мастерская тем", "Theme workshop"), 1040.0, 730.0),
+                ModalContent::ThemeWorkshop => (tr("settings.theme_workshop"), 1040.0, 730.0),
                 ModalContent::EmbedEditor => ("Embed", 940.0, 680.0),
-                ModalContent::Search => (tr("Расширенный поиск", "Advanced search"), 940.0, 690.0),
+                ModalContent::Search => (tr("common.advanced_search"), 940.0, 690.0),
                 ModalContent::ServerAction => {
                     let action = self.server_action?;
                     (action.title(), 420.0, 245.0)
                 }
                 ModalContent::Layout(dialog) => (
                     dialog.action.title(),
-                    if dialog.channel_settings() { 880.0 } else { 520.0 },
+                    if dialog.channel_settings() {
+                        880.0
+                    } else {
+                        520.0
+                    },
                     dialog.window_height(),
                 ),
-                ModalContent::ServerSettings(_) => {
-                    (tr("Настройки сервера", "Server settings"), 1010.0, 700.0)
-                }
-                ModalContent::Settings(_) => (tr("Настройки", "Settings"), 750.0, 520.0),
-                ModalContent::DeleteMessage(_) => {
-                    (tr("Удалить сообщение?", "Delete message?"), 420.0, 145.0)
-                }
+                ModalContent::ServerSettings(_) => (tr("common.server_settings"), 1010.0, 700.0),
+                ModalContent::Settings(_) => (tr("common.settings"), 870.0, 630.0),
+                ModalContent::DeleteMessage(_) => (tr("settings.delete_message"), 420.0, 145.0),
                 ModalContent::Profile { own, .. } => (
-                    if *own { tr("Мой профиль", "My profile") }
-                    else { tr("Профиль", "Profile") },
+                    if *own {
+                        tr("settings.my_profile")
+                    } else {
+                        tr("common.profile")
+                    },
                     700.0,
                     660.0,
                 ),
@@ -518,8 +735,7 @@ impl Workspace {
                             .px_4()
                             .py_3()
                             .map(|mut header| {
-                                header.style().border_widths.bottom =
-                                    Some(rems(1.0 / 16.0).into());
+                                header.style().border_widths.bottom = Some(rems(1.0 / 16.0).into());
                                 header
                             })
                             .border_color(colors.border)
@@ -534,8 +750,17 @@ impl Workspace {
                                 header.child(
                                     Button::new("modal-close")
                                         .ghost()
-                                        .child(Icon::new(IconName::Close).size(rems(1.0)))
-                                        .tooltip(tr("Закрыть", "Close"))
+                                        .when(modal.return_to_settings.is_some(), |button| {
+                                            button.child(div().text_lg().child("←"))
+                                        })
+                                        .when(modal.return_to_settings.is_none(), |button| {
+                                            button.child(Icon::new(IconName::Close).size(rems(1.0)))
+                                        })
+                                        .tooltip(if modal.return_to_settings.is_some() {
+                                            tr("common.back")
+                                        } else {
+                                            tr("common.close")
+                                        })
                                         .on_click(cx.listener(|view, _, window, cx| {
                                             view.close_modal(window, cx);
                                         })),
@@ -582,7 +807,7 @@ impl Workspace {
         let label = self
             .server_action
             .map(|action| action.confirmation())
-            .unwrap_or(tr("Подтвердить", "Confirm"));
+            .unwrap_or(tr("settings.confirm"));
         div()
             .flex()
             .flex_col()
@@ -601,7 +826,7 @@ impl Workspace {
                     .gap_2()
                     .child(
                         Button::new("server-cancel")
-                            .label(tr("Отмена", "Cancel"))
+                            .label(tr("common.cancel"))
                             .disabled(pending)
                             .on_click(
                                 cx.listener(|view, _, window, cx| view.close_modal(window, cx)),
@@ -611,7 +836,7 @@ impl Workspace {
                         Button::new("server-confirm")
                             .primary()
                             .label(if pending {
-                                tr("Выполняется…", "Working…")
+                                tr("settings.working")
                             } else {
                                 label
                             })
@@ -631,131 +856,138 @@ impl Workspace {
 
     fn settings_body(&self, selected: SettingsTab, cx: &mut Context<Self>) -> AnyElement {
         let colors = Theme::global(cx).colors;
+        let busy = self.profile_busy();
         let tabs = div()
             .flex()
             .flex_col()
-            .gap_1()
-            .children(SettingsTab::ALL.map(|tab| {
-                settings_nav_button(tab.label())
-                    .selected(tab == selected)
-                    .disabled(self.profile_busy())
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if let Some(OpenModal {
-                            content: ModalContent::Settings(selected),
-                            ..
-                        }) = &mut view.modal
-                        {
-                            *selected = tab;
-                            if tab == SettingsTab::Notifications {
-                                view.notifications.selected = None;
-                                if !view.notifications.loaded { view.load_notifications(cx); }
-                            }
-                            if tab == SettingsTab::Security {
-                                view.load_security_sessions(true, window, cx);
-                            }
-                            cx.notify();
-                        }
-                    }))
-            }));
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(settings_nav_heading(tr("settings.category_preferences"), cx))
+                    .children(
+                        SettingsTab::ALL[..3]
+                            .iter()
+                            .copied()
+                            .map(|tab| user_settings_nav_button(tab, selected, busy, cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(settings_nav_heading(tr("settings.category_account"), cx))
+                    .children(
+                        SettingsTab::ALL[3..]
+                            .iter()
+                            .copied()
+                            .map(|tab| user_settings_nav_button(tab, selected, busy, cx)),
+                    ),
+            );
 
         let preferences = cx.global::<AppearancePreferences>();
         let options = preferences.options;
         let save_error = preferences.save_error;
-        let content = div().flex().flex_col().gap_4().child(
-            div()
-                .text_xl()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(selected.label()),
-        );
+        let content = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(settings_page_intro(selected.label(), selected.description(), cx));
         let content = match selected {
             SettingsTab::Appearance => content
-                .child(settings_section(
-                    tr("Язык", "Language"),
-                    colors.muted_foreground,
-                ))
-                .child(super::controls::segmented_control(
-                    "settings-language",
-                    crate::locale::Language::ALL
-                        .map(|language| (language.label(), options.language == language)),
-                    cx,
-                    |index, button| {
-                        let language = crate::locale::Language::ALL[index];
-                        button.on_click(cx.listener(move |view, _, window, cx| {
-                            language.activate();
-                            AppearancePreferences::set_options(cx, |options| {
-                                options.language = language
-                            });
-                            for (input, label) in [
-                                (&view.email, tr("Электронная почта", "Email")),
-                                (&view.password, tr("Пароль", "Password")),
-                                (&view.draft, tr("Написать сообщение", "Write a message")),
-                            ] {
-                                input.update(cx, |input, cx| {
-                                    input.set_placeholder(label, window, cx)
-                                });
-                            }
-                            view.home.update_language(window, cx);
-                            cx.notify();
-                        }))
-                    },
-                ))
-                .child(controls_workshop_entry(self,cx))
-                .child(settings_section(
-                    tr("Тема клиента", "App theme"),
-                    colors.muted_foreground,
-                ))
-                .child(super::controls::segmented_control(
-                    "settings-theme",
-                    ThemeChoice::ALL.map(|choice| (choice.label(), choice == preferences.choice)),
-                    cx,
-                    |index, button| {
-                        let choice = ThemeChoice::ALL[index];
-                        button.on_click(cx.listener(move |_, _, window, cx| {
-                            AppearancePreferences::set(choice, window, cx);
-                            cx.notify();
-                        }))
-                    },
-                ))
                 .child(
-                    settings_toggle(
-                        "modal-motion",
-                        tr("Анимации интерфейса", "Interface animations"),
-                        options.animate_modals,
+                    settings_card(
+                        tr("common.language"),
+                        tr("settings.language_hint"),
                         cx,
                     )
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        AppearancePreferences::set_options(cx, |updated| {
-                            updated.animate_modals = !options.animate_modals
-                        });
-                        cx.notify();
-                    })),
-                ),
-            SettingsTab::Chat => content
-                .child(settings_section(
-                    tr("Ввод", "Input"),
-                    colors.muted_foreground,
-                ))
-                .child(
-                    settings_toggle(
-                        "enter-sends",
-                        tr("Отправлять по Enter", "Send on Enter"),
-                        options.enter_sends,
+                    .child(super::controls::segmented_control(
+                        "settings-language",
+                        crate::locale::Language::ALL
+                            .iter()
+                            .copied()
+                            .map(|language| (language.label(), options.language == language)),
                         cx,
-                    )
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        AppearancePreferences::set_options(cx, |updated| {
-                            updated.enter_sends = !options.enter_sends
-                        });
-                        cx.notify();
-                    })),
+                        |index, button| {
+                            let language = crate::locale::Language::ALL[index];
+                            button.on_click(cx.listener(move |view, _, window, cx| {
+                                view.change_language(language, window, cx);
+                            }))
+                        },
+                    )),
                 )
-                .child(div().text_sm().text_color(colors.muted_foreground).child(
-                    if options.enter_sends {
-                        tr("Shift+Enter — новая строка", "Shift+Enter for a new line")
-                    } else {
-                        tr("Ctrl+Enter — отправить", "Ctrl+Enter to send")
-                    },
-                )),
+                .child(
+                    settings_card(
+                        tr("settings.app_theme"),
+                        tr("settings.theme_hint"),
+                        cx,
+                    )
+                    .child(super::controls::segmented_control(
+                        "settings-theme",
+                        ThemeChoice::ALL.map(|choice| (choice.label(), choice == preferences.choice)),
+                        cx,
+                        |index, button| {
+                            let choice = ThemeChoice::ALL[index];
+                            button.on_click(cx.listener(move |_, _, window, cx| {
+                                AppearancePreferences::set(choice, window, cx);
+                                cx.notify();
+                            }))
+                        },
+                    ))
+                    .child(controls_workshop_entry(self, cx)),
+                )
+                .child(
+                    settings_card(
+                        tr("settings.interface_section"),
+                        tr("settings.motion_hint"),
+                        cx,
+                    )
+                    .child(
+                        settings_toggle(
+                            "modal-motion",
+                            tr("settings.interface_animations"),
+                            options.animate_modals,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            AppearancePreferences::set_options(cx, |updated| {
+                                updated.animate_modals = !options.animate_modals
+                            });
+                            cx.notify();
+                        })),
+                    ),
+                ),
+            SettingsTab::Chat => content.child(
+                settings_card(tr("settings.input"), tr("settings.input_hint"), cx)
+                    .child(
+                        settings_toggle(
+                            "enter-sends",
+                            tr("settings.send_on_enter"),
+                            options.enter_sends,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            AppearancePreferences::set_options(cx, |updated| {
+                                updated.enter_sends = !options.enter_sends
+                            });
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(colors.muted_foreground)
+                            .child(if options.enter_sends {
+                                tr("settings.shift_enter_for_a_new_line")
+                            } else {
+                                tr("settings.ctrl_enter_to_send")
+                            }),
+                    ),
+            ),
             SettingsTab::Notifications => content.child(self.notifications_body(cx)),
             SettingsTab::Security => content.child(self.security_body(cx)),
             SettingsTab::Account => {
@@ -764,56 +996,58 @@ impl Workspace {
                 };
                 let user_id = session.user.id.clone();
                 content
-                    .child(settings_section(
-                        tr("Текущий аккаунт", "Current account"),
-                        colors.muted_foreground,
-                    ))
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(session.user.label().to_owned()),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(colors.muted_foreground)
-                                    .child(format!("@{}", session.user.username)),
-                            ),
+                        settings_card(
+                            tr("settings.current_account"),
+                            tr("settings.account_hint"),
+                            cx,
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(session.user.label().to_owned()),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(colors.muted_foreground)
+                                        .child(format!("@{}", session.user.username)),
+                                ),
+                        )
+                        .child(
+                            Button::new("account-profile")
+                                .label(tr("settings.open_profile"))
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.show_global_profile(user_id.clone(), window, cx);
+                                })),
+                        ),
                     )
-                    .children(self.security.logout_error.as_ref().map(|error| {
-                        div()
-                            .text_sm()
-                            .text_color(colors.danger)
-                            .child(error.clone())
-                    }))
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                Button::new("account-profile")
-                                    .label(tr("Открыть профиль", "Open profile"))
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.show_global_profile(user_id.clone(), window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("account-logout")
-                                    .danger()
-                                    .label(tr("Выйти из аккаунта", "Sign out"))
-                                    .disabled(self.security.logout_pending)
-                                    .on_click(
-                                        cx.listener(|view, _, window, cx| {
-                                            view.sign_out(window, cx)
-                                        }),
-                                    ),
-                            ),
+                        settings_card(
+                            tr("settings.current_session"),
+                            tr("settings.sign_out_hint"),
+                            cx,
+                        )
+                        .children(self.security.logout_error.as_ref().map(|error| {
+                            div()
+                                .text_sm()
+                                .text_color(colors.danger)
+                                .child(error.clone())
+                        }))
+                        .child(
+                            Button::new("account-logout")
+                                .danger()
+                                .label(tr("settings.sign_out"))
+                                .disabled(self.security.logout_pending)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.sign_out(window, cx)
+                                })),
+                        ),
                     )
             }
         };
@@ -822,10 +1056,12 @@ impl Workspace {
             Some(tabs),
             motion::reveal(
                 content.when(save_error, |body| {
-                    body.child(div().text_sm().text_color(colors.danger).child(tr(
-                        "Не удалось сохранить настройки.",
-                        "Could not save settings.",
-                    )))
+                    body.child(
+                        div()
+                            .text_sm()
+                            .text_color(colors.danger)
+                            .child(tr("settings.could_not_save_settings")),
+                    )
                 }),
                 ("settings-tab", selected as usize),
                 options.animate_modals,
@@ -868,7 +1104,7 @@ impl Workspace {
                                     div().absolute().top_2().right_2().child(
                                         super::controls::icon_action(
                                             "choose-profile-banner",
-                                            tr("Изменить баннер", "Change banner"),
+                                            tr("common.change_banner"),
                                             crate::server_icons::IMAGE,
                                         )
                                         .bg(colors.background)
@@ -888,7 +1124,7 @@ impl Workspace {
                                     div().absolute().left(px(72.)).top(px(132.)).child(
                                         super::controls::icon_action(
                                             "choose-avatar",
-                                            tr("Изменить аватар", "Change avatar"),
+                                            tr("settings.change_avatar"),
                                             crate::server_icons::IMAGE,
                                         )
                                         .bg(colors.background)
@@ -933,7 +1169,7 @@ impl Workspace {
                                         row.child(
                                             super::controls::icon_action(
                                                 "open-profile-editor",
-                                                tr("Изменить профиль", "Edit profile"),
+                                                tr("common.edit_profile"),
                                                 crate::server_icons::EDIT,
                                             )
                                             .on_click(
@@ -947,7 +1183,7 @@ impl Workspace {
                                         row.child(
                                             super::controls::icon_action(
                                                 "profile-message",
-                                                tr("Написать", "Message"),
+                                                tr("common.message"),
                                                 crate::server_icons::CHAT,
                                             )
                                             .disabled(self.social_busy())
@@ -965,7 +1201,7 @@ impl Workspace {
                                     .child(
                                         super::controls::icon_action(
                                             "profile-more",
-                                            tr("Ещё", "More"),
+                                            tr("settings.more"),
                                             crate::server_icons::MORE,
                                         )
                                         .disabled(editing)
@@ -1031,6 +1267,22 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let server = self
+            .server
+            .as_ref()
+            .map(|server| (server.id.clone(), server.name.clone()));
+        let selected = server.is_some() && !force_global;
+        self.show_profile_context(user_id, server, selected, window, cx);
+    }
+
+    pub(super) fn show_profile_context(
+        &mut self,
+        user_id: String,
+        server: Option<(String, String)>,
+        selected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.server_action_pending
             || self.delete_pending
             || self.server_settings_pending()
@@ -1064,17 +1316,11 @@ impl Workspace {
                 card
             }
         };
-        let generation = card.update(cx, |card, cx| {
+        card.update(cx, |card, cx| {
             card.name_override = None;
-            card.generation += 1;
+            card.compact_user = None;
             cx.notify();
-            card.generation
         });
-        let server = self
-            .server
-            .as_ref()
-            .filter(|_| !force_global)
-            .map(|server| (server.id.clone(), server.name.clone()));
         self.open_modal(
             ModalContent::Profile {
                 card: card.clone(),
@@ -1086,9 +1332,23 @@ impl Workspace {
             cx,
         );
 
-        if !force_global && self.server.is_some() {
+        if selected {
             self.select_profile_scope(true, cx);
         }
+        self.refresh_profile_card(user_id, card, session, cx);
+    }
+
+    pub(super) fn refresh_profile_card(
+        &mut self,
+        user_id: String,
+        card: Entity<ProfileCard>,
+        session: postline_core::Session,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = card.update(cx, |card, _| {
+            card.generation += 1;
+            card.generation
+        });
         let api = self.api.clone();
         let request = self
             .runtime
@@ -1102,7 +1362,11 @@ impl Workspace {
                 Err(error) => Err(error.to_string()),
             };
             let requests = view.update(cx, |view, cx| {
-                if revision != view.account_revision {
+                if revision != view.account_revision
+                    || card
+                        .upgrade()
+                        .is_none_or(|card| card.read(cx).generation != generation)
+                {
                     return None;
                 }
                 if result.is_err() {
@@ -1169,6 +1433,7 @@ pub(super) struct ProfileCard {
     pub(super) result: Option<Result<Profile, String>>,
     pub(super) name_override: Option<String>,
     pub(super) generation: usize,
+    pub(super) compact_user: Option<String>,
     avatar: Option<Arc<RenderImage>>,
     banner: Option<Arc<RenderImage>>,
 }
@@ -1197,6 +1462,7 @@ impl ProfileCard {
             banner: None,
             name_override: None,
             generation: 0,
+            compact_user: None,
         }
     }
 
@@ -1221,10 +1487,28 @@ impl ProfileCard {
     }
 }
 
+pub(super) struct OpenFullProfile;
+impl gpui::EventEmitter<OpenFullProfile> for ProfileCard {}
+
 impl Render for ProfileCard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let theme = Theme::global(cx);
         let colors = theme.colors;
+        let identity_padding = if self.compact_user.is_some() {
+            crate::ui::popup::Style::get(crate::ui::popup::Kind::Popover, cx).padding
+        } else {
+            px(16.)
+        };
+        let identity_background = if self.compact_user.is_some() {
+            crate::ui::popup::Style::get(crate::ui::popup::Kind::Popover, cx).background
+        } else {
+            colors.background
+        };
+        let banner_radius = if self.compact_user.is_some() {
+            crate::ui::popup::Style::get(crate::ui::popup::Kind::Popover, cx).radius
+        } else {
+            theme.radius
+        };
         let profile = self.result.as_ref().and_then(|result| result.as_ref().ok());
         let name = profile.map_or(self.name.as_str(), |profile| {
             profile.global_name.as_deref().unwrap_or(&profile.username)
@@ -1244,11 +1528,7 @@ impl Render for ProfileCard {
         let portrait = match &self.avatar {
             Some(image) => img(image.clone())
                 .size_full()
-                .rounded(if super::people::rounded_portraits(cx) {
-                    px(48.)
-                } else {
-                    px(0.)
-                })
+                .rounded(super::people::portrait_radius(px(88.), cx))
                 .object_fit(ObjectFit::Cover)
                 .into_any_element(),
             None => div()
@@ -1274,13 +1554,13 @@ impl Render for ProfileCard {
                     .child(
                         div()
                             .h(px(super::profiles::PROFILE_BANNER_HEIGHT))
-                            .rounded(Theme::global(cx).radius)
+                            .rounded(banner_radius)
                             .overflow_hidden()
                             .bg(accent)
                             .children(self.banner.iter().map(|image| {
                                 img(image.clone())
                                     .size_full()
-                                    .rounded(Theme::global(cx).radius)
+                                    .rounded(banner_radius)
                                     .object_fit(ObjectFit::Cover)
                             })),
                     )
@@ -1289,18 +1569,37 @@ impl Render for ProfileCard {
                             .absolute()
                             .left_3()
                             .bottom_0()
+                            .id("profile-avatar")
                             .size(px(96.))
-                            .rounded(if super::people::rounded_portraits(cx) {
-                                px(48.)
-                            } else {
-                                px(0.)
+                            .when(self.compact_user.is_some(), |avatar| {
+                                avatar
+                                    .cursor_pointer()
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .on_key_down(cx.listener(
+                                        |_, event: &gpui::KeyDownEvent, _, cx| {
+                                            if matches!(
+                                                event.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
+                                                cx.emit(OpenFullProfile);
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenFullProfile)))
                             })
+                            .rounded(super::people::portrait_radius(px(96.), cx))
                             .p_1()
-                            .bg(colors.background)
+                            .bg(identity_background)
                             .child(portrait)
                             .children(profile.map(|profile| {
                                 let status = profile.status.as_deref().unwrap_or(
-                                    if profile.online == Some(true) { "online" } else { "offline" }
+                                    if profile.online == Some(true) {
+                                        "online"
+                                    } else {
+                                        "offline"
+                                    },
                                 );
                                 let label = super::people::presence_label(status);
                                 super::people::presence_indicator(status, px(20.), cx)
@@ -1310,7 +1609,7 @@ impl Render for ProfileCard {
                                     .bottom(px(8.))
                                     .tooltip(move |window, cx| {
                                         gpui_component::tooltip::Tooltip::new(label)
-                                        .build(window, cx)
+                                            .build(window, cx)
                                     })
                             })),
                     ),
@@ -1319,10 +1618,28 @@ impl Render for ProfileCard {
                 div()
                     .flex()
                     .flex_col()
-                    .px_4()
+                    .px(identity_padding)
                     .gap_1()
                     .child(
                         div()
+                            .id("profile-name")
+                            .when(self.compact_user.is_some(), |name| {
+                                name.cursor_pointer()
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .on_key_down(cx.listener(
+                                        |_, event: &gpui::KeyDownEvent, _, cx| {
+                                            if matches!(
+                                                event.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
+                                                cx.emit(OpenFullProfile);
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenFullProfile)))
+                            })
                             .text_xl()
                             .truncate()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1351,7 +1668,7 @@ impl Render for ProfileCard {
                                             button
                                         })
                                         .child(div().min_w(px(0.)).truncate().child(tag.clone()))
-                                        .tooltip(tr("Копировать тег", "Copy tag"))
+                                        .tooltip(tr("common.copy_tag"))
                                         .on_click(move |_, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 tag.clone(),
@@ -1367,23 +1684,26 @@ impl Render for ProfileCard {
                     div()
                         .text_sm()
                         .text_color(colors.muted_foreground)
-                        .child(tr("Загрузка…", "Loading…")),
+                        .child(tr("common.loading")),
                 ),
-                Some(Err(_)) => Some(div().text_sm().text_color(colors.danger).child(tr(
-                    "Не удалось загрузить профиль.",
-                    "Could not load the profile.",
-                ))),
+                Some(Err(_)) => Some(
+                    div()
+                        .text_sm()
+                        .text_color(colors.danger)
+                        .child(tr("settings.could_not_load_the_profile")),
+                ),
                 Some(Ok(_)) => None,
             })
     }
 }
 
-fn settings_toggle(id: &'static str, label: &'static str, checked: bool, cx: &App) -> Button {
+fn settings_toggle(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    cx: &App,
+) -> crate::ui::controls::Button {
     super::controls::switch_row(id, label, checked, cx)
-}
-
-fn settings_section(title: &'static str, color: gpui::Hsla) -> impl IntoElement {
-    div().text_sm().text_color(color).child(title)
 }
 
 struct ModalScene {
@@ -1399,14 +1719,28 @@ impl IntoElement for ModalScene {
     fn into_element(self) -> Self::Element {
         // The background and the panel fade independently, with fixed layout.
         // No per-frame rem resizing, text relayout or changing hit-box sizes.
-        self.layer.child(self.scrim.opacity(self.progress)).child(self.panel)
+        self.layer
+            .child(self.scrim.opacity(self.progress))
+            .child(self.panel)
     }
 }
 
-fn controls_workshop_entry(_view:&Workspace,cx:&Context<Workspace>)->impl IntoElement {
-    let name=cx.global::<crate::appearance::themes::ThemeLibrary>().active().name;
-    div().flex().flex_col().gap_2()
-        .child(div().text_sm().child(format!("{}: {name}",tr("Оформление","Theme"))))
-        .child(super::controls::labelled_action("open-theme-workshop",tr("Мастерская тем","Theme workshop"))
-            .on_click(cx.listener(|view,_,window,cx|view.show_theme_workshop(window,cx))))
+fn controls_workshop_entry(_view: &Workspace, cx: &Context<Workspace>) -> impl IntoElement {
+    let name = cx
+        .global::<crate::appearance::themes::ThemeLibrary>()
+        .active()
+        .name;
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .text_sm()
+                .child(format!("{}: {name}", tr("settings.theme"))),
+        )
+        .child(
+            super::controls::labelled_action("open-theme-workshop", tr("settings.theme_workshop"))
+                .on_click(cx.listener(|view, _, window, cx| view.show_theme_workshop(window, cx))),
+        )
 }

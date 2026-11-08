@@ -1,5 +1,5 @@
-pub(crate) mod themes;
 mod color;
+pub(crate) mod themes;
 pub(crate) use color::Hsv;
 mod presence;
 pub(crate) use presence::{presence_style, ThemeOverrides};
@@ -14,8 +14,8 @@ use std::{
 };
 
 use gpui::{App, Global, Window};
-use serde::{Serialize, Deserialize};
 use gpui_component::{Theme, ThemeConfig, ThemeMode};
+use serde::{Deserialize, Serialize};
 
 pub const PRODUCT_NAME: &str = "Postline";
 const ACCENT_LIGHT: &str = "#5f5157";
@@ -34,9 +34,9 @@ impl ThemeChoice {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::System => tr("Системная", "System"),
-            Self::Light => tr("Светлая", "Light"),
-            Self::Dark => tr("Тёмная", "Dark"),
+            Self::System => tr("themes.system"),
+            Self::Light => tr("themes.light"),
+            Self::Dark => tr("themes.dark"),
         }
     }
 
@@ -141,7 +141,7 @@ impl PanelWidths {
 impl Default for ClientOptions {
     fn default() -> Self {
         Self {
-            language: Language::Russian,
+            language: Language::DEFAULT,
             animate_modals: true,
             enter_sends: true,
             panels: PanelWidths::default(),
@@ -155,20 +155,38 @@ impl ClientOptions {
         let mut options = Self::default();
         for line in lines {
             match line.trim() {
-                "language=en" => options.language = Language::English,
                 "animate_modals=false" => options.animate_modals = false,
                 "enter_sends=false" => options.enter_sends = false,
                 line => {
                     let Some((key, value)) = line.split_once('=') else {
                         continue;
                     };
-                    match (key,value) {
-                        ("navigation_side","right")=>{options.positions.navigation=themes::Side::Right;continue;},
-                        ("members_side","left")=>{options.positions.members=themes::Side::Left;continue;},
-                        ("friends_side","right")=>{options.positions.friends=themes::Side::Right;continue;},
-                        ("members_visible","true")=>{options.positions.members_visible=Some(true);continue;},
-                        ("members_visible","false")=>{options.positions.members_visible=Some(false);continue;},
-                        _=>{},
+                    if key == "language" {
+                        options.language = Language::from_tag(value).unwrap_or_default();
+                        continue;
+                    }
+                    match (key, value) {
+                        ("navigation_side", "right") => {
+                            options.positions.navigation = themes::Side::Right;
+                            continue;
+                        }
+                        ("members_side", "left") => {
+                            options.positions.members = themes::Side::Left;
+                            continue;
+                        }
+                        ("friends_side", "right") => {
+                            options.positions.friends = themes::Side::Right;
+                            continue;
+                        }
+                        ("members_visible", "true") => {
+                            options.positions.members_visible = Some(true);
+                            continue;
+                        }
+                        ("members_visible", "false") => {
+                            options.positions.members_visible = Some(false);
+                            continue;
+                        }
+                        _ => {}
                     }
                     let Some(panel) = Panel::ALL.into_iter().find(|panel| panel.key() == key)
                     else {
@@ -221,10 +239,42 @@ fn save_preferences(path: &Path, choice: ThemeChoice, options: ClientOptions) ->
     for panel in Panel::ALL {
         writeln!(pending, "{}={}", panel.key(), options.panels.get(panel))?;
     }
-    writeln!(pending, "navigation_side={}", if options.positions.navigation==themes::Side::Left {"left"}else{"right"})?;
-    writeln!(pending, "members_side={}", if options.positions.members==themes::Side::Left {"left"}else{"right"})?;
-    writeln!(pending, "friends_side={}", if options.positions.friends==themes::Side::Left {"left"}else{"right"})?;
-    writeln!(pending, "members_visible={}", options.positions.members_visible.map(|visible|visible.to_string()).unwrap_or_else(||"auto".into()))?;
+    writeln!(
+        pending,
+        "navigation_side={}",
+        if options.positions.navigation == themes::Side::Left {
+            "left"
+        } else {
+            "right"
+        }
+    )?;
+    writeln!(
+        pending,
+        "members_side={}",
+        if options.positions.members == themes::Side::Left {
+            "left"
+        } else {
+            "right"
+        }
+    )?;
+    writeln!(
+        pending,
+        "friends_side={}",
+        if options.positions.friends == themes::Side::Left {
+            "left"
+        } else {
+            "right"
+        }
+    )?;
+    writeln!(
+        pending,
+        "members_visible={}",
+        options
+            .positions
+            .members_visible
+            .map(|visible| visible.to_string())
+            .unwrap_or_else(|| "auto".into())
+    )?;
     pending
         .persist(path)
         .map(|_| ())
@@ -232,11 +282,14 @@ fn save_preferences(path: &Path, choice: ThemeChoice, options: ClientOptions) ->
 }
 
 pub(crate) fn apply_window_theme(window: &mut Window, cx: &mut App) {
-    let mode = cx.try_global::<themes::ThemeLibrary>().and_then(|library|library.preview_mode).unwrap_or_else(|| match cx.global::<AppearancePreferences>().choice {
-        ThemeChoice::System => window.appearance().into(),
-        ThemeChoice::Light => ThemeMode::Light,
-        ThemeChoice::Dark => ThemeMode::Dark,
-    });
+    let mode = cx
+        .try_global::<themes::ThemeLibrary>()
+        .and_then(|library| library.preview_mode)
+        .unwrap_or_else(|| match cx.global::<AppearancePreferences>().choice {
+            ThemeChoice::System => window.appearance().into(),
+            ThemeChoice::Light => ThemeMode::Light,
+            ThemeChoice::Dark => ThemeMode::Dark,
+        });
     Theme::change(mode, Some(window), cx);
 }
 
@@ -249,6 +302,14 @@ struct PaperPalette {
     highlight: &'static str,
     selection: &'static str,
     focus: &'static str,
+}
+
+pub(crate) fn activate_saved_language() {
+    let saved = dirs::config_dir()
+        .and_then(|dir| fs::read_to_string(dir.join("Postline").join("appearance")).ok())
+        .unwrap_or_default();
+    let options = ClientOptions::parse(saved.trim().lines().skip(1));
+    crate::locale::activate_language(options.language);
 }
 
 pub fn install_paper_a3(cx: &mut App) {
@@ -294,7 +355,7 @@ pub fn install_paper_a3(cx: &mut App) {
     let mut lines = saved.trim().lines();
     let choice = lines.next().map(ThemeChoice::parse).unwrap_or_default();
     let options = ClientOptions::parse(lines);
-    options.language.activate();
+    crate::locale::activate_language(options.language);
     cx.set_global(AppearancePreferences {
         choice,
         options,
@@ -364,10 +425,10 @@ mod tests {
             ..Default::default()
         };
         options.panels.set(Panel::Friends, 750.0);
-        options.positions.navigation=super::themes::Side::Right;
-        options.positions.members=super::themes::Side::Left;
-        options.positions.friends=super::themes::Side::Right;
-        options.positions.members_visible=Some(false);
+        options.positions.navigation = super::themes::Side::Right;
+        options.positions.members = super::themes::Side::Left;
+        options.positions.friends = super::themes::Side::Right;
+        options.positions.members_visible = Some(false);
         save_preferences(&path, ThemeChoice::Dark, options).unwrap();
         let saved = fs::read_to_string(path).unwrap();
         let mut lines = saved.lines();
@@ -375,5 +436,35 @@ mod tests {
         assert!(ClientOptions::parse(lines) == options);
         assert!(ClientOptions::parse("light".lines().skip(1)) == ClientOptions::default());
         assert!(ThemeChoice::parse("unknown") == ThemeChoice::System);
+    }
+    #[test]
+    fn locale_preferences_preserve_tags_and_recover_unknown_catalogs() {
+        use crate::locale::Language;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("appearance");
+        for language in Language::ALL {
+            let options = ClientOptions {
+                language: *language,
+                ..Default::default()
+            };
+            save_preferences(&path, ThemeChoice::System, options).unwrap();
+            let saved = fs::read_to_string(&path).unwrap();
+            assert_eq!(
+                ClientOptions::parse(saved.lines().skip(1)).language,
+                *language
+            );
+        }
+        assert_eq!(
+            ClientOptions::parse(["language=ru"].into_iter()).language,
+            Language::from_tag("ru").unwrap()
+        );
+        assert_eq!(
+            ClientOptions::parse(["language=en"].into_iter()).language,
+            Language::from_tag("en").unwrap()
+        );
+        assert_eq!(
+            ClientOptions::parse(["language=missing"].into_iter()).language,
+            Language::DEFAULT
+        );
     }
 }

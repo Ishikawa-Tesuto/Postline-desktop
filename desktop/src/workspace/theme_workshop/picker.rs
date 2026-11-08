@@ -19,7 +19,7 @@ impl Workspace {
         let Some((editor, index)) = state.editors.get(&state.selected).zip(state.picker) else {
             return div().into_any_element();
         };
-        let raw = editor.colors[state.dark as usize][index].read(cx).value();
+        let raw = editor.color_input(state.dark, index).read(cx).value();
         let color = themes::parse_hex(raw.trim()).unwrap_or_else(|| rgb(0x9c859b).into());
         let hsv = Hsv::from_rgb(Rgba::from(color), state.hue);
         let hue = |h| Hsv { h, s: 1., v: 1. }.rgb();
@@ -35,11 +35,11 @@ impl Workspace {
             .border_1()
             .border_color(colors.border)
             .bg(colors.sidebar)
-            .child(
-                div()
-                    .text_sm()
-                    .child(tr(COLOR_KEYS[index].1, COLOR_KEYS[index].2)),
-            )
+            .child(div().text_sm().child(if index < COLOR_KEYS.len() {
+                tr(COLOR_KEYS[index].1).to_owned()
+            } else {
+                super::component_color_label(index - COLOR_KEYS.len())
+            }))
             .child(
                 self.workshop_color_surface(false, hsv, cx)
                     .bg(linear_gradient(
@@ -152,7 +152,7 @@ impl Workspace {
         );
         let state = &self.theme_workshop;
         if let Some((editor, index)) = state.editors.get(&state.selected).zip(state.picker) {
-            let input = editor.colors[state.dark as usize][index].clone();
+            let input = editor.color_input(state.dark, index).clone();
             input.update(cx, |input, cx| input.set_value(hex, window, cx));
         }
         self.queue_theme_preview(cx);

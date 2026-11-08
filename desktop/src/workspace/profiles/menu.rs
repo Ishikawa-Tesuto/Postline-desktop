@@ -1,8 +1,11 @@
 use super::*;
 use crate::appearance::AppearancePreferences;
+use crate::ui::controls::Button;
+use crate::ui::popup::{Kind, Style};
 use crate::workspace::motion::Motion;
-use gpui::{actions, anchored, point, AnyElement, App, FocusHandle, KeyBinding, Pixels, Point};
-use gpui_component::{button::{Button, ButtonVariants}, Selectable};
+use gpui::{actions, AnyElement, App, FocusHandle, KeyBinding, Pixels, Point};
+use gpui_component::input::Input;
+use gpui_component::{button::ButtonVariants, Selectable};
 
 const CONTEXT: &str = "PostlineProfileMenu";
 actions!(
@@ -56,7 +59,7 @@ impl Workspace {
             return;
         }
         let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Найти роль", "Search roles")));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("profiles.search_roles")));
         cx.subscribe(
             &search,
             |view, _, event: &gpui_component::input::InputEvent, cx| {
@@ -81,11 +84,7 @@ impl Workspace {
             search,
             cursor: 0,
             scroll: gpui::ScrollHandle::new(),
-            motion: Motion::new(
-                cx.global::<AppearancePreferences>().options.animate_modals,
-                120,
-                100,
-            ),
+            motion: Style::get(Kind::Menu, cx).motion(cx),
         });
         if roles {
             let view = cx.weak_entity();
@@ -211,15 +210,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let menu = self.profile_popover.as_ref()?;
-        let Some(ModalContent::Profile { scope, .. }) =
-            self.modal.as_ref().map(|m| &m.content)
+        let Some(ModalContent::Profile { scope, .. }) = self.modal.as_ref().map(|m| &m.content)
         else {
             return None;
         };
         let colors = Theme::global(cx).colors;
         let progress = menu.motion.frame(window, surface);
-        let mut body = div()
-            .id("profile-popover")
+        let style = Style::get(Kind::Menu, cx);
+        let mut body = style
+            .shell("profile-popover")
             .key_context(CONTEXT)
             .track_focus(&menu.focus)
             .tab_group()
@@ -227,13 +226,7 @@ impl Workspace {
             .w(px(260.))
             .min_w(px(260.))
             .max_w(gpui::relative(0.9))
-            .p_2()
-            .bg(colors.popover)
-            .text_color(colors.popover_foreground)
-            .border_1()
-            .border_color(colors.border)
-            .rounded(Theme::global(cx).radius)
-            .shadow_lg()
+            .p(style.padding)
             .flex()
             .flex_col()
             .gap_1()
@@ -262,61 +255,69 @@ impl Workspace {
             let server = &scope.server.as_ref()?.0;
             let choices = self.profile_role_choices(scope, cx);
             let empty = choices.is_empty();
-            body = body.child(div().w_full().child(Input::new(&menu.search))).child(
-                div()
-                    .id("profile-role-options")
-                    .track_scroll(&menu.scroll)
-                    .w_full()
-                    .min_w(px(0.))
-                    .max_h(px(240.))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(choices.into_iter().enumerate().map(|(index, role)| {
-                        let id = role.id.clone();
-                        let assigned = has_role(member, role, server);
-                        Button::new(SharedString::from(format!(
-                            "profile-role-{id}"
-                        )))
-                        .ghost()
+            body = body
+                .child(div().w_full().child(Input::new(&menu.search)))
+                .child(
+                    div()
+                        .id("profile-role-options")
+                        .track_scroll(&menu.scroll)
                         .w_full()
-                        .min_h(px(34.))
-                        .justify_start()
-                        .selected(index == menu.cursor)
-                        .disabled(scope.changing || role.can_assign == Some(false))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
+                        .min_w(px(0.))
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(choices.into_iter().enumerate().map(|(index, role)| {
+                            let id = role.id.clone();
+                            let assigned = has_role(member, role, server);
+                            Button::new(SharedString::from(format!("profile-role-{id}")))
+                                .ghost()
                                 .w_full()
-                                .min_w(px(0.))
-                                .child(role_badge(role, cx))
-                                .child(div().w(px(16.)).flex_shrink_0().when(assigned, |check| {
-                                    check.child(
-                                        crate::server_icons::action_icon(
-                                            crate::server_icons::CHECK,
-                                        )
-                                        .size(px(16.)),
-                                    )
-                                })),
-                        )
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.change_profile_role(id.clone(), !assigned, cx)
+                                .min_h(style.row_height)
+                                .custom(style.button(cx))
+                                .h_auto()
+                                .rounded(style.radius.min(px(8.)))
+                                .justify_start()
+                                .selected(index == menu.cursor)
+                                .text_color(style.text)
+                                .when(index == menu.cursor, |row| row.bg(style.highlight))
+                                .disabled(scope.changing || role.can_assign == Some(false))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .child(role_badge(role, cx))
+                                        .child(div().w(px(16.)).flex_shrink_0().when(
+                                            assigned,
+                                            |check| {
+                                                check.child(
+                                                    crate::server_icons::action_icon(
+                                                        crate::server_icons::CHECK,
+                                                    )
+                                                    .size(px(16.)),
+                                                )
+                                            },
+                                        )),
+                                )
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.change_profile_role(id.clone(), !assigned, cx)
+                                }))
                         }))
-                    }))
-                    .when(empty, |body| {
-                        body.child(
-                            div()
-                                .p_2()
-                                .text_sm()
-                                .text_color(colors.muted_foreground)
-                                .child(tr("Роли не найдены", "No matching roles")),
-                        )
-                    }),
-            );
+                        .when(empty, |body| {
+                            body.child(
+                                div()
+                                    .p_2()
+                                    .text_sm()
+                                    .text_color(colors.muted_foreground)
+                                    .child(tr("profiles.no_matching_roles")),
+                            )
+                        }),
+                );
         } else {
             if scope.server.is_some() {
                 let selected = !scope.selected;
@@ -324,11 +325,16 @@ impl Workspace {
                     super::super::controls::navigation_row(
                         "profile-scope-switch",
                         if selected {
-                            tr("Профиль на сервере", "Server profile")
+                            tr("profiles.server_profile")
                         } else {
-                            tr("Глобальный профиль", "Global profile")
+                            tr("profiles.global_profile")
                         },
                     )
+                    .min_h(style.row_height)
+                    .text_color(style.text)
+                    .custom(style.button(cx))
+                    .h_auto()
+                    .rounded(style.radius.min(px(8.)))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.close_profile_popover(window, cx);
                         view.select_profile_scope(selected, cx);
@@ -336,30 +342,31 @@ impl Workspace {
                 );
             }
             body = body.child(
-                super::super::controls::navigation_row(
-                    "profile-copy-tag",
-                    tr("Копировать тег", "Copy tag"),
-                )
-                .on_click(cx.listener(|view, _, window, cx| {
-                    if let Some(ModalContent::Profile { card, .. }) =
-                        view.modal.as_ref().map(|m| &m.content)
-                    {
-                        if let Some(tag) = card.read(cx).tag() {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(tag));
+                super::super::controls::navigation_row("profile-copy-tag", tr("common.copy_tag"))
+                    .min_h(style.row_height)
+                    .text_color(style.text)
+                    .custom(style.button(cx))
+                    .h_auto()
+                    .rounded(style.radius.min(px(8.)))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        if let Some(ModalContent::Profile { card, .. }) =
+                            view.modal.as_ref().map(|m| &m.content)
+                        {
+                            if let Some(tag) = card.read(cx).tag() {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(tag));
+                            }
                         }
-                    }
-                    view.close_profile_popover(window, cx);
-                })),
+                        view.close_profile_popover(window, cx);
+                    })),
             );
         }
-        Some(
-            anchored()
-                .position(menu.position - point(px(0.), px(5. * (1. - progress))))
-                .snap_to_window_with_margin(px(8.))
-                .child(body.when(menu.motion.closing(), |body| {
-                    body.child(div().absolute().inset_0().occlude())
-                }))
-                .into_any_element(),
-        )
+        Some(style.place(
+            body.when(menu.motion.closing(), |body| {
+                body.child(div().absolute().inset_0().occlude())
+            }),
+            menu.position,
+            gpui::Corner::TopLeft,
+            progress,
+        ))
     }
 }

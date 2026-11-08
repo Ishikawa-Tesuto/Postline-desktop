@@ -1,6 +1,7 @@
 mod appearance;
 mod locale;
 mod server_icons;
+mod ui;
 mod workspace;
 
 use anyhow::Result;
@@ -13,6 +14,7 @@ use postline_core::{Api, Config};
 use workspace::Workspace;
 
 fn main() -> Result<()> {
+    appearance::activate_saved_language();
     let api = Api::new(Config::from_env()?)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -22,6 +24,7 @@ fn main() -> Result<()> {
         .with_assets(server_icons::RailAssets)
         .run(move |cx| {
             gpui_component::init(cx);
+            ui::menu::init(cx);
             install_paper_a3(cx);
             workspace::modals::init(cx);
             workspace::chat::init(cx);
@@ -48,7 +51,14 @@ fn main() -> Result<()> {
             match result {
                 Ok(_) => cx.activate(true),
                 Err(error) => {
-                    eprintln!("Не удалось открыть {PRODUCT_NAME}: {error}");
+                    eprintln!(
+                        "{}",
+                        crate::locale::tf!(
+                            "app.open_failed",
+                            product = PRODUCT_NAME,
+                            error = error
+                        )
+                    );
                     cx.quit();
                 }
             }

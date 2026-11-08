@@ -16,23 +16,23 @@ use std::{
 
 pub(crate) const FORMAT_VERSION: u32 = 1;
 pub(crate) const MAX_BYTES: u64 = 4 * 1024 * 1024;
-pub(crate) const COLOR_KEYS: [(&str, &str, &str); 16] = [
-    ("background", "Фон", "Background"),
-    ("panel", "Панели", "Panels"),
-    ("text", "Текст", "Text"),
-    ("muted", "Вторичный текст", "Secondary text"),
-    ("border", "Границы", "Borders"),
-    ("highlight", "Наведение", "Hover"),
-    ("selection", "Выделение текста", "Text selection"),
-    ("accent", "Акцент и ссылки", "Accent and links"),
-    ("primary", "Основные кнопки", "Primary buttons"),
-    ("primaryText", "Текст кнопок", "Button text"),
-    ("online", "В сети", "Online"),
-    ("idle", "Нет на месте", "Idle"),
-    ("dnd", "Не беспокоить", "Do Not Disturb"),
-    ("offline", "Не в сети", "Offline"),
-    ("gradient", "Конец градиента", "Gradient end"),
-    ("danger", "Ошибки", "Errors"),
+pub(crate) const COLOR_KEYS: [(&str, &str); 16] = [
+    ("background", "themes.colors.background"),
+    ("panel", "themes.colors.panels"),
+    ("text", "themes.colors.text"),
+    ("muted", "themes.colors.secondary_text"),
+    ("border", "themes.colors.borders"),
+    ("highlight", "themes.colors.hover"),
+    ("selection", "themes.colors.text_selection"),
+    ("accent", "themes.colors.accent_and_links"),
+    ("primary", "themes.colors.primary_buttons"),
+    ("primaryText", "themes.colors.button_text"),
+    ("online", "common.online"),
+    ("idle", "themes.colors.idle"),
+    ("dnd", "themes.colors.do_not_disturb"),
+    ("offline", "common.offline"),
+    ("gradient", "themes.colors.gradient_end"),
+    ("danger", "themes.colors.errors"),
 ];
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -121,6 +121,187 @@ impl Palette {
         self.0.insert(key.into(), value);
     }
 }
+/// Component-level overrides are optional so existing v1 themes keep working.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PopupPalette {
+    pub background: Option<String>,
+    pub text: Option<String>,
+    pub highlight: Option<String>,
+    pub border: Option<String>,
+}
+impl PopupPalette {
+    pub fn values(&self) -> [&Option<String>; 4] {
+        [&self.background, &self.text, &self.highlight, &self.border]
+    }
+    pub fn set(&mut self, index: usize, value: Option<String>) {
+        *match index {
+            0 => &mut self.background,
+            1 => &mut self.text,
+            2 => &mut self.highlight,
+            _ => &mut self.border,
+        } = value;
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PopupAppearance {
+    pub radius: Option<u8>,
+    pub row_height: u8,
+    pub padding: u8,
+    pub enter_ms: u16,
+    pub exit_ms: u16,
+    pub offset: u8,
+    pub light: PopupPalette,
+    pub dark: PopupPalette,
+}
+impl Default for PopupAppearance {
+    fn default() -> Self {
+        Self {
+            radius: None,
+            row_height: 32,
+            padding: 6,
+            enter_ms: 120,
+            exit_ms: 100,
+            offset: 5,
+            light: PopupPalette::default(),
+            dark: PopupPalette::default(),
+        }
+    }
+}
+impl PopupAppearance {
+    fn validate(&self) -> Result<(), String> {
+        if self.radius.is_some_and(|v| v > 32)
+            || !(24..=48).contains(&self.row_height)
+            || self.padding > 16
+            || self.enter_ms > 300
+            || self.exit_ms > 300
+            || self.offset > 16
+        {
+            return Err(tr("themes.invalid_menu_geometry_or_animation").into());
+        }
+        for value in self
+            .light
+            .values()
+            .into_iter()
+            .chain(self.dark.values())
+            .flatten()
+        {
+            if parse_hex(value).is_none() {
+                return Err(tr("themes.menu_color_must_use_rrggbb").into());
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ControlPalette {
+    pub background: Option<String>,
+    pub text: Option<String>,
+    pub highlight: Option<String>,
+    pub border: Option<String>,
+    pub pressed: Option<String>,
+    pub disabled_background: Option<String>,
+    pub disabled_text: Option<String>,
+}
+impl ControlPalette {
+    pub fn values(&self) -> [&Option<String>; 7] {
+        [
+            &self.background,
+            &self.text,
+            &self.highlight,
+            &self.border,
+            &self.pressed,
+            &self.disabled_background,
+            &self.disabled_text,
+        ]
+    }
+    pub fn set(&mut self, index: usize, value: Option<String>) {
+        *match index {
+            0 => &mut self.background,
+            1 => &mut self.text,
+            2 => &mut self.highlight,
+            3 => &mut self.border,
+            4 => &mut self.pressed,
+            5 => &mut self.disabled_background,
+            _ => &mut self.disabled_text,
+        } = value;
+    }
+}
+/// Geometry and secondary control colors shared by buttons, fields and toggles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ControlAppearance {
+    pub radius: Option<u8>,
+    pub height: u8,
+    pub row_height: u8,
+    pub padding: u8,
+    pub light: ControlPalette,
+    pub dark: ControlPalette,
+}
+impl Default for ControlAppearance {
+    fn default() -> Self {
+        Self {
+            radius: None,
+            height: 32,
+            row_height: 36,
+            padding: 12,
+            light: ControlPalette::default(),
+            dark: ControlPalette::default(),
+        }
+    }
+}
+impl ControlAppearance {
+    fn validate(&self) -> Result<(), String> {
+        if self.radius.is_some_and(|v| v > 24)
+            || !(28..=44).contains(&self.height)
+            || !(32..=52).contains(&self.row_height)
+            || self.padding > 20
+        {
+            return Err(tr("themes.invalid_control_geometry").into());
+        }
+        for color in self
+            .light
+            .values()
+            .into_iter()
+            .chain(self.dark.values())
+            .flatten()
+        {
+            if parse_hex(color).is_none() {
+                return Err(tr("themes.control_color_must_use_rrggbb").into());
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Components {
+    pub menu: PopupAppearance,
+    pub popover: PopupAppearance,
+    pub controls: ControlAppearance,
+}
+impl Default for Components {
+    fn default() -> Self {
+        Self {
+            controls: ControlAppearance::default(),
+            menu: PopupAppearance::default(),
+            popover: PopupAppearance {
+                padding: 16,
+                ..PopupAppearance::default()
+            },
+        }
+    }
+}
+impl Components {
+    fn validate(&self) -> Result<(), String> {
+        self.menu.validate()?;
+        self.popover.validate()?;
+        self.controls.validate()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Document {
@@ -131,6 +312,8 @@ pub(crate) struct Document {
     pub dark: Palette,
     pub geometry: Geometry,
     pub layout: Layout,
+    #[serde(default)]
+    pub components: Components,
 }
 impl Document {
     pub fn palette(&self, dark: bool) -> &Palette {
@@ -149,7 +332,7 @@ impl Document {
     }
     pub fn validate(&self) -> Result<(), String> {
         if self.version != FORMAT_VERSION {
-            return Err(tr("Неподдерживаемая версия темы", "Unsupported theme version").into());
+            return Err(tr("themes.unsupported_theme_version").into());
         }
         if self.id.is_empty()
             || self.id.len() > 96
@@ -158,19 +341,19 @@ impl Document {
                 .bytes()
                 .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'-')
         {
-            return Err(tr("Неверный ID темы", "Invalid theme ID").into());
+            return Err(tr("themes.invalid_theme_id").into());
         }
         if self.name.trim().is_empty()
             || self.name.chars().count() > 64
             || self.name.chars().any(char::is_control)
         {
-            return Err(tr("Название темы: 1–64 символа", "Theme name: 1–64 characters").into());
+            return Err(tr("themes.theme_name_1_64_characters").into());
         }
         for palette in [&self.light, &self.dark] {
             if palette.0.len() != COLOR_KEYS.len() {
-                return Err(tr("Неполная палитра", "Incomplete palette").into());
+                return Err(tr("themes.incomplete_palette").into());
             }
-            for (key, _, _) in COLOR_KEYS {
+            for (key, _) in COLOR_KEYS {
                 if parse_hex(palette.get(key)).is_none() {
                     return Err(format!("{key}: #RRGGBB"));
                 }
@@ -178,9 +361,9 @@ impl Document {
             if palette
                 .0
                 .keys()
-                .any(|key| !COLOR_KEYS.iter().any(|(known, _, _)| key == known))
+                .any(|key| !COLOR_KEYS.iter().any(|(known, _)| key == known))
             {
-                return Err(tr("Неизвестный цветовой токен", "Unknown color token").into());
+                return Err(tr("themes.unknown_color_token").into());
             }
         }
         let g = &self.geometry;
@@ -189,14 +372,15 @@ impl Document {
             || g.presence_radius > 32
             || !(12..=22).contains(&g.font_size)
         {
-            return Err(tr("Неверные размеры элементов", "Invalid geometry").into());
+            return Err(tr("themes.invalid_geometry").into());
         }
         for panel in Panel::ALL {
             let width = self.layout.widths.get(panel);
             if width < panel.min_width() || width > panel.max_width() {
-                return Err(tr("Неверная ширина панели", "Invalid panel width").into());
+                return Err(tr("themes.invalid_panel_width").into());
             }
         }
+        self.components.validate()?;
         Ok(())
     }
     pub fn paper_style(&self) -> bool {
@@ -217,7 +401,7 @@ fn palette(values: [&str; 16]) -> Palette {
         COLOR_KEYS
             .into_iter()
             .zip(values)
-            .map(|((key, _, _), value)| (key.into(), value.into()))
+            .map(|((key, _), value)| (key.into(), value.into()))
             .collect(),
     )
 }
@@ -236,6 +420,7 @@ pub(crate) fn paper() -> Document {
         ]),
         geometry: Geometry::default(),
         layout: Layout::default(),
+        components: Components::default(),
     }
 }
 pub(crate) fn aero() -> Document {
@@ -261,6 +446,7 @@ pub(crate) fn aero() -> Document {
             gloss: true,
         },
         layout: Layout::default(),
+        components: Components::default(),
     }
 }
 pub(crate) fn builtin(id: &str) -> Option<Document> {
@@ -306,13 +492,13 @@ impl Catalog {
     pub fn put(&mut self, doc: Document) -> Result<(), String> {
         doc.validate()?;
         if builtin(&doc.id).is_some() {
-            return Err(tr("Базовые темы неизменяемы", "Built-in themes are immutable").into());
+            return Err(tr("themes.built_in_themes_are_immutable").into());
         }
         if let Some(current) = self.themes.iter_mut().find(|current| current.id == doc.id) {
             *current = doc;
         } else {
             if self.themes.len() >= 64 {
-                return Err(tr("Лимит тем: 64", "Theme limit: 64").into());
+                return Err(tr("themes.theme_limit_64").into());
             }
             self.themes.push(doc);
         }
@@ -320,17 +506,17 @@ impl Catalog {
     }
     pub fn validate(&self) -> Result<(), String> {
         if self.version != 1 || self.themes.len() > 64 {
-            return Err(tr("Неверный каталог тем", "Invalid theme catalog").into());
+            return Err(tr("themes.invalid_theme_catalog").into());
         }
         let mut ids = std::collections::HashSet::new();
         for doc in &self.themes {
             doc.validate()?;
             if builtin(&doc.id).is_some() || !ids.insert(&doc.id) {
-                return Err(tr("Повторяющийся ID темы", "Duplicate theme ID").into());
+                return Err(tr("themes.duplicate_theme_id").into());
             }
         }
         if self.get(&self.active).is_none() {
-            return Err(tr("Активная тема отсутствует", "Active theme missing").into());
+            return Err(tr("themes.active_theme_missing").into());
         }
         Ok(())
     }
@@ -511,10 +697,7 @@ fn read_limited(path: &Path) -> io::Result<Vec<u8>> {
         .take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_BYTES {
-        return Err(io::Error::other(tr(
-            "Файл темы больше 4 МиБ",
-            "Theme file exceeds 4 MiB",
-        )));
+        return Err(io::Error::other(tr("themes.theme_file_exceeds_4_mib")));
     }
     Ok(bytes)
 }
@@ -534,7 +717,7 @@ pub(crate) fn read_catalog(path: &Path) -> io::Result<Catalog> {
 pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let folder = path
         .parent()
-        .ok_or_else(|| io::Error::other("Invalid theme path"))?;
+        .ok_or_else(|| io::Error::other(tr("themes.invalid_theme_path")))?;
     fs::create_dir_all(folder)?;
     let mut pending = tempfile::NamedTempFile::new_in(folder)?;
     serde_json::to_writer_pretty(&mut pending, value).map_err(io::Error::other)?;
@@ -575,6 +758,51 @@ pub(crate) fn columns(positions: PanelPositions, members: bool) -> Vec<Column> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn previous_component_themes_inherit_controls_and_validate_control_overrides() {
+        let mut previous = serde_json::to_value(aero()).unwrap();
+        previous["components"]
+            .as_object_mut()
+            .unwrap()
+            .remove("controls");
+        let mut doc: Document = serde_json::from_value(previous).unwrap();
+        assert_eq!(doc.components.controls, ControlAppearance::default());
+        doc.components.controls.height = 44;
+        doc.components.controls.dark.pressed = Some("#123456".into());
+        doc.components.controls.light.disabled_text = Some("#654321".into());
+        doc.validate().unwrap();
+        let restored: Document =
+            serde_json::from_slice(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert_eq!(doc, restored);
+        doc.components.controls.height = 27;
+        assert!(doc.validate().is_err());
+        doc.components.controls.height = 44;
+        doc.components.controls.radius = Some(25);
+        assert!(doc.validate().is_err());
+        doc.components.controls.radius = None;
+        doc.components.controls.dark.pressed = Some("red".into());
+        assert!(doc.validate().is_err());
+    }
+    #[test]
+    fn legacy_themes_inherit_component_defaults_and_overrides_round_trip() {
+        let mut legacy = serde_json::to_value(aero()).unwrap();
+        legacy.as_object_mut().unwrap().remove("components");
+        let mut doc: Document = serde_json::from_value(legacy).unwrap();
+        assert_eq!(doc.components, Components::default());
+        doc.components.menu.radius = Some(3);
+        doc.components.menu.enter_ms = 0;
+        doc.components.menu.dark.background = Some("#123456".into());
+        doc.components.popover.light.text = Some("#445566".into());
+        doc.validate().unwrap();
+        let restored: Document =
+            serde_json::from_slice(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert_eq!(restored, doc);
+        doc.components.menu.row_height = 0;
+        assert!(doc.validate().is_err());
+        doc.components.menu.row_height = 32;
+        doc.components.popover.light.text = Some("url(javascript:test)".into());
+        assert!(doc.validate().is_err());
+    }
     #[test]
     fn builtins_round_trip_with_geometry_presence_and_both_palettes() {
         for document in [paper(), aero()] {
@@ -713,15 +941,23 @@ mod tests {
         assert_eq!(config.radius_lg, Some(18));
         assert_eq!(config.shadow, Some(true));
         assert_eq!(
-            config.colors.background.as_ref().map(|value|value.to_string()),
+            config
+                .colors
+                .background
+                .as_ref()
+                .map(|value| value.to_string()),
             Some(document.dark.get("background").to_owned())
         );
         assert_eq!(
-            config.colors.primary.as_ref().map(|value|value.to_string()),
+            config
+                .colors
+                .primary
+                .as_ref()
+                .map(|value| value.to_string()),
             Some(document.dark.get("primary").to_owned())
         );
         assert_eq!(
-            config.colors.danger.as_ref().map(|value|value.to_string()),
+            config.colors.danger.as_ref().map(|value| value.to_string()),
             Some(document.dark.get("danger").to_owned())
         );
         assert!(base.radius.is_none());

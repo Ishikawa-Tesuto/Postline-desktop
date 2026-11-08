@@ -4,11 +4,9 @@ use super::{
     Workspace,
 };
 use crate::locale::tr;
-use gpui::{div, prelude::*, Context, IntoElement, Window};
-use gpui_component::{
-    button::{Button, ButtonVariants},
-    Disableable, Theme,
-};
+use crate::ui::controls::Button;
+use gpui::{div, prelude::*, px, Context, IntoElement, Window};
+use gpui_component::{button::ButtonVariants, Disableable, Theme};
 use postline_core::{MessageNotification, NotificationMode, NotificationPreferences};
 use serde_json::json;
 use std::{
@@ -52,9 +50,9 @@ fn now_ms() -> i64 {
 }
 fn mode_label(mode: NotificationMode) -> &'static str {
     match mode {
-        NotificationMode::All => tr("Все сообщения", "All messages"),
-        NotificationMode::Mentions => tr("Упоминания", "Mentions"),
-        NotificationMode::None => tr("Ничего", "Nothing"),
+        NotificationMode::All => tr("notifications.all_messages"),
+        NotificationMode::Mentions => tr("common.mentions"),
+        NotificationMode::None => tr("notifications.nothing"),
     }
 }
 impl Workspace {
@@ -239,7 +237,7 @@ impl Workspace {
                     .embeds
                     .first()
                     .and_then(|e| e.title.as_deref())
-                    .unwrap_or(tr("Новое вложение", "New attachment"))
+                    .unwrap_or(tr("notifications.new_attachment"))
                     .to_owned()
             } else {
                 event.message.content.chars().take(240).collect()
@@ -250,7 +248,7 @@ impl Workspace {
                 format!("{}: {text}", event.author_name)
             }
         } else {
-            tr("Новое сообщение", "New message").into()
+            tr("notifications.new_message").into()
         };
         let account = self.account_revision;
         let request = self
@@ -260,7 +258,7 @@ impl Workspace {
             let result=request.await;
             let _=view.update(cx,|view,cx| {
                 if view.account_revision!=account { return; }
-                view.notifications.delivery_error=match result { Ok(Ok(()))=>None,_=>Some(tr("Не удалось показать уведомление. На Linux нужен notify-send из libnotify и работающая служба уведомлений.","Could not display a notification. Linux requires notify-send (libnotify) and a running notification service.").into()) };
+                view.notifications.delivery_error=match result { Ok(Ok(()))=>None,_=>Some(tr("notifications.could_not_display_a_notification_linux_requires_notify_send_libnotify_and_a").into()) };
                 cx.notify();
             });
         }).detach();
@@ -268,11 +266,41 @@ impl Workspace {
     pub(super) fn notifications_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let busy = self.notifications.pending || !self.notifications.loaded;
-        let mut body=div().flex().flex_col().gap_3()
-            .child(div().text_sm().text_color(colors.muted_foreground).child(tr("Приглушение не помечает сообщения прочитанными. «Не беспокоить» отключает системные оповещения.","Muting keeps messages unread. Do Not Disturb suppresses desktop alerts.")))
-            .children(self.notifications.error.iter().chain(self.notifications.delivery_error.iter()).map(|error| div().text_sm().text_color(colors.danger).child(error.clone())))
-            .when(!self.notifications.loaded && !self.notifications.pending,|body| body.child(Button::new("notifications-retry").label(tr("Повторить", "Retry")).on_click(cx.listener(|view,_,_,cx| view.load_notifications(cx)))))
-            .when(self.notifications.pending,|body| body.child(div().text_sm().text_color(colors.muted_foreground).child(tr("Сохранение / загрузка…", "Saving / loading…"))));
+        let mut body = div()
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(colors.muted_foreground)
+                    .child(tr("notifications.muting_keeps_messages_unread_do_not_disturb_suppresses_desktop_alerts")),
+            )
+            .children(
+                self.notifications
+                    .error
+                    .iter()
+                    .chain(self.notifications.delivery_error.iter())
+                    .map(|error| div().text_sm().text_color(colors.danger).child(error.clone())),
+            )
+            .when(!self.notifications.loaded && !self.notifications.pending, |body| {
+                body.child(
+                    Button::new("notifications-retry")
+                        .label(tr("common.retry"))
+                        .on_click(cx.listener(|view, _, _, cx| view.load_notifications(cx))),
+                )
+            })
+            .when(self.notifications.pending, |body| {
+                body.child(
+                    div()
+                        .text_sm()
+                        .text_color(colors.muted_foreground)
+                        .child(tr("notifications.saving_loading")),
+                )
+            });
+
         if let Some(target) = self.notifications.selected.clone() {
             let rule = match target.scope {
                 "servers" => self.notifications.preferences.servers.get(&target.id),
@@ -281,17 +309,16 @@ impl Workspace {
             }
             .cloned()
             .unwrap_or_default();
-            body = body
-                .child(
-                    Button::new("notifications-global")
-                        .ghost()
-                        .label(tr("← Общие настройки", "← General settings"))
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.notifications.selected = None;
-                            cx.notify();
-                        })),
-                )
-                .child(div().text_lg().child(target.label.clone()));
+            body = body.child(
+                Button::new("notifications-global")
+                    .ghost()
+                    .label(tr("notifications.general_settings"))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.notifications.selected = None;
+                        cx.notify();
+                    })),
+            );
+
             let selected = rule.mode;
             let options = [
                 None,
@@ -300,97 +327,104 @@ impl Workspace {
                 Some(NotificationMode::None),
             ];
             let mode_target = target.clone();
-            body = body.child(controls::segmented_control(
-                "notification-scope-mode",
-                options.map(|mode| {
-                    (
-                        mode.map_or(tr("По умолчанию", "Default"), mode_label),
-                        mode == selected,
-                    )
-                }),
-                cx,
-                |index, button| {
-                    let target = mode_target.clone();
-                    let mode = options[index];
-                    button
-                        .disabled(busy)
-                        .on_click(cx.listener(move |view, _, _, cx| {
+            body = body.child(
+                super::modals::settings_card(
+                    target.label.clone(),
+                    tr("settings.notification_scope_hint"),
+                    cx,
+                )
+                .child(controls::segmented_control(
+                    "notification-scope-mode",
+                    options.map(|mode| {
+                        (mode.map_or(tr("common.default"), mode_label), mode == selected)
+                    }),
+                    cx,
+                    |index, button| {
+                        let target = mode_target.clone();
+                        let mode = options[index];
+                        button.disabled(busy).on_click(cx.listener(move |view, _, _, cx| {
                             view.save_notifications(Some(target.clone()), json!({"mode":mode}), cx)
                         }))
-                },
-            ));
+                    },
+                )),
+            );
+
             let now = now_ms();
             let until = rule.muted_until;
-            body = body
-                .child(div().text_sm().child(if rule.muted(now) {
-                    tr("Уведомления приглушены", "Notifications muted")
-                } else {
-                    tr("Приглушить уведомления", "Mute notifications")
-                }))
+            body = body.child(
+                super::modals::settings_card(
+                    tr("notifications.mute_notifications"),
+                    tr("settings.notification_scope_hint"),
+                    cx,
+                )
                 .child(controls::segmented_control(
                     "notification-mute",
                     [
-                        (tr("Включены", "Unmuted"), !rule.muted(now)),
-                        (tr("15 мин", "15 min"), false),
-                        (tr("1 час", "1 hour"), false),
-                        (tr("8 часов", "8 hours"), false),
-                        (tr("До включения", "Until enabled"), until == -1),
+                        (tr("notifications.unmuted"), !rule.muted(now)),
+                        (tr("notifications.15_min"), false),
+                        (tr("notifications.1_hour"), false),
+                        (tr("notifications.8_hours"), false),
+                        (tr("notifications.until_enabled"), until == -1),
                     ],
                     cx,
                     |index, button| {
                         let target = target.clone();
-                        button
-                            .disabled(busy)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                let until = match index {
-                                    0 => 0,
-                                    1 => now_ms() + 900_000,
-                                    2 => now_ms() + 3600_000,
-                                    3 => now_ms() + 8 * 3600_000,
-                                    _ => -1,
-                                };
-                                view.save_notifications(
-                                    Some(target.clone()),
-                                    json!({"mutedUntil":until}),
-                                    cx,
-                                );
-                            }))
+                        button.disabled(busy).on_click(cx.listener(move |view, _, _, cx| {
+                            let until = match index {
+                                0 => 0,
+                                1 => now_ms() + 900_000,
+                                2 => now_ms() + 3_600_000,
+                                3 => now_ms() + 8 * 3_600_000,
+                                _ => -1,
+                            };
+                            view.save_notifications(
+                                Some(target.clone()),
+                                json!({"mutedUntil":until}),
+                                cx,
+                            );
+                        }))
                     },
                 ))
-                .when(until > now, |body| {
-                    body.child(
+                .when(until > now, |card| {
+                    card.child(
                         div()
                             .text_sm()
                             .text_color(colors.muted_foreground)
                             .child(format!(
                                 "{} {}",
-                                tr("До", "Until"),
+                                tr("notifications.until"),
                                 chrono::DateTime::from_timestamp_millis(until)
-                                    .map(|d| d
-                                        .with_timezone(&chrono::Local)
-                                        .format("%d.%m %H:%M")
-                                        .to_string())
-                                    .unwrap_or_default()
+                                    .map(|date| crate::locale::date(
+                                        &date.with_timezone(&chrono::Local),
+                                        crate::locale::DateStyle::ShortDateTime,
+                                    ))
+                                    .unwrap_or_default(),
                             )),
                     )
-                });
+                }),
+            );
         } else {
             let global = &self.notifications.preferences.global;
+            let mut desktop = super::modals::settings_card(
+                tr("settings.notification_delivery"),
+                tr("settings.notification_delivery_hint"),
+                cx,
+            );
             for (id, label, key, checked) in [
                 (
                     "notifications-desktop",
-                    tr("Системные уведомления", "Desktop notifications"),
+                    tr("notifications.desktop_notifications"),
                     "desktop",
                     global.desktop,
                 ),
                 (
                     "notifications-preview",
-                    tr("Показывать текст сообщения", "Show message preview"),
+                    tr("notifications.show_message_preview"),
                     "preview",
                     global.preview,
                 ),
             ] {
-                body = body.child(
+                desktop = desktop.child(
                     controls::switch_row(id, label, checked, cx)
                         .disabled(busy)
                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -398,16 +432,23 @@ impl Workspace {
                         })),
                 );
             }
+            body = body.child(desktop);
+
+            let mut defaults = super::modals::settings_card(
+                tr("settings.notification_defaults"),
+                tr("settings.notification_defaults_hint"),
+                cx,
+            );
             for (id, label, key, selected) in [
                 (
                     "notification-server-default",
-                    tr("Серверы по умолчанию", "Server default"),
+                    tr("notifications.server_default"),
                     "serverMode",
                     global.server_mode,
                 ),
                 (
                     "notification-dm-default",
-                    tr("Личные сообщения по умолчанию", "DM default"),
+                    tr("notifications.dm_default"),
                     "dmMode",
                     global.dm_mode,
                 ),
@@ -417,46 +458,46 @@ impl Workspace {
                     NotificationMode::Mentions,
                     NotificationMode::None,
                 ];
-                body = body
-                    .child(div().text_sm().child(label))
+                defaults = defaults
+                    .child(div().text_sm().font_weight(gpui::FontWeight::MEDIUM).child(label))
                     .child(controls::segmented_control(
                         id,
                         modes.map(|mode| (mode_label(mode), mode == selected)),
                         cx,
                         |index, button| {
                             let mode = modes[index];
-                            button
-                                .disabled(busy)
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.save_notifications(None, json!({key:mode}), cx)
-                                }))
+                            button.disabled(busy).on_click(cx.listener(move |view, _, _, cx| {
+                                view.save_notifications(None, json!({key:mode}), cx)
+                            }))
                         },
                     ));
             }
-            body=body.child(div().text_sm().text_color(colors.muted_foreground).child(tr("Исключения доступны в меню сервера, по ПКМ на канале или переписке и через колокольчик в шапке чата.","Set overrides from the server menu, by right-clicking a channel or DM, or using the bell in the chat header.")));
+            body = body.child(defaults);
+
+            let mut exceptions = super::modals::settings_card(
+                tr("settings.notification_overrides"),
+                tr("settings.notification_overrides_hint"),
+                cx,
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(colors.muted_foreground)
+                    .child(tr("notifications.set_overrides_from_the_server_menu_by_right_clicking_a_channel_or_dm_or_usi")),
+            );
+            let mut any_overrides = false;
             for (scope, label, rules) in [
-                (
-                    "servers",
-                    tr("Сервер", "Server"),
-                    &self.notifications.preferences.servers,
-                ),
-                (
-                    "channels",
-                    tr("Канал", "Channel"),
-                    &self.notifications.preferences.channels,
-                ),
-                (
-                    "dms",
-                    tr("Переписка", "Conversation"),
-                    &self.notifications.preferences.dms,
-                ),
+                ("servers", tr("notifications.server"), &self.notifications.preferences.servers),
+                ("channels", tr("common.channel"), &self.notifications.preferences.channels),
+                ("dms", tr("common.conversation"), &self.notifications.preferences.dms),
             ] {
                 let mut entries = rules
                     .iter()
-                    .filter(|(_, r)| r.mode.is_some() || r.muted(now_ms()))
+                    .filter(|(_, rule)| rule.mode.is_some() || rule.muted(now_ms()))
                     .collect::<Vec<_>>();
                 entries.sort_by(|a, b| a.1.label.cmp(&b.1.label).then(a.0.cmp(b.0)));
                 for (id, rule) in entries {
+                    any_overrides = true;
                     let target = Target {
                         scope,
                         id: id.clone(),
@@ -466,7 +507,7 @@ impl Workspace {
                             rule.label.clone()
                         },
                     };
-                    body = body.child(
+                    exceptions = exceptions.child(
                         controls::navigation_row(
                             gpui::SharedString::from(format!("notification-{scope}-{id}")),
                             format!("{label} · {}", target.label),
@@ -478,9 +519,19 @@ impl Workspace {
                     );
                 }
             }
+            if !any_overrides {
+                exceptions = exceptions.child(
+                    div()
+                        .text_sm()
+                        .text_color(colors.muted_foreground)
+                        .child(tr("settings.notification_no_overrides")),
+                );
+            }
+            body = body.child(exceptions);
         }
         body
     }
+
 }
 
 fn desktop_alert(title: &str, body: &str) -> std::io::Result<()> {
@@ -510,7 +561,7 @@ fn desktop_alert(title: &str, body: &str) -> std::io::Result<()> {
                 return if status.success() {
                     Ok(())
                 } else {
-                    Err(std::io::Error::other("notification service failed"))
+                    Err(std::io::Error::other(tr("notifications.service_failed")))
                 };
             }
             if start.elapsed() > Duration::from_secs(5) {
@@ -518,7 +569,7 @@ fn desktop_alert(title: &str, body: &str) -> std::io::Result<()> {
                 let _ = child.wait();
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    "notification service timed out",
+                    tr("notifications.service_timed_out"),
                 ));
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -529,7 +580,7 @@ fn desktop_alert(title: &str, body: &str) -> std::io::Result<()> {
         let _ = (title, body);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "desktop notifications currently require Linux",
+            tr("notifications.linux_required"),
         ))
     }
 }

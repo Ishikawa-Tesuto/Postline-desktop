@@ -1,10 +1,12 @@
 //! Editing is local; only Apply writes the catalog. Preview never writes files.
 mod picker;
+mod workbench;
 use super::{
     controls,
     modals::{entity_settings, ModalContent},
     Workspace,
 };
+use crate::ui::controls::Button;
 use crate::{
     appearance::{
         themes::{self, Document, Layout, Side, ThemeLibrary, COLOR_KEYS},
@@ -17,7 +19,7 @@ use gpui::{
     div, prelude::*, px, Context, Entity, IntoElement, PathPromptOptions, SharedString, Window,
 };
 use gpui_component::{
-    button::{Button, ButtonVariants},
+    button::ButtonVariants,
     input::{Input, InputEvent, InputState},
     slider::{Slider, SliderEvent, SliderState, SliderValue},
     Disableable, Selectable, Theme,
@@ -29,6 +31,7 @@ struct Editor {
     draft: Document,
     name: Entity<InputState>,
     colors: [Vec<Entity<InputState>>; 2],
+    component_colors: [Vec<Entity<InputState>>; 2],
     sliders: Vec<(Metric, Entity<SliderState>)>,
 }
 #[derive(Clone, Copy)]
@@ -38,7 +41,27 @@ enum Metric {
     Presence,
     Font,
     Width(Panel),
+    Popup(bool, PopupMetric),
+    Control(ControlMetric),
 }
+#[derive(Clone, Copy)]
+enum PopupMetric {
+    Radius,
+    Row,
+    Padding,
+    Enter,
+    Exit,
+    Offset,
+}
+
+#[derive(Clone, Copy)]
+enum ControlMetric {
+    Radius,
+    Height,
+    Row,
+    Padding,
+}
+
 #[derive(Default)]
 pub(super) struct Workshop {
     editors: HashMap<String, Editor>,
@@ -54,6 +77,7 @@ pub(super) struct Workshop {
     operation: u64,
     pub error: Option<String>,
     pub feedback: Option<String>,
+    bench: workbench::Bench,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Section {
@@ -61,6 +85,8 @@ enum Section {
     Palette,
     Geometry,
     Layout,
+    Components,
+    Workbench,
 }
 impl Editor {
     fn new(document: Document, window: &mut Window, cx: &mut Context<Workspace>) -> Self {
@@ -79,12 +105,33 @@ impl Editor {
         let colors = [false, true].map(|dark| {
             COLOR_KEYS
                 .into_iter()
-                .map(|(key, _, _)| {
-                    make_input(document.palette(dark).get(key).to_owned(), window, cx)
-                })
+                .map(|(key, _)| make_input(document.palette(dark).get(key).to_owned(), window, cx))
                 .collect()
         });
-        let metrics = [
+        let component_colors = [false, true].map(|dark| {
+            [&document.components.menu, &document.components.popover]
+                .into_iter()
+                .flat_map(|style| {
+                    let palette = if dark { &style.dark } else { &style.light };
+                    palette
+                        .values()
+                        .into_iter()
+                        .map(|value| value.clone().unwrap_or_default())
+                })
+                .chain(
+                    (if dark {
+                        &document.components.controls.dark
+                    } else {
+                        &document.components.controls.light
+                    })
+                    .values()
+                    .into_iter()
+                    .map(|value| value.clone().unwrap_or_default()),
+                )
+                .map(|value| make_input(value, window, cx))
+                .collect()
+        });
+        let mut metrics = vec![
             Metric::Radius,
             Metric::LargeRadius,
             Metric::Presence,
@@ -94,6 +141,28 @@ impl Editor {
             Metric::Width(Panel::Friends),
             Metric::Width(Panel::Members),
         ];
+        for menu in [true, false] {
+            for metric in [
+                PopupMetric::Radius,
+                PopupMetric::Row,
+                PopupMetric::Padding,
+                PopupMetric::Enter,
+                PopupMetric::Exit,
+                PopupMetric::Offset,
+            ] {
+                if menu || !matches!(metric, PopupMetric::Row) {
+                    metrics.push(Metric::Popup(menu, metric));
+                }
+            }
+        }
+        for metric in [
+            ControlMetric::Radius,
+            ControlMetric::Height,
+            ControlMetric::Row,
+            ControlMetric::Padding,
+        ] {
+            metrics.push(Metric::Control(metric));
+        }
         let id = document.id.clone();
         let sliders = metrics
             .into_iter()
@@ -103,6 +172,38 @@ impl Editor {
                     Metric::LargeRadius => (0., 32., document.geometry.large_radius as f32),
                     Metric::Presence => (0., 32., document.geometry.presence_radius as f32),
                     Metric::Font => (12., 22., document.geometry.font_size as f32),
+                    Metric::Popup(menu, metric) => {
+                        let style = if menu {
+                            &document.components.menu
+                        } else {
+                            &document.components.popover
+                        };
+                        match metric {
+                            PopupMetric::Radius => (
+                                0.,
+                                32.,
+                                style.radius.unwrap_or(document.geometry.radius) as f32,
+                            ),
+                            PopupMetric::Row => (24., 48., style.row_height as f32),
+                            PopupMetric::Padding => (0., 16., style.padding as f32),
+                            PopupMetric::Enter => (0., 300., style.enter_ms as f32),
+                            PopupMetric::Exit => (0., 300., style.exit_ms as f32),
+                            PopupMetric::Offset => (0., 16., style.offset as f32),
+                        }
+                    }
+                    Metric::Control(metric) => {
+                        let style = &document.components.controls;
+                        match metric {
+                            ControlMetric::Radius => (
+                                0.,
+                                24.,
+                                style.radius.unwrap_or(document.geometry.radius) as f32,
+                            ),
+                            ControlMetric::Height => (28., 44., style.height as f32),
+                            ControlMetric::Row => (32., 52., style.row_height as f32),
+                            ControlMetric::Padding => (0., 20., style.padding as f32),
+                        }
+                    }
                     Metric::Width(panel) => (
                         panel.min_width(),
                         panel.max_width(),
@@ -129,6 +230,30 @@ impl Editor {
                                     editor.draft.geometry.presence_radius = *value as u8
                                 }
                                 Metric::Font => editor.draft.geometry.font_size = *value as u8,
+                                Metric::Popup(menu, metric) => {
+                                    let style = if menu {
+                                        &mut editor.draft.components.menu
+                                    } else {
+                                        &mut editor.draft.components.popover
+                                    };
+                                    match metric {
+                                        PopupMetric::Radius => style.radius = Some(*value as u8),
+                                        PopupMetric::Row => style.row_height = *value as u8,
+                                        PopupMetric::Padding => style.padding = *value as u8,
+                                        PopupMetric::Enter => style.enter_ms = *value as u16,
+                                        PopupMetric::Exit => style.exit_ms = *value as u16,
+                                        PopupMetric::Offset => style.offset = *value as u8,
+                                    }
+                                }
+                                Metric::Control(metric) => {
+                                    let style = &mut editor.draft.components.controls;
+                                    match metric {
+                                        ControlMetric::Radius => style.radius = Some(*value as u8),
+                                        ControlMetric::Height => style.height = *value as u8,
+                                        ControlMetric::Row => style.row_height = *value as u8,
+                                        ControlMetric::Padding => style.padding = *value as u8,
+                                    }
+                                }
                                 Metric::Width(panel) => {
                                     editor.draft.layout.widths.set(panel, *value)
                                 }
@@ -147,6 +272,7 @@ impl Editor {
             draft: document,
             name,
             colors,
+            component_colors,
             sliders,
         }
     }
@@ -154,7 +280,7 @@ impl Editor {
         let mut document = self.draft.clone();
         document.name = self.name.read(cx).value().trim().to_string();
         for dark in [false, true] {
-            for (index, (key, _, _)) in COLOR_KEYS.into_iter().enumerate() {
+            for (index, (key, _)) in COLOR_KEYS.into_iter().enumerate() {
                 document.palette_mut(dark).set(
                     key,
                     self.colors[dark as usize][index]
@@ -165,11 +291,50 @@ impl Editor {
                 );
             }
         }
+        for dark in [false, true] {
+            for index in 0..15 {
+                let raw = self.component_colors[dark as usize][index]
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_owned();
+                let value = (!raw.is_empty()).then_some(raw);
+                if index < 8 {
+                    let style = if index < 4 {
+                        &mut document.components.menu
+                    } else {
+                        &mut document.components.popover
+                    };
+                    (if dark {
+                        &mut style.dark
+                    } else {
+                        &mut style.light
+                    })
+                    .set(index % 4, value);
+                } else {
+                    let style = &mut document.components.controls;
+                    (if dark {
+                        &mut style.dark
+                    } else {
+                        &mut style.light
+                    })
+                    .set(index - 8, value);
+                }
+            }
+        }
         document
+    }
+    fn color_input(&self, dark: bool, index: usize) -> &Entity<InputState> {
+        if index < COLOR_KEYS.len() {
+            &self.colors[dark as usize][index]
+        } else {
+            &self.component_colors[dark as usize][index - COLOR_KEYS.len()]
+        }
     }
 }
 impl Workspace {
     pub(super) fn show_theme_workshop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_workbench(window, cx);
         if self.theme_workshop.selected.is_empty() {
             self.theme_workshop.dark = Theme::global(cx).mode.is_dark();
             let mut document = cx.global::<ThemeLibrary>().active();
@@ -234,7 +399,7 @@ impl Workspace {
         document.name = format!(
             "{} {}",
             document.name.chars().take(48).collect::<String>(),
-            tr("— копия", "— copy")
+            tr("themes.copy")
         );
         self.theme_workshop.selected = document.id.clone();
         self.theme_workshop
@@ -338,7 +503,7 @@ impl Workspace {
         if themes::builtin(&document.id).is_some_and(|base| base != document) {
             document.id = themes::new_id();
             if themes::builtin(&selected).is_some_and(|base| base.name == document.name) {
-                document.name = format!("{} {}", document.name, tr("— копия", "— copy"));
+                document.name = format!("{} {}", document.name, tr("themes.copy"));
             }
         }
         if themes::builtin(&document.id).is_none() {
@@ -350,13 +515,8 @@ impl Workspace {
         }
         catalog.active = document.id.clone();
         let Some(path) = cx.global::<ThemeLibrary>().path.clone() else {
-            self.theme_workshop.error = Some(
-                tr(
-                    "Не найден каталог настроек",
-                    "Configuration directory unavailable",
-                )
-                .into(),
-            );
+            self.theme_workshop.error =
+                Some(tr("themes.configuration_directory_unavailable").into());
             cx.notify();
             return;
         };
@@ -395,10 +555,10 @@ impl Workspace {
                             ThemeLibrary::end_preview(window, cx);
                         }
                         if cx.global::<AppearancePreferences>().save_error {
-                            view.theme_workshop.error=Some(tr("Тема применена, но раскладку не удалось сохранить. Повторите сохранение.","Theme applied, but the layout could not be saved. Retry saving.").into());
+                            view.theme_workshop.error=Some(tr("themes.theme_applied_but_the_layout_could_not_be_saved_retry_saving").into());
                             view.theme_workshop.feedback=None;
                         } else {
-                            view.theme_workshop.feedback=Some(tr("Тема сохранена и применена","Theme saved and applied").into());
+                            view.theme_workshop.feedback=Some(tr("themes.theme_saved_and_applied").into());
                         }
                     }
                     Ok(Err(error)) => view.theme_workshop.error = Some(error.to_string()),
@@ -421,7 +581,7 @@ impl Workspace {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(tr("Импортировать тему JSON", "Import JSON theme").into()),
+            prompt: Some(tr("themes.import_json_theme").into()),
         });
         let runtime = self.runtime.clone();
         cx.spawn_in(window, async move |view, cx| {
@@ -460,13 +620,8 @@ impl Workspace {
                             .editors
                             .insert(document.id.clone(), Editor::new(document, window, cx));
                         view.preview_theme_now(window, cx);
-                        view.theme_workshop.feedback = Some(
-                            tr(
-                                "Импортировано. Примените, чтобы сохранить",
-                                "Imported. Apply to save",
-                            )
-                            .into(),
-                        );
+                        view.theme_workshop.feedback =
+                            Some(tr("themes.imported_apply_to_save").into());
                     }
                     Ok(None) => {}
                     Err(error) => view.theme_workshop.error = Some(error),
@@ -535,8 +690,7 @@ impl Workspace {
                 view.theme_workshop.io_pending = false;
                 match result {
                     Ok(true) => {
-                        view.theme_workshop.feedback =
-                            Some(tr("Тема экспортирована", "Theme exported").into())
+                        view.theme_workshop.feedback = Some(tr("themes.theme_exported").into())
                     }
                     Ok(false) => {}
                     Err(error) => view.theme_workshop.error = Some(error),
@@ -604,16 +758,16 @@ impl Workspace {
                             div()
                                 .text_xs()
                                 .text_color(colors.muted_foreground)
-                                .child(tr("Не сохранено", "Unsaved")),
+                                .child(tr("themes.unsaved")),
                         )
                     }),
             )
-            .child(self.theme_preview_card(&document, cx))
+            .when(state.section != Section::Workbench, |body| body.child(self.theme_preview_card(&document, cx)))
             .child(controls::segmented_control(
                 "workshop-mode",
                 [
-                    (tr("Светлая палитра", "Light palette"), !state.dark),
-                    (tr("Тёмная палитра", "Dark palette"), state.dark),
+                    (tr("themes.light_palette"), !state.dark),
+                    (tr("themes.dark_palette"), state.dark),
                 ],
                 cx,
                 |index, button| {
@@ -630,9 +784,11 @@ impl Workspace {
             .child(controls::segmented_control(
                 "workshop-section",
                 [
-                    (tr("Цвета", "Colors"), state.section == Section::Palette),
-                    (tr("Формы", "Geometry"), state.section == Section::Geometry),
-                    (tr("Панели", "Panels"), state.section == Section::Layout),
+                    (tr("themes.colors"), state.section == Section::Palette),
+                    (tr("themes.geometry"), state.section == Section::Geometry),
+                    (tr("themes.colors.panels"), state.section == Section::Layout),
+                    (tr("themes.components"), state.section == Section::Components),
+                    (tr("themes.workbench"), state.section == Section::Workbench),
                 ],
                 cx,
                 |index, button| {
@@ -640,18 +796,19 @@ impl Workspace {
                         .disabled(busy)
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.theme_workshop.section =
-                                [Section::Palette, Section::Geometry, Section::Layout][index];
+                                [Section::Palette, Section::Geometry, Section::Layout, Section::Components, Section::Workbench][index];
                             cx.notify();
                         }))
                 },
             ))
+            .when(state.section == Section::Workbench, |body| body.child(self.workbench_body(cx)))
             .when(state.section == Section::Palette, |body| {
                 body.child(
                     div().flex().flex_wrap().gap_3().children(
                         COLOR_KEYS
                             .into_iter()
                             .enumerate()
-                            .map(|(index, (key, ru, en))| {
+                            .map(|(index, (key, label_key))| {
                                 let field = &editor.colors[state.dark as usize][index];
                                 let value = field.read(cx).value();
                                 let valid = themes::parse_hex(value.trim());
@@ -665,7 +822,7 @@ impl Workspace {
                                         div()
                                             .text_xs()
                                             .text_color(colors.muted_foreground)
-                                            .child(tr(ru, en)),
+                                            .child(tr(label_key)),
                                     )
                                     .child(
                                         div()
@@ -732,7 +889,7 @@ impl Workspace {
                         .filter(|(metric, _)| {
                             matches!(
                                 (state.section, metric),
-                                (Section::Layout, Metric::Width(_))
+                                (Section::Layout, Metric::Width(_)) | (Section::Components, Metric::Popup(_, _) | Metric::Control(_))
                                     | (
                                         Section::Geometry,
                                         Metric::Radius
@@ -745,23 +902,40 @@ impl Workspace {
                         .map(|(metric, slider)| {
                             let (label, value) = match metric {
                                 Metric::Radius => (
-                                    tr("Скругление элементов", "Corner radius"),
+                                    tr("themes.corner_radius").to_owned(),
                                     document.geometry.radius as f32,
                                 ),
                                 Metric::LargeRadius => (
-                                    tr("Скругление окон", "Large corner radius"),
+                                    tr("themes.large_corner_radius").to_owned(),
                                     document.geometry.large_radius as f32,
                                 ),
                                 Metric::Presence => (
-                                    tr("Форма индикатора статуса", "Status indicator radius"),
+                                    tr("themes.status_indicator_radius").to_owned(),
                                     document.geometry.presence_radius as f32,
                                 ),
                                 Metric::Font => (
-                                    tr("Размер текста", "Font size"),
+                                    tr("themes.font_size").to_owned(),
                                     document.geometry.font_size as f32,
                                 ),
                                 Metric::Width(panel) => {
-                                    (panel_label(*panel), document.layout.widths.get(*panel))
+                                    (panel_label(*panel).to_owned(), document.layout.widths.get(*panel))
+                                }
+                                Metric::Control(metric) => {
+                                    let style=&document.components.controls;
+                                    let (label,value)=match metric {ControlMetric::Radius=>(tr("themes.radius"),style.radius.unwrap_or(document.geometry.radius) as f32),ControlMetric::Height=>(tr("themes.button_and_field_height"),style.height as f32),ControlMetric::Row=>(tr("themes.row_height"),style.row_height as f32),ControlMetric::Padding=>(tr("themes.button_padding"),style.padding as f32)};
+                                    (format!("{} · {label}",tr("themes.controls")),value)
+                                }
+                                Metric::Popup(menu, metric) => {
+                                    let style = if *menu { &document.components.menu } else { &document.components.popover };
+                                    let (label, value) = match metric {
+                                        PopupMetric::Radius => (tr("themes.radius"), style.radius.unwrap_or(document.geometry.radius) as f32),
+                                        PopupMetric::Row => (tr("themes.row_height_2"), style.row_height as f32),
+                                        PopupMetric::Padding => (tr("themes.padding"), style.padding as f32),
+                                        PopupMetric::Enter => (tr("themes.enter_ms"), style.enter_ms as f32),
+                                        PopupMetric::Exit => (tr("themes.exit_ms"), style.exit_ms as f32),
+                                        PopupMetric::Offset => (tr("themes.animation_offset"), style.offset as f32),
+                                    };
+                                    (format!("{} · {label}", if *menu {tr("themes.menus")}else{tr("themes.popovers")}), value)
                                 }
                             };
                             div()
@@ -776,30 +950,50 @@ impl Workspace {
                                         .gap_2()
                                         .text_sm()
                                         .child(label)
-                                        .child(format!("{} px", value as u16)),
+                                        .child(format!("{} {}", value as u16, if matches!(metric, Metric::Popup(_, PopupMetric::Enter | PopupMetric::Exit)) {tr("units.milliseconds")}else{tr("units.pixels")})),
                                 )
                                 .child(Slider::new(slider).horizontal().disabled(busy))
                         }),
                 )
+            })
+            .when(state.section == Section::Components, |body| {
+                body.child(div().text_sm().text_color(colors.muted_foreground).child(tr("themes.menus_popovers_and_controls_have_independent_styles_empty_colors_inherit_th")))
+                .child(controls::segmented_control("component-variant", [(tr("themes.light"), !state.dark), (tr("themes.dark"), state.dark)], cx, |index, button| button.on_click(cx.listener(move |view, _, _, cx| {
+                    view.theme_workshop.dark = index == 1; view.theme_workshop.picker = None; view.queue_theme_preview(cx); cx.notify();
+                }))))
+                .child(div().flex().flex_wrap().gap_3().children((0..15).map(|index| {
+                    let field = &editor.component_colors[state.dark as usize][index];
+                    let value = field.read(cx).value();
+                    let preview = themes::parse_hex(value.trim()).unwrap_or(colors.popover);
+                    let name = component_color_label(index);
+                    div().min_w(px(160.)).flex_1().flex().flex_col().gap_1()
+                        .child(div().text_xs().child(name))
+                        .child(div().flex().gap_2().items_center()
+                            .child(Button::new(("component-color", index)).ghost().size(px(30.)).p_1().disabled(busy)
+                                .child(div().size(px(22.)).rounded(Theme::global(cx).radius).bg(preview).border_1().border_color(colors.border))
+                                .on_click(cx.listener(move |view, _, _, cx| { view.theme_workshop.picker = Some(COLOR_KEYS.len() + index); cx.notify(); })))
+                            .child(div().flex_1().min_w(px(0.)).child(Input::new(field).disabled(busy))))
+                })))
+                .when_some(state.picker.filter(|index| *index >= COLOR_KEYS.len()), |body, _| body.child(self.workshop_spectrum(cx)))
             })
             .when(state.section == Section::Geometry, |body| {
                 body.children(
                     [
                         (
                             "workshop-avatars",
-                            tr("Круглые аватары", "Round avatars"),
+                            tr("themes.round_avatars"),
                             document.geometry.round_avatars,
                             0,
                         ),
                         (
                             "workshop-gloss",
-                            tr("Глянец и градиенты панелей", "Glossy panel gradients"),
+                            tr("themes.glossy_panel_gradients"),
                             document.geometry.gloss,
                             1,
                         ),
                         (
                             "workshop-shadows",
-                            tr("Тени компонентов", "Component shadows"),
+                            tr("themes.component_shadows"),
                             document.geometry.shadows,
                             2,
                         ),
@@ -829,9 +1023,9 @@ impl Workspace {
                 let positions = document.layout.positions;
                 body.children(
                     [
-                        (tr("Навигация", "Navigation"), positions.navigation, 0),
-                        (tr("Участники", "Members"), positions.members, 1),
-                        (tr("Список друзей", "Friends list"), positions.friends, 2),
+                        (tr("themes.navigation"), positions.navigation, 0),
+                        (tr("common.members"), positions.members, 1),
+                        (tr("themes.friends_list"), positions.friends, 2),
                     ]
                     .map(|(label, side, target)| {
                         div()
@@ -846,8 +1040,8 @@ impl Workspace {
                                     _ => "friends-side",
                                 },
                                 [
-                                    (tr("Слева", "Left"), side == Side::Left),
-                                    (tr("Справа", "Right"), side == Side::Right),
+                                    (tr("themes.left"), side == Side::Left),
+                                    (tr("themes.right"), side == Side::Right),
                                 ],
                                 cx,
                                 |index, button| {
@@ -881,18 +1075,18 @@ impl Workspace {
                 .child(
                     div()
                         .text_sm()
-                        .child(tr("Панель участников", "Members panel")),
+                        .child(tr("themes.members_panel")),
                 )
                 .child(controls::segmented_control(
                     "members-visibility",
                     [
-                        (tr("Авто", "Auto"), positions.members_visible.is_none()),
+                        (tr("themes.auto"), positions.members_visible.is_none()),
                         (
-                            tr("Показать", "Show"),
+                            tr("themes.show"),
                             positions.members_visible == Some(true),
                         ),
                         (
-                            tr("Скрыть", "Hide"),
+                            tr("themes.hide"),
                             positions.members_visible == Some(false),
                         ),
                     ],
@@ -965,27 +1159,21 @@ impl Workspace {
                     .items_center()
                     .gap_2()
                     .child(
-                        controls::icon_action(
-                            "theme-copy",
-                            tr("Создать копию", "Create copy"),
-                            COPY,
-                        )
-                        .disabled(busy)
-                        .on_click(
-                            cx.listener(|view, _, window, cx| {
+                        controls::icon_action("theme-copy", tr("themes.create_copy"), COPY)
+                            .disabled(busy)
+                            .on_click(cx.listener(|view, _, window, cx| {
                                 view.clone_workshop_theme(window, cx)
-                            }),
-                        ),
+                            })),
                     )
                     .child(
-                        controls::labelled_action("theme-import", tr("Импорт", "Import"))
+                        controls::labelled_action("theme-import", tr("themes.import"))
                             .disabled(busy)
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.import_workshop_theme(window, cx)
                             })),
                     )
                     .child(
-                        controls::labelled_action("theme-export", tr("Экспорт", "Export"))
+                        controls::labelled_action("theme-export", tr("themes.export"))
                             .disabled(busy || validation.is_some())
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.export_workshop_theme(window, cx)
@@ -994,7 +1182,7 @@ impl Workspace {
                     .child(
                         controls::switch_row(
                             "theme-live",
-                            tr("Живой предпросмотр", "Live preview"),
+                            tr("themes.live_preview"),
                             state.live,
                             cx,
                         )
@@ -1039,7 +1227,7 @@ impl Workspace {
                     .child(
                         controls::icon_action(
                             "theme-reset",
-                            tr("Сбросить изменения", "Reset changes"),
+                            tr("themes.reset_changes"),
                             ROTATE_LEFT,
                         )
                         .disabled(busy || !dirty)
@@ -1050,17 +1238,27 @@ impl Workspace {
                         ),
                     )
                     .child(
-                        controls::labelled_action("theme-close", tr("Закрыть", "Close")).on_click(
-                            cx.listener(|view, _, window, cx| view.close_modal(window, cx)),
-                        ),
+                        controls::labelled_action(
+                            "theme-close",
+                            if self
+                                .modal
+                                .as_ref()
+                                .is_some_and(|modal| modal.return_to_settings.is_some())
+                            {
+                                tr("common.back")
+                            } else {
+                                tr("common.close")
+                            },
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| view.close_modal(window, cx))),
                     )
                     .child(
                         controls::labelled_action(
                             "theme-apply",
                             if busy {
-                                tr("Сохранение…", "Saving…")
+                                tr("themes.saving")
                             } else {
-                                tr("Сохранить и применить", "Save and apply")
+                                tr("themes.save_and_apply")
                             },
                         )
                         .primary()
@@ -1159,13 +1357,15 @@ impl Workspace {
                                     .min_w(px(0.))
                                     .text_sm()
                                     .text_color(palette.color("text"))
-                                    .child(tr("Пример сообщения", "Message preview")),
+                                    .child(tr("themes.message_preview")),
                             ),
                     )
-                    .child(div().text_sm().text_color(palette.color("muted")).child(tr(
-                        "Так будут выглядеть сообщения.",
-                        "This is how messages will look.",
-                    )))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.color("muted"))
+                            .child(tr("themes.this_is_how_messages_will_look")),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1179,7 +1379,7 @@ impl Workspace {
                                     .rounded(radius)
                                     .bg(palette.color("selection"))
                                     .text_color(palette.color("text"))
-                                    .child(tr("Выделенный текст", "Selected text")),
+                                    .child(tr("themes.selected_text")),
                             )
                             .child(
                                 div()
@@ -1189,7 +1389,7 @@ impl Workspace {
                                     .rounded(radius)
                                     .bg(palette.color("primary"))
                                     .text_color(palette.color("primaryText"))
-                                    .child(tr("Кнопка", "Button")),
+                                    .child(tr("themes.button")),
                             ),
                     ),
             )
@@ -1197,9 +1397,32 @@ impl Workspace {
 }
 fn panel_label(panel: Panel) -> &'static str {
     match panel {
-        Panel::Channels => tr("Каналы", "Channels"),
-        Panel::Conversations => tr("Переписки", "Conversations"),
-        Panel::Friends => tr("Список друзей", "Friends list"),
-        Panel::Members => tr("Участники", "Members"),
+        Panel::Channels => tr("themes.channels"),
+        Panel::Conversations => tr("themes.conversations"),
+        Panel::Friends => tr("themes.friends_list"),
+        Panel::Members => tr("common.members"),
     }
+}
+
+fn component_color_label(index: usize) -> String {
+    let offset = if index < 8 { index % 4 } else { index - 8 };
+    let label = match offset {
+        0 => tr("themes.colors.background"),
+        1 => tr("themes.colors.text"),
+        2 => tr("themes.colors.hover"),
+        3 => tr("themes.border"),
+        4 => tr("themes.pressed"),
+        5 => tr("themes.disabled_background"),
+        _ => tr("themes.disabled_text"),
+    };
+    format!(
+        "{} · {label}",
+        if index < 4 {
+            tr("themes.menus")
+        } else if index < 8 {
+            tr("themes.popovers")
+        } else {
+            tr("themes.controls")
+        }
+    )
 }

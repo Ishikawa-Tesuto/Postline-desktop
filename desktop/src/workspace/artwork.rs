@@ -226,7 +226,7 @@ fn crop_mask(left: f32, top: f32, width: f32, height: f32, round: bool) -> impl 
 fn load_image(path: &Path) -> anyhow::Result<DynamicImage> {
     ensure!(
         path.metadata()?.len() <= 24 * 1024 * 1024,
-        tr("Файл превышает 24 МБ.", "The file exceeds 24 MB.")
+        tr("artwork.the_file_exceeds_24_mb")
     );
     let mut reader = ImageReader::open(path)?.with_guessed_format()?;
     let mut limits = Limits::default();
@@ -234,14 +234,13 @@ fn load_image(path: &Path) -> anyhow::Result<DynamicImage> {
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
-    let mut decoder = reader.into_decoder().context(tr(
-        "Не удалось открыть изображение.",
-        "Could not open the image.",
-    ))?;
+    let mut decoder = reader
+        .into_decoder()
+        .context(tr("artwork.could_not_open_the_image"))?;
     ensure!(
         u64::from(decoder.dimensions().0) * u64::from(decoder.dimensions().1) <= 24_000_000
             && decoder.total_bytes() <= 128 * 1024 * 1024,
-        tr("Слишком большое изображение.", "The image is too large.")
+        tr("artwork.the_image_is_too_large")
     );
     let orientation = decoder.orientation()?;
     let mut image = DynamicImage::from_decoder(decoder)?;
@@ -276,7 +275,7 @@ impl Workspace {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(tr("Выбрать изображение", "Choose image").into()),
+            prompt: Some(tr("artwork.choose_image").into()),
         });
         let runtime = self.runtime.clone();
         cx.spawn_in(window, async move |view, cx| {
@@ -341,9 +340,9 @@ impl Workspace {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        view.artwork_error = Some(crate::locale::localized_format!(
-                            "Не удалось открыть файл · {error}",
-                            "Could not open the file · {error}"
+                        view.artwork_error = Some(crate::locale::tf!(
+                            "artwork.could_not_open_the_file",
+                            error = error
                         ))
                     }
                 }
@@ -417,9 +416,9 @@ impl Workspace {
                         if let Some(editor) = view.artwork.as_mut() {
                             editor.pending = false;
                         }
-                        view.artwork_error = Some(crate::locale::localized_format!(
-                            "Не удалось загрузить изображение · {error}",
-                            "Could not upload the image · {error}"
+                        view.artwork_error = Some(crate::locale::tf!(
+                            "artwork.could_not_upload_the_image",
+                            error = error
                         ));
                     }
                 }
@@ -540,7 +539,7 @@ impl Workspace {
                             .gap_2()
                             .flex_1()
                             .min_w(px(145.))
-                            .child(div().text_sm().child(tr("Масштаб", "Zoom")))
+                            .child(div().text_sm().child(tr("artwork.zoom")))
                             .child(
                                 div()
                                     .flex_1()
@@ -551,19 +550,19 @@ impl Workspace {
                         [
                             (
                                 "rotate-left",
-                                tr("Повернуть влево", "Rotate left"),
+                                tr("artwork.rotate_left"),
                                 crate::server_icons::ROTATE_LEFT,
                                 3,
                             ),
                             (
                                 "rotate-right",
-                                tr("Повернуть вправо", "Rotate right"),
+                                tr("artwork.rotate_right"),
                                 crate::server_icons::ROTATE_RIGHT,
                                 1,
                             ),
                             (
                                 "mirror-image",
-                                tr("Отразить", "Flip horizontally"),
+                                tr("artwork.flip_horizontally"),
                                 crate::server_icons::FLIP,
                                 0,
                             ),
@@ -595,7 +594,7 @@ impl Workspace {
                     .items_center()
                     .gap_2()
                     .child(
-                        super::controls::labelled_action("reset-artwork", tr("Сбросить", "Reset"))
+                        super::controls::labelled_action("reset-artwork", tr("common.reset"))
                             .ghost()
                             .disabled(editor.pending)
                             .on_click(cx.listener(|view, _, window, cx| {
@@ -618,7 +617,7 @@ impl Workspace {
                             .child(format!("{out_w} × {out_h}")),
                     )
                     .child(
-                        super::controls::labelled_action("cancel-artwork", tr("Отмена", "Cancel"))
+                        super::controls::labelled_action("cancel-artwork", tr("common.cancel"))
                             .ghost()
                             .disabled(editor.pending)
                             .on_click(
@@ -629,9 +628,9 @@ impl Workspace {
                         super::controls::labelled_action(
                             "save-artwork",
                             if editor.pending {
-                                tr("Загрузка…", "Loading…")
+                                tr("common.loading")
                             } else {
-                                tr("Применить", "Apply")
+                                tr("common.apply")
                             },
                         )
                         .primary()

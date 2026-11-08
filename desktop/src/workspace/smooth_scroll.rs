@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{canvas, point, px, AppContext, Context, IntoElement, ScrollHandle, WeakEntity, Window};
+use gpui::{canvas, point, px, Context, IntoElement, ScrollHandle, WeakEntity, Window};
 
 use super::Workspace;
 

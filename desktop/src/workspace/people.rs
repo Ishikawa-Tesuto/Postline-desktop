@@ -85,8 +85,14 @@ pub(super) fn portrait_radius(size: Pixels, cx: &App) -> Pixels {
 }
 
 pub(super) fn rounded_portraits(cx: &App) -> bool {
-    let document=cx.global::<crate::appearance::themes::ThemeLibrary>().effective_ref();
-    if document.paper_style(){Theme::global(cx).radius>px(0.)}else{document.geometry.round_avatars}
+    let document = cx
+        .global::<crate::appearance::themes::ThemeLibrary>()
+        .effective_ref();
+    if document.paper_style() {
+        Theme::global(cx).radius > px(0.)
+    } else {
+        document.geometry.round_avatars
+    }
 }
 
 pub(super) fn portrait(name: &str, size: Pixels, image: Option<Arc<RenderImage>>, cx: &App) -> Div {
@@ -230,11 +236,15 @@ impl Workspace {
                         if view.author_avatar_source(
                             &message.author_id,
                             message.author_avatar_url.as_deref(),
-                        ) == Some(&source) || message.embeds.iter().any(|e| {
-                            e.image_url.as_ref() == Some(&source) || e.thumbnail_url.as_ref() == Some(&source)
-                                || e.author.as_ref().and_then(|a| a.icon_url.as_ref()) == Some(&source)
-                                || e.footer.as_ref().and_then(|a| a.icon_url.as_ref()) == Some(&source)
-                        })
+                        ) == Some(&source)
+                            || message.embeds.iter().any(|e| {
+                                e.image_url.as_ref() == Some(&source)
+                                    || e.thumbnail_url.as_ref() == Some(&source)
+                                    || e.author.as_ref().and_then(|a| a.icon_url.as_ref())
+                                        == Some(&source)
+                                    || e.footer.as_ref().and_then(|a| a.icon_url.as_ref())
+                                        == Some(&source)
+                            })
                         {
                             view.refresh_message_row(index);
                         }
@@ -251,11 +261,11 @@ impl Workspace {
 /// nicknames, roles and artwork, not the presence color or shape.
 pub(super) fn presence_label(status: &str) -> &'static str {
     match status {
-        "online" => crate::locale::tr("В сети", "Online"),
-        "idle" => crate::locale::tr("Не активен", "Idle"),
-        "dnd" => crate::locale::tr("Не беспокоить", "Do not disturb"),
-        "invisible" => crate::locale::tr("Невидимый", "Invisible"),
-        _ => crate::locale::tr("Не в сети", "Offline"),
+        "online" => crate::locale::tr("common.online"),
+        "idle" => crate::locale::tr("common.idle"),
+        "dnd" => crate::locale::tr("common.do_not_disturb"),
+        "invisible" => crate::locale::tr("common.invisible"),
+        _ => crate::locale::tr("common.offline"),
     }
 }
 

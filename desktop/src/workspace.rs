@@ -1,4 +1,5 @@
 use crate::locale::tr;
+mod account_popover;
 mod artwork;
 mod channel_layout;
 mod channel_list;
@@ -8,30 +9,37 @@ mod drafts;
 mod embeds;
 mod home;
 mod inbox;
+mod localization;
 mod members;
-mod notifications;
+mod menus;
 pub(crate) mod modals;
 mod motion;
+mod notifications;
 mod panels;
 mod people;
 mod profiles;
 mod render;
-mod security;
 mod search;
+mod security;
 mod selection;
+mod server_settings;
 mod smooth_scroll;
 mod theme_workshop;
-mod server_settings;
 
-use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
-    px, AppContext, ClipboardItem, Context, Entity, ListAlignment, ListOffset, ListScrollEvent, ListState, RenderImage, Window,
+    px, AppContext, ClipboardItem, Context, Entity, ListAlignment, ListOffset, ListScrollEvent,
+    ListState, RenderImage, Window,
 };
 use gpui_component::input::InputState;
 use postline_core::{
-    watch_channel, watch_presence, Api, Category, Channel, Delta, GatewayEvent, PresenceEvent, History, Member, Server,
-    ServerAccess, Session, Timeline, TimelineChange, PAGE_SIZE,
+    watch_channel, watch_presence, Api, Category, Channel, Delta, GatewayEvent, History, Member,
+    PresenceEvent, Server, ServerAccess, Session, Timeline, TimelineChange, PAGE_SIZE,
 };
 use tokio::{
     runtime::Handle,
@@ -57,22 +65,22 @@ enum ServerAction {
 impl ServerAction {
     fn title(self) -> &'static str {
         match self {
-            Self::Create => tr("Создать сервер", "Create server"),
-            Self::Join => tr("Вступить по коду", "Join by code"),
+            Self::Create => tr("app.create_server"),
+            Self::Join => tr("app.join_by_code"),
         }
     }
 
     fn confirmation(self) -> &'static str {
         match self {
-            Self::Create => tr("Создать", "Create"),
-            Self::Join => tr("Вступить", "Join"),
+            Self::Create => tr("common.create"),
+            Self::Join => tr("app.join"),
         }
     }
 
     fn placeholder(self) -> &'static str {
         match self {
-            Self::Create => tr("Название сервера", "Server name"),
-            Self::Join => tr("Код приглашения", "Invite code"),
+            Self::Create => tr("common.server_name"),
+            Self::Join => tr("app.invite_code"),
         }
     }
 }
@@ -103,6 +111,13 @@ pub struct Workspace {
     modal_content_surface: Entity<render::WorkspaceSurface>,
     menu_surface: Entity<render::WorkspaceSurface>,
     profile_menu_surface: Entity<render::WorkspaceSurface>,
+    mini_profile_surface: Entity<render::WorkspaceSurface>,
+    mini_profile: Option<profiles::MiniProfile>,
+    mini_profile_sequence: u64,
+    account_popup_surface: Entity<render::WorkspaceSurface>,
+    account_popup: Option<account_popover::AccountPopup>,
+    account_popup_sequence: u64,
+    folder_popup_surface: Entity<render::WorkspaceSurface>,
     api: Api,
     runtime: Handle,
     email: Entity<InputState>,
@@ -127,7 +142,7 @@ pub struct Workspace {
     chat_focus: gpui::FocusHandle,
     selection: Option<selection::Selection>,
     editing: Option<chat::EditingMessage>,
-    context_menu: Option<chat::ContextMenu>,
+    context_menu: Option<menus::ContextMenu>,
     delete_pending: bool,
     delete_error: Option<String>,
     modal: Option<modals::OpenModal>,
@@ -204,7 +219,7 @@ pub struct Workspace {
     live: bool,
     before: Option<u64>,
     older: Option<PendingPage>,
-    connection: String,
+    connection: postline_core::locale::Text,
     notice: Option<String>,
 }
 
@@ -214,7 +229,9 @@ impl Workspace {
         let handle = window.window_handle();
         cx.observe_keystrokes(move |view, event, window, cx| {
             if window.window_handle() == handle {
-                if view.note_ui_activity() { cx.notify(); }
+                if view.note_ui_activity() {
+                    cx.notify();
+                }
                 view.focus_composer_on_typing(event, window, cx);
             }
         })
@@ -225,7 +242,7 @@ impl Workspace {
         });
         let draft = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(tr("Написать сообщение", "Write a message"))
+                .placeholder(tr("common.write_a_message"))
                 .auto_grow(1, 5)
         });
         cx.subscribe(
@@ -248,13 +265,17 @@ impl Workspace {
                         view.search.advanced_mode = view.modal.as_ref().is_some_and(|modal| {
                             matches!(&modal.content, modals::ModalContent::Search)
                         });
-                        if view.session.is_some() { view.run_search(false, cx); }
+                        if view.session.is_some() {
+                            view.run_search(false, cx);
+                        }
                     }
                     gpui_component::input::InputEvent::Change => {
                         view.search_query_changed(cx);
                     }
                     gpui_component::input::InputEvent::Focus => {
                         if view.session.is_some() && view.modal.is_none() {
+                            view.mini_profile = None;
+                            view.account_mini_open = false;
                             view.hide_inbox_for_search(cx);
                             view.search.quick_open = true;
                             view.search.advanced_mode = false;
@@ -264,7 +285,8 @@ impl Workspace {
                     _ => {}
                 }
             },
-        ).detach();
+        )
+        .detach();
         let list = ListState::new(0, ListAlignment::Bottom, px(480.0));
         let scroll_view = workspace.downgrade();
         list.set_scroll_handler(move |event: &ListScrollEvent, _, cx| {
@@ -272,12 +294,18 @@ impl Workspace {
                 // Ignore stale events after channel changes and list resets.
                 if event.count == view.timeline.items().len() && view.channel.is_some() {
                     let at_bottom = !event.is_scrolled;
-                    if view.history_at_bottom != at_bottom || (at_bottom && view.new_messages_away > 0) {
+                    if view.history_at_bottom != at_bottom
+                        || (at_bottom && view.new_messages_away > 0)
+                    {
                         view.history_at_bottom = at_bottom;
-                        if at_bottom { view.new_messages_away = 0; }
+                        if at_bottom {
+                            view.new_messages_away = 0;
+                        }
                         cx.notify();
                     }
-                    if at_bottom && !view.looking_at_history { view.mark_current_read(cx); }
+                    if at_bottom && !view.looking_at_history {
+                        view.mark_current_read(cx);
+                    }
                 }
             });
         });
@@ -286,9 +314,12 @@ impl Workspace {
                 // Animation surfaces notify themselves, leaving this sibling clean.
                 // Data and appearance changes still rebuild the live interface.
                 cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
-                cx.observe_global::<gpui_component::Theme>(|_, cx| cx.notify()).detach();
-                cx.observe_global::<crate::appearance::AppearancePreferences>(|_, cx| cx.notify()).detach();
-                cx.observe_global::<crate::appearance::ThemeOverrides>(|_, cx| cx.notify()).detach();
+                cx.observe_global::<gpui_component::Theme>(|_, cx| cx.notify())
+                    .detach();
+                cx.observe_global::<crate::appearance::AppearancePreferences>(|_, cx| cx.notify())
+                    .detach();
+                cx.observe_global::<crate::appearance::ThemeOverrides>(|_, cx| cx.notify())
+                    .detach();
                 render::WorkspaceSurface::Base(workspace.downgrade())
             }),
             history_surface: cx.new(|cx| {
@@ -308,23 +339,40 @@ impl Workspace {
                 render::WorkspaceSurface::ModalContent(workspace.downgrade())
             }),
             menu_surface: cx.new(|_| render::WorkspaceSurface::Menu(workspace.downgrade())),
-            profile_menu_surface: cx.new(|_| render::WorkspaceSurface::ProfileMenu(workspace.downgrade())),
+            profile_menu_surface: cx
+                .new(|_| render::WorkspaceSurface::ProfileMenu(workspace.downgrade())),
+            mini_profile_surface: cx
+                .new(|_| render::WorkspaceSurface::MiniProfile(workspace.downgrade())),
+            mini_profile: None,
+            mini_profile_sequence: 0,
+            account_popup_surface: cx.new(|cx| {
+                cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+                cx.observe_global::<gpui_component::Theme>(|_, cx| cx.notify())
+                    .detach();
+                cx.observe_global::<crate::appearance::AppearancePreferences>(|_, cx| cx.notify())
+                    .detach();
+                render::WorkspaceSurface::AccountPopup(workspace.downgrade())
+            }),
+            account_popup: None,
+            account_popup_sequence: 0,
+            folder_popup_surface: cx.new(|cx| {
+                cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+                cx.observe_global::<gpui_component::Theme>(|_, cx| cx.notify())
+                    .detach();
+                render::WorkspaceSurface::FolderPopup(workspace.downgrade())
+            }),
             api,
             runtime,
-            email: cx.new(|cx| {
-                InputState::new(window, cx).placeholder(tr("Электронная почта", "Email"))
-            }),
-            username: cx.new(|cx| {
-                InputState::new(window, cx).placeholder(tr("Имя пользователя", "Username"))
-            }),
+            email: cx.new(|cx| InputState::new(window, cx).placeholder(tr("common.email"))),
+            username: cx.new(|cx| InputState::new(window, cx).placeholder(tr("app.username"))),
             password: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder(tr("Пароль", "Password"))
+                    .placeholder(tr("common.password"))
                     .masked(true)
             }),
             confirm_password: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder(tr("Повторите пароль", "Confirm password"))
+                    .placeholder(tr("common.confirm_password"))
                     .masked(true)
             }),
             auth_mode: AuthMode::SignIn,
@@ -421,7 +469,7 @@ impl Workspace {
             live: false,
             before: None,
             older: None,
-            connection: String::new(),
+            connection: Default::default(),
             notice: None,
         }
     }
@@ -430,21 +478,38 @@ impl Workspace {
     /// Mouse movement normally updates the timestamp without invalidating the UI.
     fn note_ui_activity(&mut self) -> bool {
         self.last_ui_activity = Instant::now();
-        self.presence_activity.as_ref().is_some_and(|tx| tx.send_if_modified(|idle| {
-            if *idle { *idle = false; true } else { false }
-        }))
+        self.presence_activity.as_ref().is_some_and(|tx| {
+            tx.send_if_modified(|idle| {
+                if *idle {
+                    *idle = false;
+                    true
+                } else {
+                    false
+                }
+            })
+        })
     }
 
     fn update_presence_idle(&mut self) -> bool {
         let should_idle = self.last_ui_activity.elapsed() >= Duration::from_secs(5 * 60);
-        self.presence_activity.as_ref().is_some_and(|tx| tx.send_if_modified(|idle| {
-            if *idle != should_idle { *idle = should_idle; true } else { false }
-        }))
+        self.presence_activity.as_ref().is_some_and(|tx| {
+            tx.send_if_modified(|idle| {
+                if *idle != should_idle {
+                    *idle = should_idle;
+                    true
+                } else {
+                    false
+                }
+            })
+        })
     }
 
     fn own_presence_status(&self) -> &str {
         if self.presence_mode == "online"
-            && self.presence_activity.as_ref().is_some_and(|tx| *tx.borrow())
+            && self
+                .presence_activity
+                .as_ref()
+                .is_some_and(|tx| *tx.borrow())
         {
             "idle"
         } else {
@@ -455,34 +520,50 @@ impl Workspace {
     /// Starts when the account signs in, not when a channel is selected.
     fn start_global_presence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.load_notifications(cx);
-        if let Some(watch) = self.presence_watch.take() { watch.abort(); }
-        let Some(session) = self.session.clone() else { return; };
+        if let Some(watch) = self.presence_watch.take() {
+            watch.abort();
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
         let user_id = session.user.id.clone();
         let revision = self.account_revision;
         let api = self.api.clone();
         let status_session = session.clone();
-        let status_task = self.runtime.spawn(async move { api.my_presence(&status_session).await });
+        let status_task = self
+            .runtime
+            .spawn(async move { api.my_presence(&status_session).await });
         cx.spawn(async move |view, cx| {
             let result = status_task.await;
             let _ = view.update(cx, |view, cx| {
-                if view.account_revision != revision || view.presence_pending { return; }
+                if view.account_revision != revision || view.presence_pending {
+                    return;
+                }
                 if let Ok(Ok(status)) = result {
                     view.presence_mode = status;
                     cx.notify();
                 }
             });
-        }).detach();
+        })
+        .detach();
 
         self.last_ui_activity = Instant::now();
         let (activity_tx, activity_rx) = watch::channel(false);
         self.presence_activity = Some(activity_tx);
         let (sender, mut receiver) = mpsc::channel(128);
-        let watch = self.runtime.spawn(watch_presence(self.api.clone(), session, sender, activity_rx));
+        let watch = self.runtime.spawn(watch_presence(
+            self.api.clone(),
+            session,
+            sender,
+            activity_rx,
+        ));
         self.presence_watch = Some(watch.abort_handle());
         cx.spawn_in(window, async move |view, cx| {
             while let Some(event) = receiver.recv().await {
                 let result = view.update_in(cx, |view, window, cx| {
-                    if view.account_revision != revision { return false; }
+                    if view.account_revision != revision {
+                        return false;
+                    }
                     match event {
                         PresenceEvent::Connected => {
                             // Reject pre-reconnect HTTP preferences; the gateway
@@ -492,18 +573,28 @@ impl Workspace {
                             view.load_inbox(false, cx);
                         }
                         PresenceEvent::InboxUpdate => view.invalidate_inbox(cx),
-                        PresenceEvent::ReadState { channel_id, last_read_id } => view.apply_inbox_read(&channel_id, last_read_id, cx),
-                        PresenceEvent::Update { user_id: ref target, status: ref next } => {
+                        PresenceEvent::ReadState {
+                            channel_id,
+                            last_read_id,
+                        } => view.apply_inbox_read(&channel_id, last_read_id, cx),
+                        PresenceEvent::Update {
+                            user_id: ref target,
+                            status: ref next,
+                        } => {
                             if target != &user_id {
                                 view.home.update_friend_presence(target, next);
                                 if let Some(Ok(members)) = &mut view.server_members {
                                     for member in members {
-                                        if member.user_id == *target { member.status = Some(next.clone()); }
+                                        if member.user_id == *target {
+                                            member.status = Some(next.clone());
+                                        }
                                     }
                                 }
                             }
                         }
-                        PresenceEvent::Notification(event) => view.receive_notification(*event, window, cx),
+                        PresenceEvent::Notification(event) => {
+                            view.receive_notification(*event, window, cx)
+                        }
                         PresenceEvent::NotificationSettings(preferences) => {
                             if preferences.revision >= view.notifications.preferences.revision {
                                 view.notifications.preferences = preferences;
@@ -513,39 +604,55 @@ impl Workspace {
                             view.notifications.revision += 1;
                         }
                         PresenceEvent::Preference(ref status) => {
-                            if !view.presence_pending { view.presence_mode = status.clone(); }
+                            if !view.presence_pending {
+                                view.presence_mode = status.clone();
+                            }
                         }
                     }
                     cx.notify();
                     true
                 });
-                if !matches!(result, Ok(true)) { break; }
+                if !matches!(result, Ok(true)) {
+                    break;
+                }
             }
-        }).detach();
+        })
+        .detach();
     }
 
     fn set_global_presence(&mut self, status: &'static str, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else { return; };
-        if self.presence_pending { return; }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if self.presence_pending {
+            return;
+        }
         self.presence_menu_open = false;
         self.account_mini_open = false;
         self.presence_pending = true;
         let revision = self.account_revision;
         let api = self.api.clone();
-        let task = self.runtime.spawn(async move { api.set_presence(&session, status).await });
+        let task = self
+            .runtime
+            .spawn(async move { api.set_presence(&session, status).await });
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |view, cx| {
-                if view.account_revision != revision { return; }
+                if view.account_revision != revision {
+                    return;
+                }
                 view.presence_pending = false;
                 match result {
-                    Ok(Ok(saved)) => { view.presence_mode = saved; }
+                    Ok(Ok(saved)) => {
+                        view.presence_mode = saved;
+                    }
                     Ok(Err(error)) => view.notice = Some(error.to_string()),
                     Err(error) => view.notice = Some(error.to_string()),
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -657,10 +764,9 @@ impl Workspace {
 
         let input = self.server_entry.read(cx).value().trim().to_owned();
         if input.is_empty() {
-            self.server_action_error = Some(crate::locale::localized_format!(
-                "Укажите: {}.",
-                "Enter {}.",
-                action.placeholder()
+            self.server_action_error = Some(crate::locale::tf!(
+                "app.enter",
+                field = action.placeholder()
             ));
             window.refresh();
             cx.notify();
@@ -700,10 +806,8 @@ impl Workspace {
                     }
                     Ok(Err(error)) => view.server_action_error = Some(error.to_string()),
                     Err(error) => {
-                        view.server_action_error = Some(crate::locale::localized_format!(
-                            "Действие прервалось: {error}",
-                            "Action interrupted: {error}"
-                        ))
+                        view.server_action_error =
+                            Some(crate::locale::tf!("app.action_interrupted", error = error))
                     }
                 }
                 window.refresh();
@@ -744,10 +848,7 @@ impl Workspace {
                         Ok(code)
                     }
                     Ok(Err(error)) => Err(error.to_string()),
-                    Err(error) => Err(crate::locale::localized_format!(
-                        "Приглашение прервалось: {error}",
-                        "Invite interrupted: {error}"
-                    )),
+                    Err(error) => Err(crate::locale::tf!("app.invite_interrupted", error = error)),
                 });
                 cx.notify();
             });
@@ -778,7 +879,8 @@ impl Workspace {
     fn clear_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.capture_composer_draft(cx);
         if let Some(channel) = self.channel.as_ref() {
-            self.positions.insert(channel.id.clone(), self.list.logical_scroll_top());
+            self.positions
+                .insert(channel.id.clone(), self.list.logical_scroll_top());
         }
         self.history_at_bottom = true;
         self.new_messages_away = 0;
@@ -837,7 +939,7 @@ impl Workspace {
         let id = channel.id.clone();
         self.channel = Some(channel);
         self.restore_composer_draft(window, cx);
-        self.connection = tr("Подключение…", "Connecting…").into();
+        self.connection = postline_core::locale::Text::key("app.connecting");
         let revision = self.channel_revision;
         let (sender, mut receiver) = mpsc::channel(128);
         let watch = self
@@ -888,14 +990,18 @@ impl Workspace {
                 self.list.reset(self.timeline.items().len());
                 // Loading unread history may request an earlier page immediately.
                 // The channel must be considered live before that request starts.
-                self.connection = tr("В сети", "Online").into();
+                self.connection = postline_core::locale::Text::key("common.online");
                 self.live = true;
                 self.history_at_bottom = true;
                 self.looking_at_history = false;
                 self.jump_pending = false;
                 self.new_messages_away = 0;
                 if let Some((target_channel, target_id)) = self.search_jump_target.clone() {
-                    if self.channel.as_ref().is_some_and(|channel| channel.id == target_channel) {
+                    if self
+                        .channel
+                        .as_ref()
+                        .is_some_and(|channel| channel.id == target_channel)
+                    {
                         self.search_jump_target = None;
                         self.jump_to_message(target_id, cx);
                         return;
@@ -915,7 +1021,9 @@ impl Workspace {
             }
             GatewayEvent::Delta(delta) => {
                 self.invalidate_inbox(cx);
-                if let Some(replay) = &mut self.history_replay { replay.push(delta.clone()); }
+                if let Some(replay) = &mut self.history_replay {
+                    replay.push(delta.clone());
+                }
                 if let Delta::Create(message) = &delta {
                     self.reconcile_outbox_message(message, cx);
                     if self.server.is_none() {
@@ -956,10 +1064,8 @@ impl Workspace {
                 self.older = None;
                 self.history_replay = None;
                 self.jump_pending = false;
-                self.connection = crate::locale::localized_format!(
-                    "Переподключение · {reason}",
-                    "Reconnecting · {reason}"
-                );
+                self.connection =
+                    postline_core::locale::Text::with("app.reconnecting", vec![("reason", reason)]);
                 self.live = false;
             }
             GatewayEvent::Stopped(reason) => {
@@ -967,7 +1073,7 @@ impl Workspace {
                 self.older = None;
                 self.history_replay = None;
                 self.jump_pending = false;
-                self.connection = reason;
+                self.connection = reason.into();
                 self.live = false;
             }
             GatewayEvent::ChannelUnavailable | GatewayEvent::SessionEnded => {
@@ -1021,18 +1127,17 @@ impl Workspace {
                         if let Some(index) = next {
                             view.refresh_message_row(index);
                         }
-                        if view.jump_to_unread { view.go_to_first_unread(cx); }
+                        if view.jump_to_unread {
+                            view.go_to_first_unread(cx);
+                        }
                     }
                     Ok(Err(error)) => {
-                        view.notice = Some(crate::locale::localized_format!(
-                            "История: {error}",
-                            "History: {error}"
-                        ))
+                        view.notice = Some(crate::locale::tf!("app.history", error = error))
                     }
                     Err(error) => {
-                        view.notice = Some(crate::locale::localized_format!(
-                            "Загрузка истории прервалась: {error}",
-                            "Loading history was interrupted: {error}"
+                        view.notice = Some(crate::locale::tf!(
+                            "app.loading_history_was_interrupted",
+                            error = error
                         ))
                     }
                 }
@@ -1045,17 +1150,28 @@ impl Workspace {
     /// Open the first unread message even if it requires loading earlier pages.
     fn go_to_first_unread(&mut self, cx: &mut Context<Self>) {
         self.history_at_bottom = false;
-        let Some(channel) = self.channel.as_ref() else { return; };
-        if self.timeline.items().is_empty() { self.jump_to_unread = false; return; }
-        let last_read = channel.last_read_message_id.as_deref()
-            .and_then(|id| id.parse::<u64>().ok()).unwrap_or(0);
+        let Some(channel) = self.channel.as_ref() else {
+            return;
+        };
+        if self.timeline.items().is_empty() {
+            self.jump_to_unread = false;
+            return;
+        }
+        let last_read = channel
+            .last_read_message_id
+            .as_deref()
+            .and_then(|id| id.parse::<u64>().ok())
+            .unwrap_or(0);
         if self.timeline.items()[0].id > last_read && self.before.is_some() {
             self.jump_to_unread = true;
             self.load_older(cx);
             return;
         }
         self.jump_to_unread = false;
-        let index = self.timeline.items().partition_point(|message| message.id <= last_read);
+        let index = self
+            .timeline
+            .items()
+            .partition_point(|message| message.id <= last_read);
         if index < self.timeline.items().len() {
             self.history_at_bottom = false;
             self.list.scroll_to_reveal_item(index);
@@ -1066,22 +1182,38 @@ impl Workspace {
     /// Only mark messages read after the bottom is visible. Never mark future
     /// messages by omitting the ID, and never mark old context pages as latest.
     fn mark_current_read(&mut self, cx: &mut Context<Self>) {
-        if !self.history_at_bottom || self.looking_at_history { return; }
+        if !self.history_at_bottom || self.looking_at_history {
+            return;
+        }
         let (Some(session), Some(channel), Some(last)) = (
-            self.session.clone(), self.channel.as_ref(), self.timeline.items().last()) else { return; };
-        let previous = channel.last_read_message_id.as_deref()
-            .and_then(|id| id.parse::<u64>().ok()).unwrap_or(0);
+            self.session.clone(),
+            self.channel.as_ref(),
+            self.timeline.items().last(),
+        ) else {
+            return;
+        };
+        let previous = channel
+            .last_read_message_id
+            .as_deref()
+            .and_then(|id| id.parse::<u64>().ok())
+            .unwrap_or(0);
         let id = last.id;
-        if id <= previous || id <= self.read_request_up_to { return; }
+        if id <= previous || id <= self.read_request_up_to {
+            return;
+        }
         let channel_id = channel.id.clone();
         let revision = self.channel_revision;
         self.read_request_up_to = id;
         let api = self.api.clone();
-        let request = self.runtime.spawn(async move { api.mark_read(&session, &channel_id, id).await });
+        let request = self
+            .runtime
+            .spawn(async move { api.mark_read(&session, &channel_id, id).await });
         cx.spawn(async move |view, cx| {
             let result = request.await;
             let _ = view.update(cx, |view, cx| {
-                if revision != view.channel_revision { return; }
+                if revision != view.channel_revision {
+                    return;
+                }
                 match result {
                     Ok(Ok(())) => {
                         if let Some(channel) = &mut view.channel {
@@ -1097,10 +1229,13 @@ impl Workspace {
                         }
                         cx.notify();
                     }
-                    _ => { view.read_request_up_to = 0; }
+                    _ => {
+                        view.read_request_up_to = 0;
+                    }
                 }
             });
-        }).detach();
+        })
+        .detach();
     }
 
     fn begin_history_reload(&mut self) {
@@ -1114,24 +1249,38 @@ impl Workspace {
 
     /// Jump to a reply target, including targets older than the loaded page.
     pub(super) fn jump_to_message(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.jump_pending { return; }
-        if let Ok(index) = self.timeline.items().binary_search_by_key(&id, |message| message.id) {
+        if self.jump_pending {
+            return;
+        }
+        if let Ok(index) = self
+            .timeline
+            .items()
+            .binary_search_by_key(&id, |message| message.id)
+        {
             self.history_at_bottom = false;
             self.list.scroll_to_reveal_item(index);
             cx.notify();
             return;
         }
-        let (Some(session), Some(channel)) = (self.session.clone(), self.channel.as_ref()) else { return; };
+        let (Some(session), Some(channel)) = (self.session.clone(), self.channel.as_ref()) else {
+            return;
+        };
         let channel_id = channel.id.clone();
         self.begin_history_reload();
         let revision = (self.channel_revision, self.stream_revision);
         let api = self.api.clone();
-        let request = self.runtime.spawn(async move { api.history_through(&session, &channel_id, id).await });
+        let request = self
+            .runtime
+            .spawn(async move { api.history_through(&session, &channel_id, id).await });
         cx.spawn(async move |view, cx| {
             let result = request.await;
             let _ = view.update(cx, |view, cx| {
-                if revision != (view.channel_revision, view.stream_revision) { return; }
-                let Some(replay) = view.history_replay.take() else { return; };
+                if revision != (view.channel_revision, view.stream_revision) {
+                    return;
+                }
+                let Some(replay) = view.history_replay.take() else {
+                    return;
+                };
                 view.jump_pending = false;
                 match result {
                     Ok(Ok(history)) => {
@@ -1146,7 +1295,7 @@ impl Workspace {
                             view.history_at_bottom = false;
                             view.list.scroll_to_reveal_item(index);
                         } else {
-                            view.notice = Some(tr("Исходное сообщение удалено.", "Original message was deleted.").into());
+                            view.notice = Some(tr("app.original_message_was_deleted").into());
                         }
                     }
                     Ok(Err(error)) => view.notice = Some(error.to_string()),
@@ -1154,22 +1303,33 @@ impl Workspace {
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
 
     pub(super) fn return_to_latest(&mut self, cx: &mut Context<Self>) {
-        let (Some(session), Some(channel)) = (self.session.clone(), self.channel.as_ref()) else { return; };
-        if self.jump_pending { return; }
+        let (Some(session), Some(channel)) = (self.session.clone(), self.channel.as_ref()) else {
+            return;
+        };
+        if self.jump_pending {
+            return;
+        }
         let channel_id = channel.id.clone();
         self.begin_history_reload();
         let revision = (self.channel_revision, self.stream_revision);
         let api = self.api.clone();
-        let request = self.runtime.spawn(async move { api.history(&session, &channel_id, None).await });
+        let request = self
+            .runtime
+            .spawn(async move { api.history(&session, &channel_id, None).await });
         cx.spawn(async move |view, cx| {
             let result = request.await;
             let _ = view.update(cx, |view, cx| {
-                if revision != (view.channel_revision, view.stream_revision) { return; }
-                let Some(replay) = view.history_replay.take() else { return; };
+                if revision != (view.channel_revision, view.stream_revision) {
+                    return;
+                }
+                let Some(replay) = view.history_replay.take() else {
+                    return;
+                };
                 view.jump_pending = false;
                 match result {
                     Ok(Ok(history)) => {
@@ -1179,7 +1339,10 @@ impl Workspace {
                         view.looking_at_history = false;
                         view.history_at_bottom = true;
                         view.new_messages_away = 0;
-                        view.list.scroll_to(ListOffset { item_ix: view.timeline.items().len(), offset_in_item: px(0.) });
+                        view.list.scroll_to(ListOffset {
+                            item_ix: view.timeline.items().len(),
+                            offset_in_item: px(0.),
+                        });
                         view.mark_current_read(cx);
                     }
                     Ok(Err(error)) => view.notice = Some(error.to_string()),
@@ -1187,7 +1350,8 @@ impl Workspace {
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
 
     fn refresh_message_row(&self, index: usize) {
@@ -1199,11 +1363,19 @@ impl Workspace {
     /// A failed request can be retried with the original nonce. It is never
     /// re-created as a new logical message, even after switching channels.
     fn retry_outgoing(&mut self, channel_id: &str, nonce: &str, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else { return; };
-        if !self.live || self.channel.as_ref().is_none_or(|ch| ch.id != channel_id) { return; }
-        let Some(item) = self.outbox.get_mut(channel_id)
-            .and_then(|items| items.iter_mut().find(|item| item.nonce == nonce && !item.sending))
-        else { return; };
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if !self.live || self.channel.as_ref().is_none_or(|ch| ch.id != channel_id) {
+            return;
+        }
+        let Some(item) = self.outbox.get_mut(channel_id).and_then(|items| {
+            items
+                .iter_mut()
+                .find(|item| item.nonce == nonce && !item.sending)
+        }) else {
+            return;
+        };
         item.sending = true;
         item.error = None;
         let sending = item.clone();
@@ -1214,33 +1386,56 @@ impl Workspace {
     fn discard_outgoing(&mut self, channel_id: &str, nonce: &str, cx: &mut Context<Self>) {
         if let Some(items) = self.outbox.get_mut(channel_id) {
             items.retain(|item| item.nonce != nonce || item.sending);
-            if items.is_empty() { self.outbox.remove(channel_id); }
+            if items.is_empty() {
+                self.outbox.remove(channel_id);
+            }
         }
         self.schedule_draft_save(cx);
         cx.notify();
     }
 
-    fn reconcile_outbox_message(&mut self, message: &postline_core::Message, cx: &mut Context<Self>) {
-        let Some(session) = &self.session else { return; };
-        if message.author_id != session.user.id { return; }
-        let Some(nonce) = message.client_nonce.as_deref() else { return; };
+    fn reconcile_outbox_message(
+        &mut self,
+        message: &postline_core::Message,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        if message.author_id != session.user.id {
+            return;
+        }
+        let Some(nonce) = message.client_nonce.as_deref() else {
+            return;
+        };
         if let Some(items) = self.outbox.get_mut(&message.channel_id) {
             let previous = items.len();
             items.retain(|item| item.nonce != nonce);
             if items.len() != previous {
-                if items.is_empty() { self.outbox.remove(&message.channel_id); }
+                if items.is_empty() {
+                    self.outbox.remove(&message.channel_id);
+                }
                 self.schedule_draft_save(cx);
             }
         }
     }
 
-    fn reconcile_outbox_history(&mut self, messages: &[postline_core::Message], cx: &mut Context<Self>) {
-        for message in messages { self.reconcile_outbox_message(message, cx); }
+    fn reconcile_outbox_history(
+        &mut self,
+        messages: &[postline_core::Message],
+        cx: &mut Context<Self>,
+    ) {
+        for message in messages {
+            self.reconcile_outbox_message(message, cx);
+        }
     }
 
     fn start_outgoing_request(
-        &mut self, session: Session, channel_id: String,
-        outgoing: drafts::Outgoing, cx: &mut Context<Self>,
+        &mut self,
+        session: Session,
+        channel_id: String,
+        outgoing: drafts::Outgoing,
+        cx: &mut Context<Self>,
     ) {
         let api = self.api.clone();
         let account_revision = self.account_revision;
@@ -1249,17 +1444,31 @@ impl Workspace {
         // Persist the nonce before making the request. Disk IO runs off the
         // GPUI thread, and a failed persistence aborts the network request.
         let writer = self.draft_writer.clone();
-        let snapshot = writer.snapshot(&session.user.id, self.drafts.clone(), self.embed_drafts.clone(), self.outbox.clone());
+        let snapshot = writer.snapshot(
+            &session.user.id,
+            self.drafts.clone(),
+            self.embed_drafts.clone(),
+            self.outbox.clone(),
+        );
         let request = self.runtime.spawn(async move {
             let snapshot = snapshot?;
             tokio::task::spawn_blocking(move || writer.commit(snapshot)).await??;
-            api.send(&session, &channel_for_request, &outgoing.content,
-                &outgoing.embeds, outgoing.reply_to, &outgoing.nonce).await
+            api.send(
+                &session,
+                &channel_for_request,
+                &outgoing.content,
+                &outgoing.embeds,
+                outgoing.reply_to,
+                &outgoing.nonce,
+            )
+            .await
         });
         cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |view, cx| {
-                if view.account_revision != account_revision { return; }
+                if view.account_revision != account_revision {
+                    return;
+                }
                 match result {
                     Ok(Ok(message)) => {
                         view.reconcile_outbox_message(&message, cx);
@@ -1270,8 +1479,11 @@ impl Workspace {
                         }
                     }
                     error => {
-                        if let Some(item) = view.outbox.get_mut(&channel_id)
-                            .and_then(|items| items.iter_mut().find(|item| item.nonce == nonce)) {
+                        if let Some(item) = view
+                            .outbox
+                            .get_mut(&channel_id)
+                            .and_then(|items| items.iter_mut().find(|item| item.nonce == nonce))
+                        {
                             item.sending = false;
                             item.error = Some(match error {
                                 Ok(Err(error)) => error.to_string(),
@@ -1284,7 +1496,8 @@ impl Workspace {
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1292,13 +1505,19 @@ impl Workspace {
         let (Some(session), Some(channel)) = (self.session.clone(), self.channel.as_ref()) else {
             return;
         };
-        if self.send_pending { return; }
+        if self.send_pending {
+            return;
+        }
         let edit_id = self.editing.as_ref().map(|edit| edit.id);
-        if edit_id.is_some() && !self.live { return; }
+        if edit_id.is_some() && !self.live {
+            return;
+        }
         if let Some(id) = edit_id {
-            if !self.own_message(id).is_some_and(|message| message.kind == "text") {
-                self.notice = Some(tr("Сообщение больше недоступно для редактирования.",
-                    "This message can no longer be edited.").into());
+            if !self
+                .own_message(id)
+                .is_some_and(|message| message.kind == "text")
+            {
+                self.notice = Some(tr("app.this_message_can_no_longer_be_edited").into());
                 cx.notify();
                 return;
             }
@@ -1306,14 +1525,24 @@ impl Workspace {
         let input = self.composer_input().clone();
         let draft = input.read(cx).value().to_string();
         let cards = match edit_id {
-            None => self.embed_drafts.get(&channel.id).cloned().unwrap_or_default(),
-            Some(id) => self.own_message(id).map(|m| m.embeds.clone()).unwrap_or_default(),
+            None => self
+                .embed_drafts
+                .get(&channel.id)
+                .cloned()
+                .unwrap_or_default(),
+            Some(id) => self
+                .own_message(id)
+                .map(|m| m.embeds.clone())
+                .unwrap_or_default(),
         };
-        if draft.trim().is_empty() && cards.is_empty() { return; }
+        if draft.trim().is_empty() && cards.is_empty() {
+            return;
+        }
         if draft.chars().count() > MESSAGE_LIMIT {
-            self.notice = Some(crate::locale::localized_format!(
-                "Максимум {MESSAGE_LIMIT} символов в сообщении.",
-                "Messages can be up to {MESSAGE_LIMIT} characters."));
+            self.notice = Some(crate::locale::tf!(
+                "app.messages_can_be_up_to_characters",
+                limit = crate::locale::number(MESSAGE_LIMIT as u64)
+            ));
             cx.notify();
             return;
         }
@@ -1328,7 +1557,10 @@ impl Workspace {
                 sending: true,
                 error: None,
             };
-            self.outbox.entry(channel_id.clone()).or_default().push(outgoing.clone());
+            self.outbox
+                .entry(channel_id.clone())
+                .or_default()
+                .push(outgoing.clone());
             self.embed_drafts.remove(&channel_id);
             self.drafts.remove(&channel_id);
             input.update(cx, |input, cx| input.set_value("", window, cx));
@@ -1342,23 +1574,27 @@ impl Workspace {
         let api = self.api.clone();
         let revision = self.channel_revision;
         let account_revision = self.account_revision;
-        let request = self.runtime.spawn(async move { api.edit_message(&session, id, &draft).await });
+        let request = self
+            .runtime
+            .spawn(async move { api.edit_message(&session, id, &draft).await });
         cx.spawn_in(window, async move |this, cx| {
             let result = request.await;
             let _ = this.update_in(cx, |view, window, cx| {
-                if view.account_revision != account_revision || view.channel_revision != revision { return; }
+                if view.account_revision != account_revision || view.channel_revision != revision {
+                    return;
+                }
                 view.send_pending = false;
                 match result {
                     Ok(Ok(())) => view.finish_edit(window, cx),
-                    Ok(Err(error)) => view.notice = Some(format!("{}: {error}", tr("Редактирование", "Editing"))),
-                    Err(error) => view.notice = Some(format!("{}: {error}", tr("Редактирование", "Editing"))),
+                    Ok(Err(error)) => view.notice = Some(format!("{}: {error}", tr("app.editing"))),
+                    Err(error) => view.notice = Some(format!("{}: {error}", tr("app.editing"))),
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
         cx.notify();
     }
-
 }
 
 impl Drop for Workspace {

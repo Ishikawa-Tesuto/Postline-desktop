@@ -1,4 +1,5 @@
 use super::{controls::icon_action, motion::Motion, notifications::Target, Workspace};
+use crate::ui::controls::Button;
 use crate::{
     appearance::AppearancePreferences,
     locale::tr,
@@ -8,11 +9,7 @@ use gpui::{
     actions, div, prelude::*, px, AnyElement, App, Context, EntityId, FocusHandle, IntoElement,
     KeyBinding, RenderOnce, SharedString, Window,
 };
-use gpui_component::{
-    button::{Button, ButtonVariants},
-    text::TextView,
-    Disableable, Selectable, Theme,
-};
+use gpui_component::{button::ButtonVariants, text::TextView, Disableable, Selectable, Theme};
 use postline_core::{InboxItem, InboxPage};
 use std::{
     collections::{HashMap, HashSet},
@@ -124,6 +121,9 @@ impl Workspace {
         if self.session.is_none() || self.modal.is_some() {
             return;
         }
+        self.dismiss_mini_profile_now(window, cx);
+        self.dismiss_account_popup_now(window, cx);
+        self.dismiss_folder_popup_now(window, cx);
         self.dismiss_inbox_now(window, cx);
         self.dismiss_context_menu_now(window, cx);
         self.search.quick_open = false;
@@ -475,26 +475,26 @@ impl Workspace {
                             .flex_1()
                             .min_w(px(0.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(tr("Входящие", "Inbox")),
+                            .child(tr("common.inbox")),
                     )
                     .child(
                         icon_action(
                             "inbox-read-all",
-                            tr("Прочитать показанные", "Mark displayed as read"),
+                            tr("inbox.mark_displayed_as_read"),
                             CHECK,
                         )
                         .disabled(busy || count == 0)
                         .on_click(cx.listener(|view, _, _, cx| view.mark_inbox_read(None, cx))),
                     )
                     .child(
-                        icon_action("inbox-refresh", tr("Обновить", "Refresh"), HISTORY)
+                        icon_action("inbox-refresh", tr("common.refresh"), HISTORY)
                             .disabled(self.inbox.loading)
                             .on_click(cx.listener(|view, _, _, cx| view.load_inbox(false, cx))),
                     )
                     .child(
                         icon_action(
                             "inbox-settings",
-                            tr("Настройки уведомлений", "Notification settings"),
+                            tr("inbox.notification_settings"),
                             SETTINGS,
                         )
                         .on_click(cx.listener(|view, _, window, cx| {
@@ -502,7 +502,7 @@ impl Workspace {
                         })),
                     )
                     .child(
-                        icon_action("inbox-close", tr("Закрыть", "Close"), CLOSE).on_click(
+                        icon_action("inbox-close", tr("common.close"), CLOSE).on_click(
                             cx.listener(|view, _, window, cx| view.close_inbox(window, cx)),
                         ),
                     ),
@@ -517,8 +517,8 @@ impl Workspace {
                     .border_color(colors.border)
                     .children(
                         [
-                            (Tab::Unread, tr("Непрочитанные", "Unreads")),
-                            (Tab::Mentions, tr("Упоминания", "Mentions")),
+                            (Tab::Unread, tr("inbox.unreads")),
+                            (Tab::Mentions, tr("common.mentions")),
                         ]
                         .map(|(tab, label)| {
                             Button::new(if tab == Tab::Unread {
@@ -562,7 +562,7 @@ impl Workspace {
                             .child(
                                 Button::new("inbox-retry")
                                     .ghost()
-                                    .label(tr("Повторить", "Retry"))
+                                    .label(tr("common.retry"))
                                     .on_click(
                                         cx.listener(|view, _, _, cx| view.load_inbox(false, cx)),
                                     ),
@@ -573,7 +573,7 @@ impl Workspace {
                             div()
                                 .text_sm()
                                 .text_color(colors.muted_foreground)
-                                .child(tr("Загрузка…", "Loading…")),
+                                .child(tr("common.loading")),
                         )
                     })
                     .when(
@@ -587,12 +587,9 @@ impl Workspace {
                                     .text_sm()
                                     .text_color(colors.muted_foreground)
                                     .child(if self.inbox.tab == Tab::Unread {
-                                        tr(
-                                            "Всё прочитано. Новые сообщения появятся здесь.",
-                                            "You're all caught up. New messages will appear here.",
-                                        )
+                                        tr("inbox.you_re_all_caught_up_new_messages_will_appear_here")
                                     } else {
-                                        tr("Упоминаний пока нет.", "No mentions yet.")
+                                        tr("inbox.no_mentions_yet")
                                     }),
                             )
                         },
@@ -602,7 +599,7 @@ impl Workspace {
                         let title = first.hit.channel_name.clone();
                         let server =
                             first.hit.server_name.clone().unwrap_or_else(|| {
-                                tr("Личные сообщения", "Direct messages").into()
+                                tr("common.direct_messages").into()
                             });
                         let target = if let Some(dm) = self.home.find_dm(&id) {
                             Target::channel(id.clone(), dm.channel().name, true)
@@ -681,7 +678,7 @@ impl Workspace {
                                     .child(
                                         icon_action(
                                             SharedString::from(format!("inbox-mute-{id}")),
-                                            tr("Уведомления", "Notifications"),
+                                            tr("common.notifications"),
                                             BELL,
                                         )
                                         .size(px(28.))
@@ -699,7 +696,7 @@ impl Workspace {
                                     .child(
                                         icon_action(
                                             SharedString::from(format!("inbox-read-{id}")),
-                                            tr("Отметить прочитанным", "Mark as read"),
+                                            tr("inbox.mark_as_read"),
                                             CHECK,
                                         )
                                         .size(px(28.))
@@ -719,7 +716,7 @@ impl Workspace {
                                         .size(px(26.))
                                         .p_0()
                                         .child(if collapsed { "›" } else { "⌄" })
-                                        .tooltip(tr("Свернуть / развернуть", "Collapse / expand"))
+                                        .tooltip(tr("inbox.collapse_expand"))
                                         .on_click(
                                             cx.listener(move |view, _, _, cx| {
                                                 if !view.inbox.collapsed.remove(&collapse) {
@@ -740,7 +737,7 @@ impl Workspace {
                         body.child(
                             Button::new("inbox-more")
                                 .ghost()
-                                .label(tr("Загрузить ещё", "Load more"))
+                                .label(tr("inbox.load_more"))
                                 .disabled(self.inbox.loading)
                                 .on_click(cx.listener(|view, _, _, cx| view.load_inbox(true, cx))),
                         )
@@ -753,7 +750,7 @@ impl Workspace {
         let hit = item.hit.clone();
         let id = message.id;
         let date = super::chat::message_time(message)
-            .map(|date| date.format("%d.%m.%Y · %H:%M").to_string())
+            .map(|date| crate::locale::date(&date, crate::locale::DateStyle::MessageDateTime))
             .unwrap_or_default();
         div()
             .min_w(px(0.))
@@ -810,7 +807,7 @@ impl Workspace {
                     .child(
                         icon_action(
                             SharedString::from(format!("inbox-jump-{id}")),
-                            tr("Перейти к сообщению", "Jump to message"),
+                            tr("inbox.jump_to_message"),
                             crate::server_icons::CHAT,
                         )
                         .size(px(28.))
@@ -843,10 +840,7 @@ impl Workspace {
                         div()
                             .text_sm()
                             .text_color(colors.muted_foreground)
-                            .child(tr(
-                                "Вложение · откройте сообщение",
-                                "Attachment · open message",
-                            )),
+                            .child(tr("inbox.attachment_open_message")),
                     )
                 },
             )

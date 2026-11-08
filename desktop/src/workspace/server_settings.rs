@@ -1,4 +1,6 @@
 use crate::locale::tr;
+use crate::ui::controls::Button;
+use crate::ui::menu::{Item as PopupMenuItem, Menu as PopupMenu};
 mod role_editor;
 
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
@@ -10,14 +12,13 @@ use gpui::{
     RenderImage, SharedString, Window,
 };
 use gpui_component::{
-    button::{Button, ButtonVariants},
-    input::{Input, InputEvent, InputState},
-    menu::{PopupMenu, PopupMenuItem},
+    button::ButtonVariants,
+    input::{InputEvent, InputState},
     Disableable, Selectable, Theme,
 };
 use postline_core::{Member, Role, Server, ServerPatch};
 
-use super::{artwork::ArtworkTarget, chat::MenuKind, modals::ModalContent, Workspace};
+use super::{artwork::ArtworkTarget, menus::MenuKind, modals::ModalContent, Workspace};
 use crate::{
     appearance::AppearancePreferences,
     server_icons::{action_icon, decode_banner, initial, ADD, COPY, JOIN, SETTINGS},
@@ -65,7 +66,8 @@ impl ServerSettings {
         // @everyone is always displayed last, even when old data contains
         // arbitrary/duplicate positions.
         self.roles.sort_by(|a, b| {
-            (a.id == base_id).cmp(&(b.id == base_id))
+            (a.id == base_id)
+                .cmp(&(b.id == base_id))
                 .then_with(|| b.position.cmp(&a.position))
         });
     }
@@ -201,6 +203,7 @@ impl Workspace {
             || {
                 div()
                     .size(px(22.0))
+                    .rounded(super::people::portrait_radius(px(22.), cx))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -364,32 +367,34 @@ impl Workspace {
             };
         let popup = PopupMenu::build(window, cx, |menu, _, _| {
             menu.min_w(px(208.0))
-                .item(item(tr("Уведомления", "Notifications"), crate::server_icons::BELL, Self::show_server_notification_settings))
+                .item(item(
+                    tr("common.notifications"),
+                    crate::server_icons::BELL,
+                    Self::show_server_notification_settings,
+                ))
                 .when(can_invite, |menu| {
                     menu.item(
-                        item(
-                            tr("Копировать приглашение", "Copy invite"),
-                            JOIN,
-                            |view, _, cx| view.invite(cx),
-                        )
+                        item(tr("servers.copy_invite"), JOIN, |view, _, cx| {
+                            view.invite(cx)
+                        })
                         .disabled(self.invite_pending),
                     )
                 })
                 .when(can_manage, |menu| {
                     menu.item(item(
-                        tr("Настройки сервера", "Server settings"),
+                        tr("common.server_settings"),
                         SETTINGS,
                         Self::show_server_settings,
                     ))
                 })
                 .when(self.can_manage_channels(), |menu| {
                     menu.item(item(
-                        tr("Создать канал", "Create channel"),
+                        tr("common.create_channel"),
                         ADD,
                         Self::create_channel_from_menu,
                     ))
                     .item(item(
-                        tr("Создать категорию", "Create category"),
+                        tr("common.create_category"),
                         ADD,
                         Self::create_category_from_menu,
                     ))
@@ -399,7 +404,7 @@ impl Workspace {
                     |menu| menu.separator(),
                 )
                 .item(
-                    PopupMenuItem::new(tr("Копировать ID сервера", "Copy server ID"))
+                    PopupMenuItem::new(tr("servers.copy_server_id"))
                         .icon(action_icon(COPY))
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(id.clone()))
@@ -429,10 +434,9 @@ impl Workspace {
         .detach();
         let preview_icon = self.server_icons.get(&original.id).cloned();
         let preview_banner = self.server_banner.clone();
-        let new_role =
-            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Название роли", "Role name")));
+        let new_role = cx.new(|cx| InputState::new(window, cx).placeholder(tr("common.role_name")));
         let role_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Поиск ролей", "Search roles")));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("servers.search_roles")));
         cx.subscribe(&role_search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -532,7 +536,7 @@ impl Workspace {
                     Ok((roles, None, None)) => {
                         settings.roles = roles;
                         settings.normalize_roles();
-                    },
+                    }
                     Err(error) => settings.error = Some(error.to_string()),
                 }
                 cx.notify();
@@ -576,7 +580,7 @@ impl Workspace {
         }
         let name = settings.name.read(cx).value().trim().to_owned();
         if name.is_empty() {
-            settings.error = Some(tr("Введите название сервера.", "Enter a server name.").into());
+            settings.error = Some(tr("servers.enter_a_server_name").into());
             cx.notify();
             return;
         }
@@ -626,10 +630,8 @@ impl Workspace {
                         view.close_modal(window, cx);
                     }
                     Err(error) => {
-                        settings.error = Some(crate::locale::localized_format!(
-                            "Не удалось сохранить. {error}",
-                            "Could not save. {error}"
-                        ));
+                        settings.error =
+                            Some(crate::locale::tf!("servers.could_not_save", error = error));
                     }
                 }
                 cx.notify();
@@ -642,59 +644,131 @@ impl Workspace {
     pub(super) fn server_settings_body(
         &self,
         settings: &ServerSettings,
-        wide: bool,
+        _wide: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let pending = settings.pending;
-        let fields = div()
+        let overview = div()
+            .w_full()
+            .min_w(px(0.))
             .flex()
             .flex_col()
             .gap_4()
-            .p_4()
-            .rounded(Theme::global(cx).radius)
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.sidebar)
-            .min_w(px(0.))
-            .when(!wide, |fields| fields.w_full())
-            .flex_1()
+            .child(super::modals::settings_page_intro(
+                tr("servers.server_profile"),
+                tr("settings.server_overview_description"),
+                cx,
+            ))
             .child(
-                div()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(tr("Основная информация", "General information")),
+                super::modals::settings_card(
+                    tr("servers.general_information"),
+                    tr("servers.the_name_everyone_sees_when_they_join_this_server"),
+                    cx,
+                )
+                .child(
+                    crate::ui::controls::Field::new(&settings.name)
+                        .label(tr("common.server_name"))
+                        .disabled(pending),
+                ),
             )
             .child(
-                div()
-                    .text_sm()
-                    .text_color(colors.muted_foreground)
-                    .child(tr(
-                        "Название, которое увидят все участники вашего сервера.",
-                        "The name everyone sees when they join this server.",
-                    )),
+                super::modals::settings_card(
+                    tr("common.appearance"),
+                    tr("settings.server_appearance_hint"),
+                    cx,
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_start()
+                        .gap_5()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .child(tr("servers.icon")),
+                                )
+                                .child(super::controls::field_action(
+                                    div()
+                                        .size(px(84.))
+                                        .rounded(super::people::portrait_radius(px(84.), cx))
+                                        .overflow_hidden()
+                                        .bg(colors.background)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(settings.preview_icon.clone().map_or_else(
+                                            || {
+                                                div()
+                                                    .text_lg()
+                                                    .child(initial(&settings.name.read(cx).value()))
+                                                    .into_any_element()
+                                            },
+                                            |image| {
+                                                img(image)
+                                                    .size_full()
+                                                    .rounded(super::people::portrait_radius(px(84.), cx))
+                                                    .object_fit(ObjectFit::Cover)
+                                                    .into_any_element()
+                                            },
+                                        )),
+                                    super::controls::icon_action(
+                                        "choose-server-icon",
+                                        tr("servers.change_icon"),
+                                        crate::server_icons::IMAGE,
+                                    )
+                                    .bg(colors.background)
+                                    .disabled(pending || self.artwork_loading)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.choose_artwork(ArtworkTarget::ServerIcon, window, cx)
+                                    })),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .child(tr("servers.banner")),
+                                )
+                                .child(super::controls::field_action(
+                                    self.server_art_preview(settings, cx),
+                                    super::controls::icon_action(
+                                        "choose-server-banner",
+                                        tr("common.change_banner"),
+                                        crate::server_icons::IMAGE,
+                                    )
+                                    .bg(colors.background)
+                                    .disabled(pending || self.artwork_loading)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.choose_artwork(ArtworkTarget::ServerBanner, window, cx)
+                                    })),
+                                )),
+                        ),
+                ),
             )
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_sm().child(tr("Название сервера", "Server name")))
-                    .child(Input::new(&settings.name).disabled(pending)),
-            )
-            .child(
-                div()
-                    .flex()
+                    .flex_wrap()
                     .justify_end()
                     .gap_2()
-                    .flex_wrap()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(colors.border)
+                    .pt_1()
                     .child(
                         super::controls::labelled_action(
                             "cancel-server-settings",
-                            tr("Отмена", "Cancel"),
+                            tr("common.cancel"),
                         )
                         .disabled(pending)
                         .on_click(cx.listener(|view, _, window, cx| view.close_modal(window, cx))),
@@ -702,11 +776,7 @@ impl Workspace {
                     .child(
                         super::controls::labelled_action(
                             "save-server-settings",
-                            if pending {
-                                tr("Сохраняем…", "Saving…")
-                            } else {
-                                tr("Сохранить", "Save")
-                            },
+                            if pending { tr("common.saving") } else { tr("common.save") },
                         )
                         .primary()
                         .disabled(pending)
@@ -715,156 +785,73 @@ impl Workspace {
                         })),
                     ),
             );
-        let appearance = div()
+        let tabs = div()
             .flex()
-            .when(!wide, |layout| layout.flex_col())
-            .items_start()
-            .gap_4()
-            .child(fields)
+            .flex_col()
+            .gap_1()
             .child(
                 div()
-                    .min_w(px(220.))
-                    .w(px(234.))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_3()
-                    .rounded(Theme::global(cx).radius)
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.sidebar)
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(tr("Оформление", "Appearance")),
+                    .px_2()
+                    .pb_2()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(colors.muted_foreground)
+                    .child(tr("settings.server_nav_heading")),
+            )
+            .children(
+                [
+                    (false, tr("servers.server_profile"), self.can_manage_server()),
+                    (
+                        true,
+                        tr("common.roles"),
+                        self.can_manage_server() || self.server_access.manage_roles,
+                    ),
+                ]
+                .into_iter()
+                .filter(|(_, _, visible)| *visible)
+                .map(|(roles_tab, label, _)| {
+                    super::modals::settings_icon_nav_button(
+                        label,
+                        if roles_tab { crate::server_icons::PEOPLE } else { SETTINGS },
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(colors.muted_foreground)
-                            .child(tr("Иконка", "Icon")),
-                    )
-                    .child(super::controls::field_action(
-                        div()
-                            .size(px(72.))
-                            .rounded(super::people::portrait_radius(px(72.), cx))
-                            .overflow_hidden()
-                            .bg(colors.sidebar)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(settings.preview_icon.clone().map_or_else(
-                                || {
-                                    div()
-                                        .text_lg()
-                                        .child(initial(&settings.name.read(cx).value()))
-                                        .into_any_element()
-                                },
-                                |image| {
-                                    img(image)
-                                        .size_full()
-                                        .rounded(super::people::portrait_radius(px(72.), cx))
-                                        .object_fit(ObjectFit::Cover)
-                                        .into_any_element()
-                                },
-                            )),
-                        super::controls::icon_action(
-                            "choose-server-icon",
-                            tr("Изменить иконку", "Change icon"),
-                            crate::server_icons::IMAGE,
-                        )
-                        .bg(colors.background)
-                        .disabled(pending || self.artwork_loading)
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.choose_artwork(ArtworkTarget::ServerIcon, window, cx)
-                        })),
-                    ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(colors.muted_foreground)
-                            .child(tr("Баннер", "Banner")),
-                    )
-                    .child(super::controls::field_action(
-                        self.server_art_preview(settings, cx),
-                        super::controls::icon_action(
-                            "choose-server-banner",
-                            tr("Изменить баннер", "Change banner"),
-                            crate::server_icons::IMAGE,
-                        )
-                        .bg(colors.background)
-                        .disabled(pending || self.artwork_loading)
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.choose_artwork(ArtworkTarget::ServerBanner, window, cx)
-                        })),
-                    )),
-            );
-        let tabs = div().flex().flex_col().gap_1().children(
-            [
-                (
-                    false,
-                    tr("Профиль сервера", "Server profile"),
-                    self.can_manage_server(),
-                ),
-                (
-                    true,
-                    tr("Роли", "Roles"),
-                    self.can_manage_server() || self.server_access.manage_roles,
-                ),
-            ]
-            .into_iter()
-            .filter(|(_, _, visible)| *visible)
-            .map(|(roles_tab, label, _)| {
-                super::modals::settings_nav_button(label)
-                    .selected(settings.roles_tab == roles_tab)
-                    .disabled(pending)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if let Some(ModalContent::ServerSettings(settings)) =
-                            view.modal.as_mut().map(|modal| &mut modal.content)
-                        {
-                            if settings.roles_tab != roles_tab && settings.has_unsaved_role(cx) {
-                                settings.error = Some(
-                                    tr(
-                                        "Сохраните или сбросьте изменения роли.",
-                                        "Save or reset the role changes.",
-                                    )
-                                    .into(),
-                                );
-                                cx.notify();
-                                return;
-                            }
-                            if settings.roles_tab != roles_tab {
-                                settings.roles_tab = roles_tab;
-                                settings.error = None;
-                                if roles_tab && settings.role_editor.is_none() {
-                                    view.load_settings_roles(false, window, cx);
+                        .selected(settings.roles_tab == roles_tab)
+                        .disabled(pending)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if let Some(ModalContent::ServerSettings(settings)) =
+                                view.modal.as_mut().map(|modal| &mut modal.content)
+                            {
+                                if settings.roles_tab != roles_tab && settings.has_unsaved_role(cx) {
+                                    settings.error =
+                                        Some(tr("common.save_or_reset_the_role_changes").into());
+                                    cx.notify();
+                                    return;
                                 }
+                                if settings.roles_tab != roles_tab {
+                                    settings.roles_tab = roles_tab;
+                                    settings.error = None;
+                                    if roles_tab && settings.role_editor.is_none() {
+                                        view.load_settings_roles(false, window, cx);
+                                    }
+                                }
+                                cx.notify();
                             }
-                            cx.notify();
-                        }
-                    }))
-            }),
-        );
-        let roles = self.role_settings_body(settings, cx);
+                        }))
+                }),
+            );
         let body = div()
+            .w_full()
+            .min_w(px(0.))
             .flex()
             .flex_col()
             .gap_4()
-            .p_3()
-            .w_full()
-            .child(if settings.roles_tab {
-                roles.into_any_element()
-            } else {
-                appearance.into_any_element()
-            })
             .children(settings.error.as_ref().map(|error| {
-                div()
-                    .text_sm()
-                    .text_color(colors.danger)
-                    .child(error.clone())
-            }));
+                div().text_sm().text_color(colors.danger).child(error.clone())
+            }))
+            .child(if settings.roles_tab {
+                self.role_settings_body(settings, cx)
+            } else {
+                overview.into_any_element()
+            });
         super::modals::entity_settings(Some(tabs), body, cx)
     }
 
@@ -902,13 +889,17 @@ impl Workspace {
                             .rounded(Theme::global(cx).radius)
                             .object_fit(ObjectFit::Cover),
                     )
-                    .child(div().absolute().inset_0()
-                        .rounded(Theme::global(cx).radius)
-                        .bg(linear_gradient(
-                            180.0,
-                            linear_color_stop(rgba(0x100b13bb), 0.30),
-                            linear_color_stop(rgba(0x100b1300), 0.88),
-                        )))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(Theme::global(cx).radius)
+                            .bg(linear_gradient(
+                                180.0,
+                                linear_color_stop(rgba(0x100b13bb), 0.30),
+                                linear_color_stop(rgba(0x100b1300), 0.88),
+                            )),
+                    )
             })
             .child(
                 div()
@@ -926,6 +917,7 @@ impl Workspace {
                         || {
                             div()
                                 .size(px(22.0))
+                                .rounded(super::people::portrait_radius(px(22.), cx))
                                 .flex()
                                 .items_center()
                                 .justify_center()

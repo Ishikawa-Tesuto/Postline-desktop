@@ -1,12 +1,10 @@
 use crate::locale::tr;
+use crate::ui::controls::Button;
 use chrono::{DateTime, Local};
 use gpui::prelude::*;
 use gpui::{div, px, AppContext, Context, IntoElement, SharedString, Window};
 use gpui_component::{
-    button::{Button, ButtonVariants},
-    input::InputState,
-    tooltip::Tooltip,
-    Disableable, Icon, IconName, Theme,
+    button::ButtonVariants, input::InputState, tooltip::Tooltip, Disableable, Icon, IconName, Theme,
 };
 use postline_core::{auth_error_code, is_unauthorized, Server, Session, SessionDetails};
 
@@ -20,21 +18,24 @@ enum SignupOutcome {
 
 fn auth_error_text(error: &anyhow::Error) -> String {
     match auth_error_code(error) {
-        Some("bad_email") => tr("Некорректный адрес почты.", "Invalid email address.").into(),
-        Some("bad_username") => tr("Имя пользователя: 3–24 символа, буквы, цифры, _ и -.", "Username must be 3–24 letters, digits, _ or -.").into(),
-        Some("bad_password") => tr("Пароль должен содержать от 8 до 128 символов.", "Password must be 8–128 characters.").into(),
-        Some("email_taken") => tr("Эта почта уже используется.", "This email is already registered.").into(),
-        Some("username_taken") => tr("Это имя пользователя недоступно.", "This username is unavailable.").into(),
-        Some("bad_credentials") => tr("Неверная почта или пароль.", "Invalid email or password.").into(),
-        Some("email_not_verified") => tr("Сначала подтвердите адрес почты.", "Verify your email address first.").into(),
-        Some("rate_limited") => tr("Слишком много попыток. Повторите позже.", "Too many attempts. Please try again later.").into(),
-        Some("email_unavailable") => tr("Отправка писем не настроена на сервере.", "Email delivery is not configured on the server.").into(),
-        Some("email_delivery_failed") => tr("Не удалось отправить письмо. Повторите попытку.", "Email delivery failed. Please retry.").into(),
-        Some("register_failed") => tr("Не удалось создать аккаунт. Повторите позже.", "Could not create the account. Please try later.").into(),
+        Some("bad_email") => tr("security.invalid_email_address").into(),
+        Some("bad_username") => tr("security.username_must_be_3_24_letters_digits_or").into(),
+        Some("bad_password") => tr("security.password_must_be_8_128_characters").into(),
+        Some("email_taken") => tr("security.this_email_is_already_registered").into(),
+        Some("username_taken") => tr("security.this_username_is_unavailable").into(),
+        Some("bad_credentials") => tr("security.invalid_email_or_password").into(),
+        Some("email_not_verified") => tr("security.verify_your_email_address_first").into(),
+        Some("rate_limited") => tr("security.too_many_attempts_please_try_again_later").into(),
+        Some("email_unavailable") => {
+            tr("security.email_delivery_is_not_configured_on_the_server").into()
+        }
+        Some("email_delivery_failed") => tr("security.email_delivery_failed_please_retry").into(),
+        Some("register_failed") => {
+            tr("security.could_not_create_the_account_please_try_later").into()
+        }
         _ => error.to_string(),
     }
 }
-
 
 #[derive(Default)]
 pub(super) struct SecurityState {
@@ -43,14 +44,16 @@ pub(super) struct SecurityState {
     saving: bool,
     saved: bool,
     revoking: Option<String>,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     pub(super) logout_pending: bool,
     pub(super) logout_error: Option<String>,
 }
 
 impl Workspace {
     pub(super) fn set_auth_mode(&mut self, mode: AuthMode, cx: &mut Context<Self>) {
-        if self.login_pending { return; }
+        if self.login_pending {
+            return;
+        }
         self.auth_mode = mode;
         self.notice = None;
         self.auth_info = None;
@@ -58,20 +61,25 @@ impl Workspace {
     }
 
     pub(super) fn sign_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.login_pending { return; }
+        if self.login_pending {
+            return;
+        }
         let email = self.email.read(cx).value().trim().to_owned();
         let username = self.username.read(cx).value().trim().to_owned();
         let password = self.password.read(cx).value().to_string();
         let confirmation = self.confirm_password.read(cx).value().to_string();
         let error = if !email.contains('@') || email.len() > 254 || !email.contains('.') {
-            Some(tr("Введите корректный адрес почты.", "Enter a valid email address."))
+            Some(tr("security.enter_a_valid_email_address"))
         } else if !(3..=24).contains(&username.chars().count())
-            || !username.chars().all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '-') {
-            Some(tr("Имя пользователя: 3–24 символа, буквы, цифры, _ и -.", "Username must be 3–24 letters, digits, _ or -."))
+            || !username
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '-')
+        {
+            Some(tr("security.username_must_be_3_24_letters_digits_or"))
         } else if !(8..=128).contains(&password.chars().count()) {
-            Some(tr("Пароль должен содержать от 8 до 128 символов.", "Password must be 8–128 characters."))
+            Some(tr("security.password_must_be_8_128_characters"))
         } else if password != confirmation {
-            Some(tr("Пароли не совпадают.", "Passwords do not match."))
+            Some(tr("security.passwords_do_not_match"))
         } else {
             None
         };
@@ -81,10 +89,16 @@ impl Workspace {
             return;
         }
         drop(confirmation);
-        self.password = cx.new(|cx| InputState::new(window, cx)
-            .placeholder(tr("Пароль", "Password")).masked(true));
-        self.confirm_password = cx.new(|cx| InputState::new(window, cx)
-            .placeholder(tr("Повторите пароль", "Confirm password")).masked(true));
+        self.password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr("common.password"))
+                .masked(true)
+        });
+        self.confirm_password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr("common.confirm_password"))
+                .masked(true)
+        });
         self.login_pending = true;
         self.notice = None;
         self.auth_info = None;
@@ -131,9 +145,9 @@ impl Workspace {
                         view.login_pending = false;
                         view.auth_mode = AuthMode::VerifyEmail;
                         view.auth_info = Some(if sent {
-                            tr("Мы отправили ссылку подтверждения на вашу почту. После подтверждения войдите в аккаунт.", "We emailed you a verification link. After verifying, sign in to your account.")
+                            tr("security.we_emailed_you_a_verification_link_after_verifying_sign_in_to_your_account")
                         } else {
-                            tr("Аккаунт создан, но письмо пока не отправлено. Попробуйте отправить его снова.", "Account created, but the email could not be sent. Please try resending it.")
+                            tr("security.account_created_but_the_email_could_not_be_sent_please_try_resending_it")
                         }.into());
                         cx.notify();
                     });
@@ -142,7 +156,7 @@ impl Workspace {
                     let _ = view.update_in(cx, |view, _, cx| {
                         view.login_pending = false;
                         view.auth_mode = AuthMode::SignIn;
-                        view.auth_info = Some(tr("Аккаунт создан! Теперь войдите с вашей почтой и паролем.", "Account created! Sign in with your email and password.").into());
+                        view.auth_info = Some(tr("security.account_created_sign_in_with_your_email_and_password").into());
                         cx.notify();
                     });
                 }
@@ -158,25 +172,37 @@ impl Workspace {
     }
 
     pub(super) fn resend_verification(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.login_pending { return; }
+        if self.login_pending {
+            return;
+        }
         let email = self.email.read(cx).value().trim().to_owned();
         self.login_pending = true;
         self.notice = None;
         self.auth_info = None;
         cx.notify();
         let api = self.api.clone();
-        let request = self.runtime.spawn(async move { api.resend_verification(&email).await });
+        let request = self
+            .runtime
+            .spawn(async move { api.resend_verification(&email).await });
         cx.spawn_in(window, async move |view, cx| {
-            let result = request.await.map_err(anyhow::Error::from).and_then(|result| result);
-            let _ = view.update_in(cx, |view, _, cx| {
-                view.login_pending = false;
-                match result {
-                    Ok(()) => view.auth_info = Some(tr("Если почта ожидает подтверждения, мы отправили новую ссылку.", "If your email is awaiting verification, a new link has been sent.").into()),
-                    Err(error) => view.notice = Some(auth_error_text(&error)),
-                }
-                cx.notify();
-            });
-        }).detach();
+            let result = request
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result);
+            let _ =
+                view.update_in(cx, |view, _, cx| {
+                    view.login_pending = false;
+                    match result {
+                        Ok(()) => view.auth_info = Some(
+                            tr("security.if_your_email_is_awaiting_verification_a_new_link_has_been_sent")
+                            .into(),
+                        ),
+                        Err(error) => view.notice = Some(auth_error_text(&error)),
+                    }
+                    cx.notify();
+                });
+        })
+        .detach();
     }
 
     pub(super) fn sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -186,14 +212,13 @@ impl Workspace {
         let email = self.email.read(cx).value().trim().to_owned();
         let password = self.password.read(cx).value().to_string();
         if email.is_empty() || password.is_empty() {
-            self.notice =
-                Some(tr("Введите почту и пароль.", "Enter your email and password.").into());
+            self.notice = Some(tr("security.enter_your_email_and_password").into());
             cx.notify();
             return;
         }
         self.password = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(tr("Пароль", "Password"))
+                .placeholder(tr("common.password"))
                 .masked(true)
         });
         self.login_pending = true;
@@ -268,15 +293,11 @@ impl Workspace {
                         .await
                         .map_err(anyhow::Error::from)
                         .and_then(|result| result),
-                    Err(_) => Err(anyhow::anyhow!(tr(
-                        "повреждённая запись в связке ключей",
-                        "invalid keyring entry"
-                    ))),
+                    Err(_) => Err(anyhow::anyhow!(tr("security.invalid_keyring_entry"))),
                 },
                 Ok(None) => Ok(None),
                 Err(_) => Err(anyhow::anyhow!(tr(
-                    "системная связка ключей недоступна",
-                    "the system keyring is unavailable"
+                    "security.the_system_keyring_is_unavailable"
                 ))),
             };
             let ended = result.as_ref().err().is_some_and(is_unauthorized);
@@ -294,19 +315,14 @@ impl Workspace {
                     }
                     Ok(None) => {}
                     Err(_) if ended => {
-                        view.notice = Some(
-                            tr(
-                                "Сессия завершена. Войдите снова.",
-                                "Your session has ended. Sign in again.",
-                            )
-                            .into(),
-                        )
+                        view.notice =
+                            Some(tr("security.your_session_has_ended_sign_in_again").into())
                     }
                     Err(error) => {
                         view.restore_retry = true;
-                        view.notice = Some(crate::locale::localized_format!(
-                            "Не удалось восстановить вход · {error}",
-                            "Could not restore session · {error}"
+                        view.notice = Some(crate::locale::tf!(
+                            "security.could_not_restore_session",
+                            error = error
                         ));
                     }
                 }
@@ -346,10 +362,7 @@ impl Workspace {
         self.start_home_refresh(window, cx);
         if !saved {
             self.notice = Some(
-                tr(
-                    "Вход действует до закрытия приложения. Связка ключей недоступна.",
-                    "Your session lasts until you close the app. The keyring is unavailable.",
-                )
+                tr("security.your_session_lasts_until_you_close_the_app_the_keyring_is_unavailable")
                 .into(),
             );
         }
@@ -378,8 +391,7 @@ impl Workspace {
                 view.security.saving = false;
                 view.security.saved = saved;
                 if !saved {
-                    view.security.error =
-                        Some(tr("Связка ключей недоступна.", "The keyring is unavailable.").into());
+                    view.security.error = Some(tr("security.the_keyring_is_unavailable").into());
                 }
                 cx.notify();
             });
@@ -416,20 +428,14 @@ impl Workspace {
                 view.security.logout_pending = false;
                 if revoked || deleted {
                     let notice = (!revoked).then(|| {
-                        tr(
-                            "Вы вышли из приложения. Сервер не подтвердил завершение сессии.",
-                            "You signed out. The server did not confirm that the session ended.",
-                        )
+                        tr("security.you_signed_out_the_server_did_not_confirm_that_the_session_ended")
                         .into()
                     });
                     view.clear_session(window, cx);
                     view.notice = notice;
                 } else {
                     view.security.logout_error = Some(
-                        tr(
-                            "Не удалось завершить сессию. Повторите выход.",
-                            "Could not end the session. Try signing out again.",
-                        )
+                        tr("security.could_not_end_the_session_try_signing_out_again")
                         .into(),
                     );
                 }
@@ -446,13 +452,7 @@ impl Workspace {
         }
         let saving = self.security.saving;
         self.clear_session(window, cx);
-        self.notice = Some(
-            tr(
-                "Сессия завершена. Войдите снова.",
-                "Your session has ended. Sign in again.",
-            )
-            .into(),
-        );
+        self.notice = Some(tr("security.your_session_has_ended_sign_in_again").into());
         self.login_pending = true;
         if !saving {
             self.clear_saved_session(window, cx);
@@ -477,6 +477,7 @@ impl Workspace {
         self.capture_composer_draft(cx);
         self.flush_drafts();
         self.account_revision += 1;
+        self.dismiss_mini_profile_now(window, cx);
         self.dismiss_inbox_now(window, cx);
         self.inbox = super::inbox::Inbox::default();
         self.notifications = super::notifications::Notifications::default();
@@ -497,8 +498,11 @@ impl Workspace {
         self.search.error = None;
         self.search_jump_target = None;
         for input in [
-            &self.search.query, &self.search.author,
-            &self.search.channel_name, &self.search.from_date, &self.search.to_date,
+            &self.search.query,
+            &self.search.author,
+            &self.search.channel_name,
+            &self.search.from_date,
+            &self.search.to_date,
         ] {
             input.update(cx, |input, cx| input.set_value("", window, cx));
         }
@@ -507,7 +511,9 @@ impl Workspace {
         self.delete_pending = false;
         self.dismiss_modal_now(window, cx);
         self.server_action_error = None;
-        if let Some(watch) = self.presence_watch.take() { watch.abort(); }
+        if let Some(watch) = self.presence_watch.take() {
+            watch.abort();
+        }
         self.presence_activity = None;
         self.presence_menu_open = false;
         self.account_mini_open = false;
@@ -582,10 +588,8 @@ impl Workspace {
                     }
                     Err(error) if is_unauthorized(&error) => view.invalidate_session(window, cx),
                     Err(error) if show_error => {
-                        view.security.error = Some(crate::locale::localized_format!(
-                            "Сессии · {error}",
-                            "Sessions · {error}"
-                        ))
+                        view.security.error =
+                            Some(crate::locale::tf!("security.sessions", error = error))
                     }
                     Err(_) => {}
                 }
@@ -612,40 +616,38 @@ impl Workspace {
             .sessions
             .iter()
             .filter(|session| current.is_none_or(|current| current.id != session.id));
-        let heading = |text| {
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(colors.muted_foreground)
-                .child(text)
-        };
-        let mut body = div()
+        let has_other_devices = others.clone().next().is_some();
+        let current_card = super::modals::settings_card(
+            tr("security.current_device"),
+            tr("settings.sessions_hint"),
+            cx,
+        )
+        .children(current.map(|session| self.session_row(session, true, cx)));
+        let other_card = super::modals::settings_card(
+            tr("security.other_devices"),
+            tr("settings.sessions_hint"),
+            cx,
+        )
+        .when(!has_other_devices, |card| {
+            card.child(
+                div()
+                    .text_sm()
+                    .text_color(colors.muted_foreground)
+                    .child(if self.security.loading {
+                        tr("security.loading_sessions")
+                    } else {
+                        tr("security.no_other_devices")
+                    }),
+            )
+        })
+        .children(others.map(|session| self.session_row(session, false, cx)));
+        div()
+            .w_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .children(current.map(|session| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(heading(tr("Текущее устройство", "Current device")))
-                    .child(self.session_row(session, true, cx))
-            }))
-            .child(
-                div()
-                    .mt_2()
-                    .child(heading(tr("Другие устройства", "Other devices"))),
-            );
-        if others.clone().next().is_none() {
-            body = body.child(div().text_sm().text_color(colors.muted_foreground).child(
-                if self.security.loading {
-                    tr("Загрузка сессий…", "Loading sessions…")
-                } else {
-                    tr("Других устройств нет.", "No other devices.")
-                },
-            ));
-        }
-        body.children(others.map(|session| self.session_row(session, false, cx)))
+            .gap_4()
+            .child(current_card)
+            .child(other_card)
             .children(self.security.error.iter().map(|error| {
                 div()
                     .text_sm()
@@ -654,10 +656,6 @@ impl Workspace {
             }))
             .child(
                 div()
-                    .mt_3()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(colors.border)
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -665,7 +663,7 @@ impl Workspace {
                     .child(
                         Button::new("refresh-sessions")
                             .ghost()
-                            .label(tr("Обновить", "Refresh"))
+                            .label(tr("common.refresh"))
                             .disabled(self.security.loading)
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.load_security_sessions(true, window, cx)
@@ -674,13 +672,11 @@ impl Workspace {
                     .when(!self.security.saved, |row| {
                         row.child(
                             Button::new("save-session")
-                                .label(tr("Сохранить вход", "Remember this session"))
+                                .label(tr("security.remember_this_session"))
                                 .disabled(self.security.saving || self.security.logout_pending)
-                                .on_click(
-                                    cx.listener(|view, _, window, cx| {
-                                        view.save_session(window, cx)
-                                    }),
-                                ),
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.save_session(window, cx)
+                                })),
                         )
                     }),
             )
@@ -707,9 +703,10 @@ impl Workspace {
         let date = |timestamp| {
             DateTime::from_timestamp_millis(timestamp)
                 .map(|time| {
-                    time.with_timezone(&Local)
-                        .format("%d.%m.%Y %H:%M")
-                        .to_string()
+                    crate::locale::date(
+                        &time.with_timezone(&Local),
+                        crate::locale::DateStyle::DateTime,
+                    )
                 })
                 .unwrap_or_else(|| "—".into())
         };
@@ -717,11 +714,11 @@ impl Workspace {
             "{} · {}
 {} · {}
 {} · {}",
-            tr("Начало", "Started"),
+            tr("security.started"),
             date(session.created_at),
-            tr("Обновлена", "Refreshed"),
+            tr("security.refreshed"),
             date(session.last_used_at),
-            tr("Истекает", "Expires"),
+            tr("security.expires"),
             date(session.expires_at)
         );
         div()
@@ -782,9 +779,9 @@ impl Workspace {
                         .flex_shrink_0()
                         .child(Icon::new(IconName::Close))
                         .tooltip(if pending {
-                            tr("Завершаем…", "Ending…")
+                            tr("security.ending")
                         } else {
-                            tr("Завершить сессию", "End session")
+                            tr("security.end_session")
                         })
                         .disabled(self.security.loading || self.security.logout_pending)
                         .on_click(cx.listener(move |view, _, window, cx| {
@@ -811,7 +808,7 @@ fn device_name(agent: &str) -> (&'static str, &'static str, bool) {
     } else if agent.contains("linux") {
         ("Linux", false)
     } else {
-        (tr("Неизвестное устройство", "Unknown device"), false)
+        (tr("security.unknown_device"), false)
     };
     let app = if agent.contains("postline") {
         "Postline"
@@ -824,7 +821,7 @@ fn device_name(agent: &str) -> (&'static str, &'static str, bool) {
     } else if agent.contains("safari") {
         "Safari"
     } else {
-        tr("Клиент", "Client")
+        tr("security.client")
     };
     (system, app, mobile)
 }
@@ -836,11 +833,13 @@ fn session_activity(timestamp: i64) -> String {
         / 60_000)
         .max(0);
     match minutes {
-        0 => tr("Только что", "Just now").into(),
-        1..=59 => crate::locale::localized_format!("{minutes} мин назад", "{minutes} min ago"),
-        60..=1439 => crate::locale::localized_format!("{} ч назад", "{} h ago", minutes / 60),
+        0 => tr("security.just_now").into(),
+        1..=59 => crate::locale::plural("security.minutes_ago", minutes as u64),
+        60..=1439 => crate::locale::plural("security.hours_ago", (minutes / 60) as u64),
         _ => DateTime::from_timestamp_millis(timestamp)
-            .map(|time| time.with_timezone(&Local).format("%d.%m.%Y").to_string())
+            .map(|time| {
+                crate::locale::date(&time.with_timezone(&Local), crate::locale::DateStyle::Date)
+            })
             .unwrap_or_else(|| "—".into()),
     }
 }

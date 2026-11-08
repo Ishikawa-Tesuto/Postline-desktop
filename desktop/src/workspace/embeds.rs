@@ -2,30 +2,31 @@
 mod color;
 mod image;
 use super::{controls::icon_action, modals::ModalContent, Workspace};
+use crate::ui::controls::Button;
 use crate::{locale::tr, server_icons};
 use gpui::prelude::*;
 use gpui::{
     div, px, rgb, App, AppContext, Context, Entity, IntoElement, RenderOnce, SharedString, Window,
 };
 use gpui_component::{
-    button::{Button, ButtonVariants},
+    button::ButtonVariants,
     input::{Input, InputEvent, InputState},
     text::TextView,
     Disableable, Theme,
 };
 use postline_core::{Embed, EmbedAuthor, EmbedField, EmbedFooter};
 
-const LABELS: [(&str, &str); 10] = [
-    ("Заголовок", "Title"),
-    ("Описание", "Description"),
-    ("Ссылка заголовка", "Title URL"),
-    ("Изображение · URL", "Image URL"),
-    ("Миниатюра · URL", "Thumbnail URL"),
-    ("Автор карточки", "Card author"),
-    ("Ссылка автора", "Author URL"),
-    ("Иконка автора · URL", "Author icon URL"),
-    ("Подпись", "Footer"),
-    ("Иконка подписи · URL", "Footer icon URL"),
+const LABELS: [&str; 10] = [
+    "embeds.fields.title",
+    "embeds.fields.description",
+    "embeds.fields.title_url",
+    "embeds.fields.image_url",
+    "embeds.fields.thumbnail_url",
+    "embeds.fields.card_author",
+    "embeds.fields.author_url",
+    "embeds.fields.author_icon_url",
+    "embeds.fields.footer",
+    "embeds.fields.footer_icon_url",
 ];
 struct FieldInputs {
     name: Entity<InputState>,
@@ -298,33 +299,26 @@ impl Workspace {
             .when_some(cards, |strip, cards| {
                 strip
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_sm()
-                            .child(format!(
-                                "Embed · {} · {}",
-                                cards.len(),
-                                cards
+                        div().flex_1().min_w(px(0.)).truncate().text_sm().child(
+                            crate::locale::tf!(
+                                "embeds.draft_summary",
+                                count = crate::locale::number(cards.len() as u64),
+                                title = cards
                                     .first()
                                     .and_then(|c| c.title.as_deref())
-                                    .unwrap_or(tr("Карточка", "Card"))
-                            )),
+                                    .unwrap_or(tr("embeds.card"))
+                            ),
+                        ),
                     )
                     .child(
-                        icon_action(
-                            "edit-embed-draft",
-                            tr("Изменить", "Edit"),
-                            server_icons::EDIT,
-                        )
-                        .disabled(self.send_pending)
-                        .on_click(cx.listener(|v, _, w, cx| v.open_embed_editor(None, w, cx))),
+                        icon_action("edit-embed-draft", tr("common.edit_2"), server_icons::EDIT)
+                            .disabled(self.send_pending)
+                            .on_click(cx.listener(|v, _, w, cx| v.open_embed_editor(None, w, cx))),
                     )
                     .child(
                         icon_action(
                             "remove-embed-draft",
-                            tr("Удалить", "Remove"),
+                            tr("embeds.remove"),
                             server_icons::CLOSE,
                         )
                         .disabled(self.send_pending)
@@ -368,27 +362,23 @@ impl Workspace {
                     }))
             }))
             .child(
-                icon_action(
-                    "embed-add-card",
-                    tr("Добавить карточку", "Add card"),
-                    server_icons::ADD,
-                )
-                .disabled(pending || editor.cards.len() >= 10)
-                .on_click(cx.listener(|v, _, w, cx| {
-                    let card = CardInputs::new(&Embed::default(), w, cx);
-                    if let Some(e) = &mut v.embed_editor {
-                        if !e.pending && e.cards.len() < 10 {
-                            e.cards.push(card);
-                            e.active = e.cards.len() - 1;
+                icon_action("embed-add-card", tr("embeds.add_card"), server_icons::ADD)
+                    .disabled(pending || editor.cards.len() >= 10)
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        let card = CardInputs::new(&Embed::default(), w, cx);
+                        if let Some(e) = &mut v.embed_editor {
+                            if !e.pending && e.cards.len() < 10 {
+                                e.cards.push(card);
+                                e.active = e.cards.len() - 1;
+                            }
                         }
-                    }
-                    cx.notify();
-                })),
+                        cx.notify();
+                    })),
             )
             .child(
                 icon_action(
                     "embed-remove-card",
-                    tr("Удалить карточку", "Remove card"),
+                    tr("embeds.remove_card"),
                     server_icons::CLOSE,
                 )
                 .disabled(pending || editor.cards.len() <= 1)
@@ -410,7 +400,7 @@ impl Workspace {
             .flex_col()
             .gap_3()
             .when(wide, |d| d.min_h(px(0.)).overflow_y_scroll().pr_2())
-            .child(div().text_sm().child(tr("Цвет", "Color")))
+            .child(div().text_sm().child(tr("embeds.color")))
             .child(self.embed_color_picker(card, pending, cx))
             .children(card.inputs.iter().enumerate().map(|(i, state)| {
                 div()
@@ -419,7 +409,7 @@ impl Workspace {
                     .gap_1()
                     .child(div().text_sm().child(format!(
                         "{} · {}/{}",
-                        tr(LABELS[i].0, LABELS[i].1),
+                        tr(LABELS[i]),
                         state.read(cx).value().chars().count(),
                         match i {
                             0 | 5 => 256,
@@ -433,9 +423,9 @@ impl Workspace {
                 Button::new("embed-timestamp")
                     .ghost()
                     .label(if card.timestamp.is_some() {
-                        tr("✓ Дата и время", "✓ Timestamp")
+                        tr("embeds.timestamp")
                     } else {
-                        tr("Дата и время", "Timestamp")
+                        tr("embeds.timestamp_2")
                     })
                     .disabled(pending)
                     .on_click(cx.listener(|v, _, _, cx| {
@@ -453,7 +443,7 @@ impl Workspace {
             .child(
                 div()
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .child(tr("Поля", "Fields")),
+                    .child(tr("embeds.fields")),
             )
             .children(card.fields.iter().enumerate().map(|(i, f)| {
                 div()
@@ -465,13 +455,13 @@ impl Workspace {
                     .p_2()
                     .child(div().text_sm().child(format!(
                         "{} · {}/256",
-                        tr("Название", "Name"),
+                        tr("common.name"),
                         f.name.read(cx).value().chars().count()
                     )))
                     .child(Input::new(&f.name).disabled(pending))
                     .child(div().text_sm().child(format!(
                         "{} · {}/1024",
-                        tr("Значение", "Value"),
+                        tr("embeds.value"),
                         f.value.read(cx).value().chars().count()
                     )))
                     .child(Input::new(&f.value).disabled(pending))
@@ -483,9 +473,9 @@ impl Workspace {
                                 Button::new(("embed-inline", i))
                                     .ghost()
                                     .label(if f.inline {
-                                        tr("✓ В строку", "✓ Inline")
+                                        tr("embeds.inline")
                                     } else {
-                                        tr("В строку", "Inline")
+                                        tr("embeds.inline_2")
                                     })
                                     .disabled(pending)
                                     .on_click(cx.listener(move |v, _, _, cx| {
@@ -500,7 +490,7 @@ impl Workspace {
                             .child(
                                 icon_action(
                                     ("embed-remove-field", i),
-                                    tr("Удалить поле", "Remove field"),
+                                    tr("embeds.remove_field"),
                                     server_icons::CLOSE,
                                 )
                                 .disabled(pending)
@@ -520,7 +510,7 @@ impl Workspace {
             .child(
                 Button::new("embed-add-field")
                     .ghost()
-                    .label(tr("Добавить поле", "Add field"))
+                    .label(tr("embeds.add_field"))
                     .disabled(pending || card.fields.len() >= 25)
                     .on_click(cx.listener(|v, _, w, cx| v.add_embed_field(w, cx))),
             );
@@ -554,7 +544,7 @@ impl Workspace {
                                 div()
                                     .text_sm()
                                     .text_color(colors.muted_foreground)
-                                    .child(tr("Предпросмотр", "Preview")),
+                                    .child(tr("embeds.preview")),
                             )
                             .child(render_embed(
                                 &preview,
@@ -573,17 +563,16 @@ impl Workspace {
                     })
                     .child(format!(
                         "{count}/6000 · {}",
-                        tr(
-                            "до 10 карточек · до 25 полей",
-                            "up to 10 cards · up to 25 fields"
-                        )
+                        tr("embeds.up_to_10_cards_up_to_25_fields")
                     )),
             )
             .when(!valid && preview.text_len() > 0, |body| {
-                body.child(div().text_sm().text_color(colors.danger).child(tr(
-                    "Проверьте длину текста и ссылки.",
-                    "Check text lengths and URLs.",
-                )))
+                body.child(
+                    div()
+                        .text_sm()
+                        .text_color(colors.danger)
+                        .child(tr("embeds.check_text_lengths_and_urls")),
+                )
             })
             .children(editor.error.iter().map(|error| {
                 div()
@@ -599,7 +588,7 @@ impl Workspace {
                     .child(
                         Button::new("embed-cancel")
                             .ghost()
-                            .label(tr("Отмена", "Cancel"))
+                            .label(tr("common.cancel"))
                             .disabled(pending)
                             .on_click(cx.listener(|v, _, w, cx| v.close_modal(w, cx))),
                     )
@@ -607,11 +596,11 @@ impl Workspace {
                         Button::new("embed-apply")
                             .primary()
                             .label(if pending {
-                                tr("Сохраняем…", "Saving…")
+                                tr("common.saving")
                             } else if editor.message.is_some() {
-                                tr("Сохранить", "Save")
+                                tr("common.save")
                             } else {
-                                tr("Добавить", "Add")
+                                tr("common.add")
                             })
                             .disabled(pending || !valid)
                             .on_click(cx.listener(|v, _, w, cx| v.apply_embed(w, cx))),
@@ -790,11 +779,10 @@ impl RenderOnce for EmbedCard {
             footer = footer.child(text("footer", &f.text, window, cx));
         }
         if let Some(ts) = valid_timestamp {
-            footer = footer.child(
-                ts.with_timezone(&chrono::Local)
-                    .format("%d.%m.%Y · %H:%M")
-                    .to_string(),
-            );
+            footer = footer.child(crate::locale::date(
+                &ts.with_timezone(&chrono::Local),
+                crate::locale::DateStyle::MessageDateTime,
+            ));
         }
         if card.footer.is_some() || valid_timestamp.is_some() {
             body = body.child(footer);

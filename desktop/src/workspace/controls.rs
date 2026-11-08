@@ -1,11 +1,9 @@
 //! Shared control geometry for Paper A3 and custom themes.
 use crate::server_icons::action_icon;
+use crate::ui::controls::Button;
 use gpui::prelude::*;
 use gpui::{div, px, App, Div, ElementId, IntoElement, SharedString};
-use gpui_component::{
-    button::{Button, ButtonVariants},
-    Theme,
-};
+use gpui_component::{button::ButtonVariants, Theme};
 
 pub(super) fn icon_action(
     id: impl Into<ElementId>,
@@ -14,15 +12,13 @@ pub(super) fn icon_action(
 ) -> Button {
     Button::new(id)
         .ghost()
-        .size(px(32.))
-        .min_w(px(32.))
-        .p_0()
+        .icon_only()
         .child(action_icon(icon).size(px(18.)))
         .tooltip(name)
 }
 
 pub(super) fn labelled_action(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
-    Button::new(id).h(px(32.)).px(px(12.)).child(
+    Button::new(id).child(
         div()
             .text_size(px(13.))
             .line_height(px(18.))
@@ -38,18 +34,7 @@ pub(super) fn navigation_row(id: impl Into<ElementId>, label: impl Into<SharedSt
 }
 
 pub(super) fn row_button(id: impl Into<ElementId>) -> Button {
-    Button::new(id)
-        .ghost()
-        .flex_col()
-        .map(|mut button| {
-            button.style().align_items = Some(gpui::AlignItems::Stretch);
-            button
-        })
-        .h_auto()
-        .min_h(px(36.))
-        .min_w(px(0.))
-        .px_2()
-        .py_1()
+    Button::new(id).ghost().row().min_w(px(0.))
 }
 
 pub(super) fn segmented_control(
@@ -84,43 +69,10 @@ pub(super) fn segmented_control(
 }
 
 pub(super) fn switch_row(id: &'static str, label: &'static str, checked: bool, cx: &App) -> Button {
-    let colors = Theme::global(cx).colors;
-    // Button supplies Tab, Enter and Space activation for the whole labelled row.
-    row_button(id).child(
-        div()
-            .flex_1()
-            .min_w(px(0.))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(div().flex_1().min_w(px(0.)).child(label))
-            .child(
-                div()
-                    .w(px(36.))
-                    .h(px(20.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .p(px(2.))
-                    .rounded(Theme::global(cx).radius)
-                    .bg(if checked {
-                        colors.primary
-                    } else {
-                        colors.switch
-                    })
-                    .when(checked, |track| track.justify_end())
-                    .child(
-                        div()
-                            .size(px(16.))
-                            .rounded(Theme::global(cx).radius)
-                            .bg(colors.switch_thumb),
-                    ),
-            ),
-    )
+    crate::ui::controls::toggle(id, label, checked, cx)
 }
 
-pub(super) fn field_action(preview: impl IntoElement, action: Button) -> Div {
+pub(super) fn field_action(preview: impl IntoElement, action: impl IntoElement) -> Div {
     // Keep the edit affordance visible so empty artwork is just as discoverable.
     div()
         .relative()

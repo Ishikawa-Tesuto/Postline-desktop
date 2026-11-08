@@ -102,8 +102,8 @@ impl Workspace {
         let format_part = |message: &Message, text: &str| {
             let name = author_name(self, message);
             let date = message_time(message)
-                .map(|time| time.format("%d.%m.%Y").to_string())
-                .unwrap_or_else(|| tr("без даты", "no date").into());
+                .map(|time| crate::locale::date(&time, crate::locale::DateStyle::Date))
+                .unwrap_or_else(|| tr("app.no_date").into());
             format!("{name} - {date}: {text}")
         };
         let mut output = format_part(first, text);
