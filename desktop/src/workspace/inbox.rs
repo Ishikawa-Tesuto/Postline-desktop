@@ -826,15 +826,21 @@ impl Workspace {
                     content: message.content.clone(),
                 }))
             })
+            .children(
+                message.media.iter().map(|media| {
+                    super::attachments::media_card(media, Some(id), cx.weak_entity(), cx)
+                }),
+            )
             .children(message.embeds.iter().enumerate().map(|(index, card)| {
                 super::embeds::render_embed(
                     card,
                     &format!("inbox-embed-{id}-{index}"),
                     cx.weak_entity(),
+                    Some(id),
                 )
             }))
             .when(
-                message.content.is_empty() && message.embeds.is_empty(),
+                message.content.is_empty() && message.embeds.is_empty() && message.media.is_empty(),
                 |body| {
                     body.child(
                         div()

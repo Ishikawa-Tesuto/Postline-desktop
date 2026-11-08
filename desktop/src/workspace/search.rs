@@ -719,12 +719,17 @@ impl Workspace {
                                                                 .child(place),
                                                         ),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .truncate()
-                                                        .child(hit.message.content.clone()),
-                                                ),
+                                                .child(div().text_sm().truncate().child(
+                                                    if hit.message.content.is_empty() {
+                                                        hit.message
+                                                            .media
+                                                            .first()
+                                                            .map(|media| media.name().to_owned())
+                                                            .unwrap_or_default()
+                                                    } else {
+                                                        hit.message.content.clone()
+                                                    },
+                                                )),
                                         )
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             view.open_search_result(target.clone(), window, cx);
@@ -984,13 +989,17 @@ impl Workspace {
                                                     .text_color(colors.muted_foreground)
                                                     .child(place),
                                             )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .max_w_full()
-                                                    .truncate()
-                                                    .child(hit.message.content.clone()),
-                                            ),
+                                            .child(div().text_sm().max_w_full().truncate().child(
+                                                if hit.message.content.is_empty() {
+                                                    hit.message
+                                                        .media
+                                                        .first()
+                                                        .map(|media| media.name().to_owned())
+                                                        .unwrap_or_default()
+                                                } else {
+                                                    hit.message.content.clone()
+                                                },
+                                            )),
                                     )
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         view.open_search_result(target.clone(), window, cx);

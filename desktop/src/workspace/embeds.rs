@@ -298,9 +298,8 @@ impl Workspace {
             .items_center()
             .when_some(cards, |strip, cards| {
                 strip
-                    .child(
-                        div().flex_1().min_w(px(0.)).truncate().text_sm().child(
-                            crate::locale::tf!(
+                    .child(div().flex_1().min_w(px(0.)).truncate().text_sm().child(
+                        crate::locale::tf!(
                                 "embeds.draft_summary",
                                 count = crate::locale::number(cards.len() as u64),
                                 title = cards
@@ -308,8 +307,7 @@ impl Workspace {
                                     .and_then(|c| c.title.as_deref())
                                     .unwrap_or(tr("embeds.card"))
                             ),
-                        ),
-                    )
+                    ))
                     .child(
                         icon_action("edit-embed-draft", tr("common.edit_2"), server_icons::EDIT)
                             .disabled(self.send_pending)
@@ -550,6 +548,7 @@ impl Workspace {
                                 &preview,
                                 "embed-live-preview",
                                 cx.entity().downgrade(),
+                                None,
                             )),
                     ),
             )
@@ -614,17 +613,20 @@ pub(super) struct EmbedCard {
     card: Embed,
     key: String,
     view: gpui::WeakEntity<Workspace>,
+    message: Option<u64>,
 }
 pub(super) fn render_embed(
     card: &Embed,
     key: &str,
     view: gpui::WeakEntity<Workspace>,
+    message: Option<u64>,
 ) -> EmbedCard {
     // The same renderer is used by the editor and message history.
     EmbedCard {
         card: card.clone(),
         key: key.into(),
         view,
+        message,
     }
 }
 fn escaped(s: &str) -> String {
@@ -661,6 +663,17 @@ impl RenderOnce for EmbedCard {
             view: view.clone(),
             width,
             height,
+            blurred: false,
+            frame: None,
+            inspect: if width >= 64. {
+                Some(super::image_viewer::Source::new(
+                    url,
+                    tr("viewer.image"),
+                    self.message,
+                ))
+            } else {
+                None
+            },
         };
         let valid_timestamp = card
             .timestamp
@@ -821,15 +834,23 @@ impl RenderOnce for EmbedCard {
 }
 
 #[derive(IntoElement)]
-struct EmbedImage {
-    source: String,
-    view: gpui::WeakEntity<Workspace>,
-    width: f32,
-    height: f32,
+pub(super) struct EmbedImage {
+    pub(super) source: String,
+    pub(super) view: gpui::WeakEntity<Workspace>,
+    pub(super) width: f32,
+    pub(super) height: f32,
+    pub(super) blurred: bool,
+    /// Fixed render bounds for attachments (do not jump when the spoiler opens).
+    pub(super) frame: Option<(f32, f32)>,
+    pub(super) inspect: Option<super::image_viewer::Source>,
 }
 impl RenderOnce for EmbedImage {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let decode = crate::server_icons::decode_banner;
+        let decode: fn(Vec<u8>) -> Option<std::sync::Arc<gpui::RenderImage>> = if self.blurred {
+            crate::server_icons::decode_spoiler
+        } else {
+            crate::server_icons::decode_banner
+        };
         let loaded = self
             .view
             .update(cx, |v, cx| {
@@ -838,19 +859,70 @@ impl RenderOnce for EmbedImage {
             })
             .ok()
             .flatten();
-        match loaded {
-            Some(image) => image::FittedImage {
-                image,
-                max_width: self.width,
-                max_height: self.height,
-            }
-            .into_any_element(),
-            None => div()
-                .w(px(self.width))
-                .max_w(gpui::relative(1.))
-                .h(px(self.height))
+        let animation_id = format!("embed-animation-{}-{}", self.source, self.blurred);
+        let element = if let Some((width, height)) = self.frame {
+            let contents = match loaded {
+                Some(image) => gpui::img(image)
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .id(SharedString::from(animation_id))
+                    .into_any_element(),
+                None => div().size_full().into_any_element(),
+            };
+            div()
+                .w(px(width))
+                .h(px(height))
+                .max_w_full()
                 .flex_shrink_0()
+                .overflow_hidden()
+                .child(contents)
+                .into_any_element()
+        } else {
+            match loaded {
+                Some(image) => image::FittedImage {
+                    image,
+                    max_width: self.width,
+                    max_height: self.height,
+                }
                 .into_any_element(),
+                None => div()
+                    .w(px(self.width))
+                    .max_w(gpui::relative(1.))
+                    .h(px(self.height))
+                    .flex_shrink_0()
+                    .into_any_element(),
+            }
+        };
+        if let Some(source) = self.inspect {
+            let open = source.clone();
+            let open_view = self.view.clone();
+            let menu_view = self.view;
+            div()
+                .id(gpui::SharedString::from(format!("image-{}", source.source)))
+                .flex()
+                .flex_col()
+                .items_start()
+                .min_w(px(0.))
+                .max_w_full()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    let _ = open_view.update(cx, |view, cx| {
+                        view.open_image_viewer(open.clone(), window, cx)
+                    });
+                })
+                .on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
+                    cx.stop_propagation();
+                    let _ = menu_view.update(cx, |view, cx| {
+                        view.open_image_menu(source.clone(), event.position, window, cx)
+                    });
+                })
+                .child(element)
+                .into_any_element()
+        } else {
+            element
         }
     }
 }

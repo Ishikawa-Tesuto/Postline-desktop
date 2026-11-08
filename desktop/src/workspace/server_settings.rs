@@ -221,6 +221,7 @@ impl Workspace {
                     .size(px(22.0))
                     .rounded(super::people::portrait_radius(px(22.), cx))
                     .object_fit(ObjectFit::Cover)
+                    .id("server-header-icon-image")
                     .into_any_element()
             },
         );
@@ -245,7 +246,8 @@ impl Workspace {
                 .border_b_1()
                 .border_color(colors.border)
                 .when_some(banner, |header, image| {
-                    let art = img(image).size_full().object_fit(ObjectFit::Cover);
+                    let art = img(image).size_full().object_fit(ObjectFit::Cover)
+                        .id("server-header-banner-image");
                     header
                         .child(if animated {
                             art.with_animation(
@@ -716,6 +718,7 @@ impl Workspace {
                                                     .size_full()
                                                     .rounded(super::people::portrait_radius(px(84.), cx))
                                                     .object_fit(ObjectFit::Cover)
+                                                    .id("server-settings-icon-image")
                                                     .into_any_element()
                                             },
                                         )),
@@ -887,7 +890,8 @@ impl Workspace {
                             .inset_0()
                             .size_full()
                             .rounded(Theme::global(cx).radius)
-                            .object_fit(ObjectFit::Cover),
+                            .object_fit(ObjectFit::Cover)
+                            .id("server-settings-banner-image"),
                     )
                     .child(
                         div()
@@ -935,6 +939,7 @@ impl Workspace {
                                 .size(px(22.0))
                                 .rounded(super::people::portrait_radius(px(22.), cx))
                                 .object_fit(ObjectFit::Cover)
+                                .id("server-settings-banner-icon")
                                 .into_any_element()
                         },
                     ))

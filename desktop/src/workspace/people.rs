@@ -110,10 +110,11 @@ pub(super) fn portrait(name: &str, size: Pixels, image: Option<Arc<RenderImage>>
         .text_color(colors.accent_foreground)
         .text_sm()
         .child(match image {
-            Some(image) => img(image)
+            Some(image) => img(image.clone())
                 .size_full()
                 .rounded(radius)
                 .object_fit(ObjectFit::Cover)
+                .id(("portrait-animated-image", image.id.0))
                 .into_any_element(),
             None => div().child(initial(name)).into_any_element(),
         })
@@ -237,6 +238,10 @@ impl Workspace {
                             &message.author_id,
                             message.author_avatar_url.as_deref(),
                         ) == Some(&source)
+                            || message
+                                .media
+                                .iter()
+                                .any(|media| media.source() == source.as_str())
                             || message.embeds.iter().any(|e| {
                                 e.image_url.as_ref() == Some(&source)
                                     || e.thumbnail_url.as_ref() == Some(&source)
@@ -313,4 +318,27 @@ pub(super) fn presence_indicator(status: &str, size: Pixels, cx: &App) -> Div {
                     .bg(style.offline_symbol),
             )
         })
+}
+
+/// Shared owner marker for members and the theme workbench.
+pub(super) fn owner_badge(cx: &gpui::App) -> impl gpui::IntoElement {
+    use gpui::prelude::*;
+    use gpui_component::tooltip::Tooltip;
+    let theme = gpui_component::Theme::global(cx);
+    let background = theme.colors.sidebar;
+    let accent = crate::appearance::owner_accent(background.into());
+    gpui::div()
+        .id("owner-badge")
+        .debug_selector(|| "owner-badge".into())
+        .size(gpui::px(18.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            crate::server_icons::action_icon(crate::server_icons::CROWN)
+                .size(gpui::px(18.))
+                .text_color(accent),
+        )
+        .tooltip(|window, cx| Tooltip::new(crate::locale::tr("members.owner")).build(window, cx))
 }

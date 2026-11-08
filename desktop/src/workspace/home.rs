@@ -1139,11 +1139,14 @@ impl Workspace {
                                     })
                                     .map(|friend| friend.status.as_str())
                                     .unwrap_or("offline");
-                                let draft_text = self
-                                    .drafts
-                                    .get(&dm.id)
-                                    .map(|entry| entry.text.trim())
-                                    .filter(|text| !text.is_empty());
+                                let draft_text = self.drafts.get(&dm.id).and_then(|entry| {
+                                    let text = entry.text.trim();
+                                    if !text.is_empty() {
+                                        Some(text)
+                                    } else {
+                                        entry.media.first().map(|media| media.name())
+                                    }
+                                });
                                 let preview = if let Some(text) = draft_text {
                                     format!(
                                         "{}: {}",

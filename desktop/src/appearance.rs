@@ -1,6 +1,6 @@
 mod color;
 pub(crate) mod themes;
-pub(crate) use color::Hsv;
+pub(crate) use color::{owner_accent, Hsv};
 mod presence;
 pub(crate) use presence::{presence_style, ThemeOverrides};
 

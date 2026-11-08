@@ -12,6 +12,8 @@ use gpui::{
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum MenuKind {
     Message(u64),
+    Composer(String),
+    Image(String),
     Server,
     ChannelList(String),
     DirectMessage(String),
@@ -151,7 +153,7 @@ impl Workspace {
                     progress,
                 ),
             )
-            .with_priority(1)
+            .with_priority(if self.image_viewer.is_some() { 6 } else { 1 })
             .into_any_element(),
         )
     }

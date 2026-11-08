@@ -333,10 +333,12 @@ impl Workspace {
         let return_to_settings = if matches!(&content, ModalContent::Settings(_)) {
             None
         } else {
-            self.modal.as_ref().and_then(|previous| match &previous.content {
-                ModalContent::Settings(tab) => Some(*tab),
-                _ => previous.return_to_settings,
-            })
+            self.modal
+                .as_ref()
+                .and_then(|previous| match &previous.content {
+                    ModalContent::Settings(tab) => Some(*tab),
+                    _ => previous.return_to_settings,
+                })
         };
         if matches!(
             self.modal.as_ref().map(|modal| &modal.content),
@@ -439,7 +441,11 @@ impl Workspace {
     }
 
     fn finish_modal_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.modal.as_ref().and_then(|modal| modal.return_to_settings) {
+        if let Some(tab) = self
+            .modal
+            .as_ref()
+            .and_then(|modal| modal.return_to_settings)
+        {
             // open_modal handles ending any temporary theme preview and keeps
             // the original focus-restoration target for when Settings closes.
             self.open_modal(ModalContent::Settings(tab), window, cx);
@@ -566,7 +572,7 @@ impl Workspace {
             (tr("settings.image_editor"), 500.0, 510.0)
         } else {
             match &modal.content {
-                ModalContent::ThemeWorkshop => (tr("settings.theme_workshop"), 1040.0, 730.0),
+                ModalContent::ThemeWorkshop => (tr("settings.theme_workshop"), 1280.0, 820.0),
                 ModalContent::EmbedEditor => ("Embed", 940.0, 680.0),
                 ModalContent::Search => (tr("common.advanced_search"), 940.0, 690.0),
                 ModalContent::ServerAction => {
@@ -866,7 +872,10 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(settings_nav_heading(tr("settings.category_preferences"), cx))
+                    .child(settings_nav_heading(
+                        tr("settings.category_preferences"),
+                        cx,
+                    ))
                     .children(
                         SettingsTab::ALL[..3]
                             .iter()
@@ -896,49 +905,47 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_4()
-            .child(settings_page_intro(selected.label(), selected.description(), cx));
+            .child(settings_page_intro(
+                selected.label(),
+                selected.description(),
+                cx,
+            ));
         let content = match selected {
             SettingsTab::Appearance => content
                 .child(
-                    settings_card(
-                        tr("common.language"),
-                        tr("settings.language_hint"),
-                        cx,
-                    )
-                    .child(super::controls::segmented_control(
-                        "settings-language",
-                        crate::locale::Language::ALL
-                            .iter()
-                            .copied()
-                            .map(|language| (language.label(), options.language == language)),
-                        cx,
-                        |index, button| {
-                            let language = crate::locale::Language::ALL[index];
-                            button.on_click(cx.listener(move |view, _, window, cx| {
-                                view.change_language(language, window, cx);
-                            }))
-                        },
-                    )),
+                    settings_card(tr("common.language"), tr("settings.language_hint"), cx).child(
+                        super::controls::segmented_control(
+                            "settings-language",
+                            crate::locale::Language::ALL
+                                .iter()
+                                .copied()
+                                .map(|language| (language.label(), options.language == language)),
+                            cx,
+                            |index, button| {
+                                let language = crate::locale::Language::ALL[index];
+                                button.on_click(cx.listener(move |view, _, window, cx| {
+                                    view.change_language(language, window, cx);
+                                }))
+                            },
+                        ),
+                    ),
                 )
                 .child(
-                    settings_card(
-                        tr("settings.app_theme"),
-                        tr("settings.theme_hint"),
-                        cx,
-                    )
-                    .child(super::controls::segmented_control(
-                        "settings-theme",
-                        ThemeChoice::ALL.map(|choice| (choice.label(), choice == preferences.choice)),
-                        cx,
-                        |index, button| {
-                            let choice = ThemeChoice::ALL[index];
-                            button.on_click(cx.listener(move |_, _, window, cx| {
-                                AppearancePreferences::set(choice, window, cx);
-                                cx.notify();
-                            }))
-                        },
-                    ))
-                    .child(controls_workshop_entry(self, cx)),
+                    settings_card(tr("settings.app_theme"), tr("settings.theme_hint"), cx)
+                        .child(super::controls::segmented_control(
+                            "settings-theme",
+                            ThemeChoice::ALL
+                                .map(|choice| (choice.label(), choice == preferences.choice)),
+                            cx,
+                            |index, button| {
+                                let choice = ThemeChoice::ALL[index];
+                                button.on_click(cx.listener(move |_, _, window, cx| {
+                                    AppearancePreferences::set(choice, window, cx);
+                                    cx.notify();
+                                }))
+                            },
+                        ))
+                        .child(controls_workshop_entry(self, cx)),
                 )
                 .child(
                     settings_card(
@@ -977,16 +984,13 @@ impl Workspace {
                             cx.notify();
                         })),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(colors.muted_foreground)
-                            .child(if options.enter_sends {
-                                tr("settings.shift_enter_for_a_new_line")
-                            } else {
-                                tr("settings.ctrl_enter_to_send")
-                            }),
-                    ),
+                    .child(div().text_sm().text_color(colors.muted_foreground).child(
+                        if options.enter_sends {
+                            tr("settings.shift_enter_for_a_new_line")
+                        } else {
+                            tr("settings.ctrl_enter_to_send")
+                        },
+                    )),
             ),
             SettingsTab::Notifications => content.child(self.notifications_body(cx)),
             SettingsTab::Security => content.child(self.security_body(cx)),
@@ -1044,9 +1048,9 @@ impl Workspace {
                                 .danger()
                                 .label(tr("settings.sign_out"))
                                 .disabled(self.security.logout_pending)
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.sign_out(window, cx)
-                                })),
+                                .on_click(
+                                    cx.listener(|view, _, window, cx| view.sign_out(window, cx)),
+                                ),
                         ),
                     )
             }
@@ -1530,6 +1534,7 @@ impl Render for ProfileCard {
                 .size_full()
                 .rounded(super::people::portrait_radius(px(88.), cx))
                 .object_fit(ObjectFit::Cover)
+                .id("profile-card-avatar-image")
                 .into_any_element(),
             None => div()
                 .size_full()
@@ -1562,6 +1567,7 @@ impl Render for ProfileCard {
                                     .size_full()
                                     .rounded(banner_radius)
                                     .object_fit(ObjectFit::Cover)
+                                    .id("profile-card-banner-image")
                             })),
                     )
                     .child(

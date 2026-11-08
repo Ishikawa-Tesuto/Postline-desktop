@@ -14,6 +14,9 @@ pub struct Message {
     #[serde(default)]
     pub embeds: Vec<crate::Embed>,
     pub kind: String,
+    #[serde(default)]
+    #[serde(deserialize_with = "crate::deserialize_media")]
+    pub media: Vec<crate::Media>,
     pub ts: Option<u64>,
     pub edited_at: Option<u64>,
     #[serde(default)]
@@ -89,8 +92,12 @@ impl Timeline {
         self.replace(items);
         for event in replay {
             if let Delta::Update(update) = &event {
-                if self.items.binary_search_by_key(&update.id, |message| message.id).ok()
-                    .is_some_and(|index| self.items[index].edited_at > update.edited_at) {
+                if self
+                    .items
+                    .binary_search_by_key(&update.id, |message| message.id)
+                    .ok()
+                    .is_some_and(|index| self.items[index].edited_at > update.edited_at)
+                {
                     continue;
                 }
             }
@@ -157,6 +164,7 @@ mod tests {
             content: content.into(),
             embeds: vec![],
             kind: "text".into(),
+            media: Vec::new(),
             ts: None,
             edited_at: None,
             reply_to_id: None,
@@ -166,30 +174,49 @@ mod tests {
     #[test]
     fn replacing_http_history_replays_intervening_creates_edits_and_deletes() {
         let mut timeline = Timeline::default();
-        let mut edited = message(1, "fresh edit"); edited.edited_at = Some(20);
-        timeline.replace_and_replay(vec![message(1, "stale"), message(2, "deleted")], vec![
-            Delta::Update(edited),
-            Delta::Create(message(3, "new message")),
-            Delta::Delete(RemovedMessage { id: 2, channel_id: "channel".into() }),
-        ]);
-        assert_eq!(timeline.items().iter().map(|m| m.id).collect::<Vec<_>>(), vec![1, 3]);
+        let mut edited = message(1, "fresh edit");
+        edited.edited_at = Some(20);
+        timeline.replace_and_replay(
+            vec![message(1, "stale"), message(2, "deleted")],
+            vec![
+                Delta::Update(edited),
+                Delta::Create(message(3, "new message")),
+                Delta::Delete(RemovedMessage {
+                    id: 2,
+                    channel_id: "channel".into(),
+                }),
+            ],
+        );
+        assert_eq!(
+            timeline.items().iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![1, 3]
+        );
         assert_eq!(timeline.items()[0].content, "fresh edit");
     }
 
     #[test]
     fn replay_keeps_wire_order_and_does_not_restore_a_deleted_reply_target() {
         let mut timeline = Timeline::default();
-        timeline.replace_and_replay(vec![], vec![
-            Delta::Create(message(7, "created")), Delta::Update(message(7, "edited")),
-            Delta::Delete(RemovedMessage { id: 7, channel_id: "channel".into() }),
-        ]);
+        timeline.replace_and_replay(
+            vec![],
+            vec![
+                Delta::Create(message(7, "created")),
+                Delta::Update(message(7, "edited")),
+                Delta::Delete(RemovedMessage {
+                    id: 7,
+                    channel_id: "channel".into(),
+                }),
+            ],
+        );
         assert!(timeline.items().is_empty());
     }
 
     #[test]
     fn snapshot_with_a_newer_edit_is_not_rolled_back_by_an_older_buffered_event() {
-        let mut current = message(1, "newest"); current.edited_at = Some(30);
-        let mut older = message(1, "older"); older.edited_at = Some(20);
+        let mut current = message(1, "newest");
+        current.edited_at = Some(30);
+        let mut older = message(1, "older");
+        older.edited_at = Some(20);
         let mut timeline = Timeline::default();
         timeline.replace_and_replay(vec![current], vec![Delta::Update(older)]);
         assert_eq!(timeline.items()[0].content, "newest");
@@ -199,10 +226,17 @@ mod tests {
     fn legacy_messages_and_embed_updates_share_the_timeline() {
         let legacy: Message = serde_json::from_str(r#"{"id":"1","channelId":"channel","authorId":"author","content":"Old message","kind":"text"}"#).unwrap();
         assert!(legacy.embeds.is_empty());
-        let mut timeline = Timeline::default(); timeline.replace(vec![legacy]);
+        let mut timeline = Timeline::default();
+        timeline.replace(vec![legacy]);
         let mut updated = message(1, "");
-        updated.embeds = vec![crate::Embed { title: Some("Card".into()), ..Default::default() }];
-        assert!(matches!(timeline.apply(Delta::Update(updated)), Some(TimelineChange::Update(0))));
+        updated.embeds = vec![crate::Embed {
+            title: Some("Card".into()),
+            ..Default::default()
+        }];
+        assert!(matches!(
+            timeline.apply(Delta::Update(updated)),
+            Some(TimelineChange::Update(0))
+        ));
         assert_eq!(timeline.items()[0].embeds[0].title.as_deref(), Some("Card"));
     }
 

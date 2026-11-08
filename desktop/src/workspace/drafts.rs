@@ -23,6 +23,8 @@ use super::Workspace;
 pub(super) struct DraftEntry {
     pub text: String,
     pub reply_to: Option<u64>,
+    #[serde(deserialize_with = "postline_core::deserialize_media")]
+    pub media: Vec<postline_core::Media>,
 }
 
 /// One logical message. Keep the nonce across failures/restarts: only new
@@ -34,6 +36,8 @@ pub(super) struct Outgoing {
     pub content: String,
     pub embeds: Vec<Embed>,
     pub reply_to: Option<u64>,
+    #[serde(deserialize_with = "postline_core::deserialize_media")]
+    pub media: Vec<postline_core::Media>,
     pub sending: bool,
     pub error: Option<String>,
 }
@@ -45,6 +49,7 @@ impl Default for Outgoing {
             content: String::new(),
             embeds: Vec::new(),
             reply_to: None,
+            media: Vec::new(),
             sending: false,
             error: None,
         }
@@ -325,6 +330,7 @@ mod tests {
                 DraftEntry {
                     text: text.into(),
                     reply_to: Some(42),
+                    media: Vec::new(),
                 },
             )]),
             embeds: HashMap::new(),
@@ -415,6 +421,13 @@ mod tests {
         let outgoing = Outgoing {
             nonce: next_nonce(),
             content: "hello".into(),
+            media: vec![postline_core::Media {
+                url: "/uploads/file.bin".into(),
+                original_name: "写真.txt".into(),
+                mime: "application/octet-stream".into(),
+                size: 5,
+                ..Default::default()
+            }],
             embeds: Vec::new(),
             reply_to: Some(42),
             sending: false,
@@ -425,5 +438,6 @@ mod tests {
         assert_eq!(restored.nonce, outgoing.nonce);
         assert_eq!(restored.reply_to, Some(42));
         assert_eq!(restored.content, "hello");
+        assert_eq!(restored.media, outgoing.media);
     }
 }

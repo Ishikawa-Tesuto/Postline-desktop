@@ -5,7 +5,6 @@ use gpui::{div, px, uniform_list, App, Context, IntoElement, SharedString, WeakE
 use gpui_component::{button::ButtonVariants, Theme};
 
 use super::{render::parse_role_color, Workspace};
-use crate::server_icons::{action_icon, CROWN};
 
 impl Workspace {
     pub(super) fn has_member_panel(&self) -> bool {
@@ -239,14 +238,7 @@ fn member_row(
                         .when_some(role_color, |name, color| name.text_color(color))
                         .child(name.to_owned()),
                 )
-                .when(owner, |row| {
-                    row.child(
-                        action_icon(CROWN)
-                            .size(px(14.))
-                            .text_color(colors.accent)
-                            .flex_shrink_0(),
-                    )
-                })
+                .when(owner, |row| row.child(super::people::owner_badge(cx)))
                 .when(own && !owner, |row| {
                     row.child(
                         div()

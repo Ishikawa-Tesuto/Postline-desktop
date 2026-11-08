@@ -133,7 +133,9 @@ impl Workspace {
             (State::Disabled, tr("themes.disabled")),
             (State::Error, tr("themes.error")),
         ];
-        div().debug_selector(||"control-workbench".into()).min_w(px(0.)).w_full().flex().flex_col().gap_4()
+        // Samples share a narrow preview pane. Zero-basis flex columns can
+        // collapse beside the profile, so retain full widths and natural heights.
+        div().debug_selector(||"control-workbench".into()).min_w(px(0.)).w_full().flex_shrink_0().flex().flex_col().gap_4()
             .child(div().text_lg().child(tr("themes.component_workbench")))
             .child(div().text_sm().text_color(colors.muted_foreground).child(tr("themes.these_are_the_same_controls_used_in_the_client_sample_actions_never_send_me")))
             .child(controls::segmented_control("bench-states",cases.map(|(case,label)|(label,case==state)),cx,|index,button|button.on_click(cx.listener(move|view,_,_,cx|{view.theme_workshop.bench.state=cases[index].0;cx.notify();}))))
@@ -147,25 +149,25 @@ impl Workspace {
             .child(ui::toggle("bench-toggle",tr("themes.a_switch_with_a_long_label_text_wraps_and_the_entire_row_stays_clickable"),bench.checked,cx)
                 .preview(state).debug_selector(||"bench-toggle".into()).on_click(cx.listener(|view,_,_,cx|{view.theme_workshop.bench.checked=!view.theme_workshop.bench.checked;cx.notify();})))
             .child(controls::segmented_control("bench-tabs",[(tr("themes.overview"),bench.tab==0),(tr("common.members"),bench.tab==1),(tr("common.permissions_2"),bench.tab==2)],cx,|index,button|button.on_click(cx.listener(move|view,_,_,cx|{view.theme_workshop.bench.tab=index;cx.notify();}))))
-            .child(div().flex().flex_wrap().items_start().gap_3()
-                .child(div().flex_1().w(px(180.)).max_w_full().min_w(px(0.)).child(Field::new(&assets.fields[0]).label(tr("themes.text_field")).hint(tr("themes.up_to_24_characters_type_here_and_navigate_with_tab")).preview(state)
+            .child(div().w_full().min_w(px(0.)).flex_shrink_0().flex().flex_col().gap_3()
+                .child(div().w_full().min_w(px(0.)).flex_shrink_0().child(Field::new(&assets.fields[0]).label(tr("themes.text_field")).hint(tr("themes.up_to_24_characters_type_here_and_navigate_with_tab")).preview(state)
                     .when(invalid,|field|field.error(tr("themes.use_at_most_24_characters")))))
-                .child(div().flex_1().w(px(180.)).max_w_full().min_w(px(0.)).child(Field::new(&assets.fields[1]).label(tr("themes.disabled_field")).disabled(true)))
-                .child(div().flex_1().w(px(180.)).max_w_full().min_w(px(0.)).child(Field::new(&assets.fields[2]).label(tr("themes.validation")).error(tr("themes.example_validation_message")))))
-            .child(div().flex().flex_wrap().items_start().gap_4()
-                .child(div().flex_1().w(px(240.)).max_w_full().min_w(px(0.)).flex().flex_col().gap_2()
+                .child(div().w_full().min_w(px(0.)).flex_shrink_0().child(Field::new(&assets.fields[1]).label(tr("themes.disabled_field")).disabled(true)))
+                .child(div().w_full().min_w(px(0.)).flex_shrink_0().child(Field::new(&assets.fields[2]).label(tr("themes.validation")).error(tr("themes.example_validation_message")))))
+            .child(div().w_full().min_w(px(0.)).flex_shrink_0().flex().flex_col().items_start().gap_4()
+                .child(div().w_full().min_w(px(0.)).flex_shrink_0().flex().flex_col().gap_2()
                     .child(ui::Button::new("bench-menu-toggle").label(tr("themes.try_the_menu")).selected(bench.menu_open).on_click(cx.listener(|view,_,window,cx|{
                         view.theme_workshop.bench.menu_open=!view.theme_workshop.bench.menu_open;
                         if view.theme_workshop.bench.menu_open {if let Some(assets)=&view.theme_workshop.bench.assets {assets.menu.focus_handle(cx).focus(window);}}
                         cx.notify();
                     })))
                     .when(bench.menu_open,|body|body.child(assets.menu.clone()))
-                    .child(div().p_3().rounded(Theme::global(cx).radius).bg(colors.sidebar).flex().gap_2()
-                        .child(super::super::people::portrait("Postline",px(32.),None,cx))
+                    .child(div().w_full().min_w(px(0.)).flex_shrink_0().p_3().rounded(Theme::global(cx).radius).bg(colors.sidebar).flex().items_start().gap_2()
+                        .child(div().flex_shrink_0().child(super::super::people::portrait("Postline",px(32.),None,cx)))
                         .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap_1()
-                            .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child("Postline"))
+                            .child(div().flex().items_center().gap_2().child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child("Postline")).child(super::super::people::owner_badge(cx)))
                             .child(div().text_sm().child(tr("themes.sample_message_check_text_readability_spacing_and_colors"))))))
-                .child(popup.shell("bench-profile").debug_selector(||"bench-profile".into()).w(px(super::super::profiles::PROFILE_WIDTH)).max_w_full().overflow_hidden()
+                .child(popup.shell("bench-profile").debug_selector(||"bench-profile".into()).flex_shrink_0().w(px(super::super::profiles::PROFILE_WIDTH)).max_w_full().overflow_hidden()
                     .child(assets.profile.clone())
                     .child(div().p(popup.padding).text_sm().child(tr("themes.about_me_sample_profile")))))
             .into_any_element()

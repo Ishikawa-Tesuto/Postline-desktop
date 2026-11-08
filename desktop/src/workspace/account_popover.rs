@@ -247,6 +247,7 @@ impl Workspace {
                             .size_full()
                             .rounded(card_radius)
                             .object_fit(gpui::ObjectFit::Cover)
+                            .id("account-popup-banner-image")
                     })),
             )
             .child(
@@ -275,6 +276,7 @@ impl Workspace {
                                         .size_full()
                                         .rounded(radius)
                                         .object_fit(gpui::ObjectFit::Cover)
+                                        .id("account-popup-avatar-image")
                                         .into_any_element()
                                 } else {
                                     div()

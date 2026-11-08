@@ -66,6 +66,7 @@ impl Workspace {
         let keys = &event.keystroke;
         let modifiers = keys.modifiers;
         if self.channel.is_none()
+            || self.image_viewer.is_some()
             || self.mini_profile.is_some()
             || self.inbox.visible()
             || self.modal.is_some()
@@ -286,7 +287,9 @@ impl Workspace {
                             .clone()
                             .unwrap_or_else(|| tr("messages.could_not_send").to_string())
                     };
-                    let description = if entry.content.is_empty() {
+                    let description = if let Some(media) = entry.media.first() {
+                        format!("{} · {}", media.name(), entry.content)
+                    } else if entry.content.is_empty() {
                         tr("messages.message_with_embeds").to_string()
                     } else {
                         entry.content.clone()
@@ -572,36 +575,40 @@ impl Workspace {
                 }
             })
             .when(!editing, |composer| {
-                composer.child(self.embed_draft_strip(cx))
+                composer
+                    .child(self.attachment_strip(cx))
+                    .child(self.embed_draft_strip(cx))
             })
             .child(
                 div()
                     .flex()
                     .items_end()
                     .gap_2()
-                    .child(
-                        div().flex_1().min_w(px(0.0)).child(
-                            Input::new(self.composer_input())
-                                .disabled(editing && self.send_pending)
-                                .when(!editing && self.can_create_embeds(), |input| {
-                                    input.suffix(
-                                        super::controls::icon_action(
-                                            "compose-embed",
-                                            tr("messages.create_embed"),
-                                            crate::server_icons::EMBED,
-                                        )
-                                        .size(px(24.))
-                                        .min_w(px(24.))
-                                        .disabled(self.send_pending || !self.live)
-                                        .on_click(
-                                            cx.listener(|view, _, window, cx| {
-                                                view.open_embed_editor(None, window, cx)
-                                            }),
-                                        ),
+                    .when(!editing, |row| {
+                        row.child(
+                            super::controls::icon_action(
+                                "compose-add",
+                                tr("attachments.add"),
+                                crate::server_icons::ADD,
+                            )
+                            .debug_selector(|| "compose-add".into())
+                            .size(px(30.))
+                            .min_w(px(30.))
+                            .mb(px(4.))
+                            .on_click(cx.listener(
+                                |view, event, window, cx| {
+                                    view.open_composer_menu(
+                                        super::controls::menu_position(event),
+                                        window,
+                                        cx,
                                     )
-                                }),
-                        ),
-                    )
+                                },
+                            )),
+                        )
+                    })
+                    .child(div().flex_1().min_w(px(0.)).child(
+                        Input::new(self.composer_input()).disabled(editing && self.send_pending),
+                    ))
                     .when(editing, |row| {
                         row.child(
                             Button::new("save-message-edit")
@@ -630,7 +637,7 @@ impl Workspace {
             })
     }
 
-    fn message(&self, id: u64) -> Option<&Message> {
+    pub(super) fn message(&self, id: u64) -> Option<&Message> {
         let items = self.timeline.items();
         let index = items.binary_search_by_key(&id, |message| message.id).ok()?;
         let message = &items[index];
@@ -651,13 +658,24 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_message_menu_with_image(id, None, position, window, cx);
+    }
+    pub(super) fn open_message_menu_with_image(
+        &mut self,
+        id: u64,
+        image: Option<super::image_viewer::Source>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.modal.is_some() {
             return;
         }
-        if self
-            .context_menu
-            .as_ref()
-            .is_some_and(|menu| menu.kind == MenuKind::Message(id))
+        if image.is_none()
+            && self
+                .context_menu
+                .as_ref()
+                .is_some_and(|menu| menu.kind == MenuKind::Message(id))
         {
             self.close_context_menu(window, cx);
             return;
@@ -694,6 +712,15 @@ impl Workspace {
 
         let popup = PopupMenu::build(window, cx, |menu, _, _| {
             menu.min_w(px(208.0))
+                .when_some(image, |menu, image| {
+                    super::image_viewer::image_items(
+                        menu,
+                        image,
+                        view.clone(),
+                        self.account_revision,
+                    )
+                    .separator()
+                })
                 .when(has_selection, |menu| {
                     menu.item(
                         item(tr("messages.copy_selection"), |view, _, _, cx| {
@@ -1097,16 +1124,15 @@ fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &A
                     },
                 )
                 .when(selectable, |body| body.child(text))
-                .when(message.kind != "text", |body| {
-                    body.child(div().text_sm().text_color(colors.muted_foreground).child(
-                        crate::locale::tf!("messages.attachment", name = message.kind),
-                    ))
-                })
+                .children(message.media.iter().map(|media| {
+                    super::attachments::media_card(media, Some(id), view.downgrade(), cx)
+                }))
                 .children(message.embeds.iter().enumerate().map(|(index, embed)| {
                     super::embeds::render_embed(
                         embed,
                         &format!("message-{id}-{index}"),
                         view.downgrade(),
+                        Some(id),
                     )
                 }))
                 .when(message.edited_at.is_some(), |body| {
@@ -1118,32 +1144,7 @@ fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &A
                     )
                 }),
         )
-        .child(
-            div()
-                .absolute()
-                .right_4()
-                .top(px(1.0))
-                .invisible()
-                .group_hover("message-row", |style| style.visible())
-                .child(
-                    Button::new(("message-actions", id))
-                        .ghost()
-                        .compact()
-                        .h(px(24.0))
-                        .label("⋯")
-                        .tooltip(tr("messages.actions"))
-                        .on_click(move |_, window, cx| {
-                            let _ = menu_view.update(cx, |view, cx| {
-                                let position = view
-                                    .list
-                                    .bounds_for_item(index)
-                                    .map(|row| gpui::point(row.right() - px(20.0), row.bottom()))
-                                    .unwrap_or_else(|| window.mouse_position());
-                                view.open_message_menu(id, position, window, cx);
-                            });
-                        }),
-                ),
-        );
+        .child(message_toolbar(workspace, message, menu_view, cx));
     // GPUI ListState sizes each item from its root element. Ensure the root
     // takes the whole chat width, not the intrinsic width of the message text.
     div()
@@ -1198,6 +1199,130 @@ pub(super) fn author_name<'a>(workspace: &'a Workspace, message: &'a Message) ->
                 .map(String::as_str)
         })
         .unwrap_or(&message.author_id)
+}
+
+fn message_toolbar(
+    workspace: &Workspace,
+    message: &Message,
+    view: gpui::WeakEntity<Workspace>,
+    cx: &App,
+) -> impl IntoElement {
+    use crate::server_icons as icons;
+    let id = message.id;
+    let revision = workspace.channel_revision;
+    let own = workspace.own_message(id).is_some();
+    let writable = workspace.live && !workspace.send_pending;
+    let colors = Theme::global(cx).colors;
+    let action =
+        |key: &'static str,
+         label: &'static str,
+         icon: &'static str,
+         handler: fn(&mut Workspace, u64, &mut Window, &mut Context<Workspace>)| {
+            let view = view.clone();
+            super::controls::icon_action((key, id), label, icon)
+                .when(key == "message-delete", |button| {
+                    button.text_color(colors.danger)
+                })
+                .size(px(26.))
+                .min_w(px(26.))
+                .on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |view, cx| {
+                        if view.channel_revision == revision
+                            && view.modal.is_none()
+                            && view.message(id).is_some()
+                        {
+                            handler(view, id, window, cx);
+                        }
+                    });
+                })
+        };
+    div()
+        .id(("message-actions", id))
+        .debug_selector(|| "message-actions".into())
+        .absolute()
+        .right_4()
+        .top(px(-10.))
+        .invisible()
+        .group_hover("message-row", |style| style.visible())
+        .flex()
+        .flex_wrap()
+        .max_w(gpui::relative(0.85))
+        .items_center()
+        .gap_1()
+        .p_1()
+        .rounded(Theme::global(cx).radius)
+        .bg(colors.popover)
+        .border_1()
+        .border_color(colors.border)
+        .child(action(
+            "message-copy-id",
+            tr("messages.copy_id"),
+            icons::ID,
+            |_, id, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(id.to_string())),
+        ))
+        .when(!message.content.is_empty(), |bar| {
+            bar.child(action(
+                "message-copy-text",
+                tr("messages.copy_text"),
+                icons::COPY,
+                |view, id, _, cx| {
+                    if let Some(message) = view.message(id) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(message.content.clone()));
+                    }
+                },
+            ))
+        })
+        .child(
+            action(
+                "message-reply",
+                tr("messages.reply_2"),
+                icons::REPLY,
+                Workspace::start_reply_to_message,
+            )
+            .disabled(!writable),
+        )
+        .child(action(
+            "message-author",
+            tr("messages.author_profile"),
+            icons::PEOPLE,
+            Workspace::show_message_author,
+        ))
+        .when(own && message.kind == "text", |bar| {
+            bar.child(
+                action(
+                    "message-edit",
+                    tr("common.edit"),
+                    icons::EDIT,
+                    Workspace::start_edit,
+                )
+                .disabled(!writable || workspace.editing.is_some()),
+            )
+        })
+        .when(
+            own && !message.embeds.is_empty() && workspace.can_create_embeds(),
+            |bar| {
+                bar.child(
+                    action(
+                        "message-edit-embed",
+                        tr("messages.edit_embeds"),
+                        icons::EMBED,
+                        Workspace::edit_message_embeds,
+                    )
+                    .disabled(!writable),
+                )
+            },
+        )
+        .when(own, |bar| {
+            bar.child(
+                action(
+                    "message-delete",
+                    tr("common.delete"),
+                    icons::TRASH,
+                    Workspace::confirm_delete_message,
+                )
+                .disabled(!writable),
+            )
+        })
 }
 
 pub(super) fn message_time(message: &Message) -> Option<DateTime<Local>> {

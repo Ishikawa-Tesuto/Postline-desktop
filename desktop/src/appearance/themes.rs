@@ -504,6 +504,20 @@ impl Catalog {
         }
         Ok(())
     }
+    /// Remove only custom catalog entries. Active deletion falls back to Paper A3.
+    pub fn remove(&mut self, id: &str) -> Result<(), String> {
+        if builtin(id).is_some() {
+            return Err(tr("themes.built_in_themes_are_immutable").into());
+        }
+        let Some(index) = self.themes.iter().position(|theme| theme.id == id) else {
+            return Err(tr("themes.theme_not_found").into());
+        };
+        self.themes.remove(index);
+        if self.active == id {
+            self.active = "paper-a3".into();
+        }
+        Ok(())
+    }
     pub fn validate(&self) -> Result<(), String> {
         if self.version != 1 || self.themes.len() > 64 {
             return Err(tr("themes.invalid_theme_catalog").into());
@@ -757,6 +771,27 @@ pub(crate) fn columns(positions: PanelPositions, members: bool) -> Vec<Column> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deleting_custom_themes_keeps_the_catalog_valid_and_protects_presets() {
+        let mut catalog = Catalog::default();
+        let mut custom = aero();
+        custom.id = "custom-test".into();
+        catalog.put(custom.clone()).unwrap();
+        catalog.active = custom.id.clone();
+        let before = serde_json::to_value(&catalog).unwrap();
+        assert!(catalog.remove("paper-a3").is_err());
+        assert!(catalog.remove("missing").is_err());
+        assert_eq!(serde_json::to_value(&catalog).unwrap(), before);
+        catalog.remove(&custom.id).unwrap();
+        assert_eq!(catalog.active, "paper-a3");
+        assert!(catalog.themes.is_empty());
+        catalog.validate().unwrap();
+        catalog.put(custom.clone()).unwrap();
+        catalog.active = "frutiger-aero".into();
+        catalog.remove(&custom.id).unwrap();
+        assert_eq!(catalog.active, "frutiger-aero");
+    }
+
     use super::*;
     #[test]
     fn previous_component_themes_inherit_controls_and_validate_control_overrides() {

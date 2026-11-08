@@ -1,11 +1,7 @@
 //! Editing is local; only Apply writes the catalog. Preview never writes files.
 mod picker;
 mod workbench;
-use super::{
-    controls,
-    modals::{entity_settings, ModalContent},
-    Workspace,
-};
+use super::{controls, modals::ModalContent, Workspace};
 use crate::ui::controls::Button;
 use crate::{
     appearance::{
@@ -13,7 +9,7 @@ use crate::{
         AppearancePreferences, Panel,
     },
     locale::tr,
-    server_icons::{COPY, ROTATE_LEFT},
+    server_icons::{COPY, ROTATE_LEFT, TRASH},
 };
 use gpui::{
     div, prelude::*, px, Context, Entity, IntoElement, PathPromptOptions, SharedString, Window,
@@ -69,6 +65,7 @@ pub(super) struct Workshop {
     dark: bool,
     section: Section,
     picker: Option<usize>,
+    delete_target: Option<String>,
     hue: f32,
     live: bool,
     preview_pending: bool,
@@ -86,7 +83,6 @@ enum Section {
     Geometry,
     Layout,
     Components,
-    Workbench,
 }
 impl Editor {
     fn new(document: Document, window: &mut Window, cx: &mut Context<Workspace>) -> Self {
@@ -379,6 +375,7 @@ impl Workspace {
                     .insert(id.clone(), Editor::new(document, window, cx));
             }
         }
+        self.theme_workshop.delete_target = None;
         self.theme_workshop.selected = id;
         self.theme_workshop.picker = None;
         self.theme_workshop.error = None;
@@ -401,11 +398,95 @@ impl Workspace {
             document.name.chars().take(48).collect::<String>(),
             tr("themes.copy")
         );
+        self.theme_workshop.delete_target = None;
         self.theme_workshop.selected = document.id.clone();
         self.theme_workshop
             .editors
             .insert(document.id.clone(), Editor::new(document, window, cx));
         self.preview_theme_now(window, cx);
+        cx.notify();
+    }
+    fn delete_workshop_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workshop_busy(cx) {
+            return;
+        }
+        let Some(id) = self.theme_workshop.delete_target.take() else {
+            return;
+        };
+        if id != self.theme_workshop.selected || themes::builtin(&id).is_some() {
+            return;
+        }
+        let mut catalog = cx.global::<ThemeLibrary>().catalog.clone();
+        if catalog.get(&id).is_none() {
+            self.finish_theme_deletion(&id, window, cx);
+            return;
+        }
+        if let Err(error) = catalog.remove(&id) {
+            self.theme_workshop.error = Some(error);
+            cx.notify();
+            return;
+        }
+        let Some(path) = cx.global::<ThemeLibrary>().path.clone() else {
+            self.theme_workshop.error =
+                Some(tr("themes.configuration_directory_unavailable").into());
+            cx.notify();
+            return;
+        };
+        let was_active = cx.global::<ThemeLibrary>().catalog.active == id;
+        cx.global_mut::<ThemeLibrary>().pending = true;
+        self.theme_workshop.error = None;
+        let saved = catalog.clone();
+        let request = self
+            .runtime
+            .spawn_blocking(move || themes::write_json(&path, &saved));
+        cx.spawn_in(window, async move |view, cx| {
+            let result = request.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                cx.global_mut::<ThemeLibrary>().pending = false;
+                match result {
+                    Ok(Ok(())) => {
+                        cx.global_mut::<ThemeLibrary>().catalog = catalog;
+                        if was_active {
+                            let fallback = themes::paper();
+                            AppearancePreferences::set_options(cx, |options| {
+                                options.panels = fallback.layout.widths;
+                                options.positions = fallback.layout.positions;
+                            });
+                        }
+                        view.finish_theme_deletion(&id, window, cx);
+                    }
+                    Ok(Err(error)) => view.theme_workshop.error = Some(error.to_string()),
+                    Err(error) => view.theme_workshop.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn finish_theme_deletion(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme_workshop.editors.remove(id);
+        self.theme_workshop.preview_generation += 1;
+        self.theme_workshop.preview_pending = false;
+        self.theme_workshop.picker = None;
+        if self.theme_workshop.selected == id {
+            let document = cx.global::<ThemeLibrary>().active();
+            self.theme_workshop.selected = document.id.clone();
+            self.theme_workshop
+                .editors
+                .entry(document.id.clone())
+                .or_insert_with(|| Editor::new(document, window, cx));
+        }
+        let open = matches!(
+            self.modal.as_ref().map(|modal| &modal.content),
+            Some(ModalContent::ThemeWorkshop)
+        );
+        if open && self.theme_workshop.live {
+            self.preview_theme_now(window, cx);
+        } else {
+            ThemeLibrary::end_preview(window, cx);
+        }
+        self.theme_workshop.feedback = Some(tr("themes.theme_deleted").into());
         cx.notify();
     }
     fn reset_workshop_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -762,7 +843,6 @@ impl Workspace {
                         )
                     }),
             )
-            .when(state.section != Section::Workbench, |body| body.child(self.theme_preview_card(&document, cx)))
             .child(controls::segmented_control(
                 "workshop-mode",
                 [
@@ -788,7 +868,6 @@ impl Workspace {
                     (tr("themes.geometry"), state.section == Section::Geometry),
                     (tr("themes.colors.panels"), state.section == Section::Layout),
                     (tr("themes.components"), state.section == Section::Components),
-                    (tr("themes.workbench"), state.section == Section::Workbench),
                 ],
                 cx,
                 |index, button| {
@@ -796,12 +875,11 @@ impl Workspace {
                         .disabled(busy)
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.theme_workshop.section =
-                                [Section::Palette, Section::Geometry, Section::Layout, Section::Components, Section::Workbench][index];
+                                [Section::Palette, Section::Geometry, Section::Layout, Section::Components][index];
                             cx.notify();
                         }))
                 },
             ))
-            .when(state.section == Section::Workbench, |body| body.child(self.workbench_body(cx)))
             .when(state.section == Section::Palette, |body| {
                 body.child(
                     div().flex().flex_wrap().gap_3().children(
@@ -1118,32 +1196,77 @@ impl Workspace {
                     .text_color(colors.danger)
                     .child(error.clone())
             }));
-        let body = if window.viewport_size().width < px(720.) {
-            div()
-                .size_full()
-                .min_h(px(0.))
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .id("workshop-narrow-library")
-                        .max_h(px(88.))
-                        .overflow_y_scroll()
-                        .child(tabs),
-                )
-                .child(
-                    div()
-                        .id("workshop-narrow-body")
-                        .flex_1()
-                        .min_h(px(0.))
-                        .overflow_y_scroll()
-                        .child(content),
-                )
-                .into_any_element()
-        } else {
-            entity_settings(Some(tabs), content, cx).into_any_element()
-        };
+        let wide = window.viewport_size().width >= px(1000.);
+        let library = div()
+            .id("workshop-library")
+            .debug_selector(|| "workshop-library".into())
+            .min_w(px(0.))
+            .flex_shrink_0()
+            .overflow_y_scroll()
+            .child(tabs)
+            .when(wide, |pane| pane.w(px(156.)).h_full())
+            .when(!wide, |pane| pane.w_full().max_h(px(60.)));
+        let editor = div()
+            .id("workshop-editor")
+            .debug_selector(|| "workshop-editor".into())
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .pr_2()
+            .child(content);
+        let preview = div()
+            .id("workshop-preview-pane")
+            .debug_selector(|| "workshop-preview-pane".into())
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .rounded(Theme::global(cx).radius)
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.sidebar)
+            .child(div().text_lg().child(tr("themes.preview_and_workbench")))
+            .child(
+                div()
+                    .id("workshop-preview-scroll")
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .overflow_x_hidden()
+                    .overflow_y_scroll()
+                    .child(
+                        // A vertical scroll canvas must retain its natural height.
+                        // Shrinking it creates overlapping samples instead of scroll overflow.
+                        div()
+                            .w_full()
+                            .min_w(px(0.))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(self.theme_preview_card(&document, cx))
+                            .child(self.workbench_body(cx)),
+                    ),
+            )
+            .when(wide, |pane| pane.w(px(350.)).max_w(px(420.)).h_full())
+            .when(!wide, |pane| pane.w_full().h(px(220.)));
+        let body = div()
+            .size_full()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .flex()
+            .gap_3()
+            .when(!wide, |body| body.flex_col())
+            .child(library)
+            .child(editor)
+            .child(preview);
         div()
             .debug_selector(|| "workshop-shell".into())
             .size_full()
@@ -1163,6 +1286,15 @@ impl Workspace {
                             .disabled(busy)
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.clone_workshop_theme(window, cx)
+                            })),
+                    )
+                    .child(
+                        controls::icon_action("theme-delete", tr("themes.delete_theme"), TRASH)
+                            .disabled(busy || themes::builtin(&state.selected).is_some())
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.theme_workshop.delete_target =
+                                    Some(view.theme_workshop.selected.clone());
+                                cx.notify();
                             })),
                     )
                     .child(
@@ -1197,6 +1329,49 @@ impl Workspace {
                             cx.notify();
                         })),
                     ),
+            )
+            .when(
+                state.delete_target.as_deref() == Some(state.selected.as_str()),
+                |shell| {
+                    shell.child(
+                        div()
+                            .id("theme-delete-confirmation")
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .p_2()
+                            .border_1()
+                            .border_color(colors.danger)
+                            .child(div().flex_1().min_w(px(0.)).text_sm().child(
+                                crate::locale::tf!("themes.confirm_delete", name = document.name),
+                            ))
+                            .child(
+                                controls::labelled_action(
+                                    "theme-delete-cancel",
+                                    tr("common.cancel"),
+                                )
+                                .disabled(busy)
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| {
+                                        view.theme_workshop.delete_target = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                controls::labelled_action(
+                                    "theme-delete-confirm",
+                                    tr("common.delete_2"),
+                                )
+                                .danger()
+                                .disabled(busy)
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| view.delete_workshop_theme(window, cx),
+                                )),
+                            ),
+                    )
+                },
             )
             .child(div().flex_1().min_h(px(0.)).child(body))
             .children(
@@ -1282,7 +1457,9 @@ impl Workspace {
         };
         div()
             .debug_selector(|| "workshop-preview".into())
+            .w_full()
             .min_w(px(0.))
+            .flex_shrink_0()
             .p_3()
             .rounded(px(document.geometry.large_radius as f32))
             .border_1()

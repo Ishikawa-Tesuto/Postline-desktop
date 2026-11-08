@@ -477,6 +477,7 @@ impl Workspace {
         self.capture_composer_draft(cx);
         self.flush_drafts();
         self.account_revision += 1;
+        self.attachments = Default::default();
         self.dismiss_mini_profile_now(window, cx);
         self.dismiss_inbox_now(window, cx);
         self.inbox = super::inbox::Inbox::default();
@@ -629,16 +630,13 @@ impl Workspace {
             cx,
         )
         .when(!has_other_devices, |card| {
-            card.child(
-                div()
-                    .text_sm()
-                    .text_color(colors.muted_foreground)
-                    .child(if self.security.loading {
-                        tr("security.loading_sessions")
-                    } else {
-                        tr("security.no_other_devices")
-                    }),
-            )
+            card.child(div().text_sm().text_color(colors.muted_foreground).child(
+                if self.security.loading {
+                    tr("security.loading_sessions")
+                } else {
+                    tr("security.no_other_devices")
+                },
+            ))
         })
         .children(others.map(|session| self.session_row(session, false, cx)));
         div()
@@ -674,9 +672,11 @@ impl Workspace {
                             Button::new("save-session")
                                 .label(tr("security.remember_this_session"))
                                 .disabled(self.security.saving || self.security.logout_pending)
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.save_session(window, cx)
-                                })),
+                                .on_click(
+                                    cx.listener(|view, _, window, cx| {
+                                        view.save_session(window, cx)
+                                    }),
+                                ),
                         )
                     }),
             )

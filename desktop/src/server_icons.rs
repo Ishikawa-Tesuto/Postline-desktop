@@ -2,7 +2,7 @@ use std::{borrow::Cow, io::Cursor, sync::Arc};
 
 use gpui::{AssetSource, RenderImage, SharedString};
 use gpui_component::Icon;
-use image::{Frame, ImageReader, Limits};
+use image::{codecs::gif::GifDecoder, AnimationDecoder, Frame, ImageDecoder, ImageFormat, ImageReader, Limits};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub(crate) fn initial(name: &str) -> String {
@@ -23,14 +23,57 @@ pub(crate) fn initial(name: &str) -> String {
 }
 
 pub(crate) fn decode_icon(bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
-    decode_image(bytes, 96, 96)
+    decode_image(bytes, 96, 96, false)
 }
 
 pub(crate) fn decode_banner(bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
-    decode_image(bytes, 768, 320)
+    decode_image(bytes, 768, 320, false)
 }
 
-fn decode_image(bytes: Vec<u8>, width: u32, height: u32) -> Option<Arc<RenderImage>> {
+pub(crate) fn decode_full_gif(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    decode_gif(bytes, 2048, 2048, false)
+}
+
+/// Decoded off the UI thread and independently cached by image decoder identity.
+/// The Gaussian blur changes pixels, never the image's aspect ratio.
+pub(crate) fn decode_spoiler(bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
+    decode_image(bytes, 768, 320, true)
+}
+
+// Keep GIF frame delays so profiles, server icons and banners animate natively in GPUI.
+// Bounds are enforced before and during decoding to avoid excessive GPU memory.
+fn decode_gif(bytes: &[u8], width: u32, height: u32, blurred: bool) -> Option<Arc<RenderImage>> {
+    let decoder = GifDecoder::new(Cursor::new(bytes)).ok()?;
+    let (source_w, source_h) = decoder.dimensions();
+    if source_w == 0 || source_h == 0 || source_w > 2048 || source_h > 2048 {
+        return None;
+    }
+    let mut frames = Vec::new();
+    let mut pixels_total = 0u64;
+    for frame in decoder.into_frames() {
+        let frame = frame.ok()?;
+        let mut pixels = image::DynamicImage::ImageRgba8(frame.buffer().clone())
+            .thumbnail(width, height)
+            .into_rgba8();
+        pixels_total += u64::from(pixels.width()) * u64::from(pixels.height());
+        if frames.len() >= 120 || pixels_total > 40_000_000 {
+            return None;
+        }
+        if blurred {
+            pixels = image::imageops::blur(&pixels, 27.0);
+        }
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        frames.push(Frame::from_parts(pixels, 0, 0, frame.delay()));
+    }
+    (!frames.is_empty()).then(|| Arc::new(RenderImage::new(frames)))
+}
+
+fn decode_image(bytes: Vec<u8>, width: u32, height: u32, blurred: bool) -> Option<Arc<RenderImage>> {
+    if image::guess_format(&bytes).ok()? == ImageFormat::Gif {
+        return decode_gif(&bytes, width, height, blurred);
+    }
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -40,6 +83,9 @@ fn decode_image(bytes: Vec<u8>, width: u32, height: u32) -> Option<Arc<RenderIma
     limits.max_alloc = Some(24 * 1024 * 1024);
     reader.limits(limits);
     let mut pixels = reader.decode().ok()?.thumbnail(width, height).into_rgba8();
+    if blurred {
+        pixels = image::imageops::blur(&pixels, 27.0);
+    }
     for pixel in pixels.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
@@ -67,6 +113,16 @@ pub(crate) const CHAT: &str = "rail/chat.svg";
 pub(crate) const CHECK: &str = "rail/check.svg";
 pub(crate) const CLOSE: &str = "icons/close.svg";
 
+pub(crate) const TRASH: &str = "rail/trash.svg";
+pub(crate) const PAPERCLIP: &str = "rail/paperclip.svg";
+pub(crate) const DOWNLOAD: &str = "rail/download.svg";
+pub(crate) const LINK: &str = "rail/link.svg";
+pub(crate) const ZOOM_IN: &str = "rail/zoom-in.svg";
+pub(crate) const ZOOM_OUT: &str = "rail/zoom-out.svg";
+pub(crate) const FIT: &str = "rail/fit.svg";
+pub(crate) const REPLY: &str = "rail/reply.svg";
+pub(crate) const ID: &str = "rail/id.svg";
+pub(crate) const EYE: &str = "rail/eye.svg";
 pub(crate) const CROWN: &str = "rail/crown.svg";
 
 pub(crate) const MONITOR: &str = "rail/monitor.svg";
@@ -102,6 +158,16 @@ impl AssetSource for RailAssets {
             CHAT => include_bytes!("rail/chat.svg").as_slice(),
             CHECK => include_bytes!("rail/check.svg").as_slice(),
             CLOSE => include_bytes!("rail/close.svg").as_slice(),
+            TRASH => include_bytes!("rail/trash.svg").as_slice(),
+            PAPERCLIP => include_bytes!("rail/paperclip.svg").as_slice(),
+            DOWNLOAD => include_bytes!("rail/download.svg").as_slice(),
+            LINK => include_bytes!("rail/link.svg").as_slice(),
+            ZOOM_IN => include_bytes!("rail/zoom-in.svg").as_slice(),
+            ZOOM_OUT => include_bytes!("rail/zoom-out.svg").as_slice(),
+            FIT => include_bytes!("rail/fit.svg").as_slice(),
+            REPLY => include_bytes!("rail/reply.svg").as_slice(),
+            ID => include_bytes!("rail/id.svg").as_slice(),
+            EYE => include_bytes!("rail/eye.svg").as_slice(),
             CROWN => include_bytes!("rail/crown.svg").as_slice(),
             MONITOR => include_bytes!("rail/monitor.svg").as_slice(),
             MOBILE => include_bytes!("rail/mobile.svg").as_slice(),
@@ -125,7 +191,17 @@ impl AssetSource for RailAssets {
             CHAT,
             CHECK,
             CLOSE,
+            DOWNLOAD,
+            LINK,
+            ZOOM_IN,
+            ZOOM_OUT,
+            FIT,
+            REPLY,
+            ID,
+            EYE,
             CROWN,
+            TRASH,
+            PAPERCLIP,
             MONITOR,
             MOBILE,
             EDIT,
@@ -159,6 +235,24 @@ mod tests {
     }
 
     #[test]
+    fn gif_decoder_accepts_animated_frames() {
+        use image::{codecs::gif::{GifEncoder, Repeat}, Delay, Frame, RgbaImage};
+        let mut buf = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut buf);
+            encoder.set_repeat(Repeat::Infinite).unwrap();
+            for color in [10u8, 200u8] {
+                let pixels = RgbaImage::from_pixel(8, 8, image::Rgba([color, 3, 5, 255]));
+                encoder.encode_frame(Frame::from_parts(
+                    pixels, 0, 0, Delay::from_numer_denom_ms(100, 1),
+                )).unwrap();
+            }
+        }
+        assert_eq!(decode_icon(buf.clone()).unwrap().frame_count(), 2);
+        assert_eq!(super::decode_spoiler(buf).unwrap().frame_count(), 2);
+    }
+
+    #[test]
     fn image_decoder_accepts_artwork_and_rejects_invalid_bytes() {
         let mut bytes = std::io::Cursor::new(Vec::new());
         DynamicImage::new_rgba8(128, 128)
@@ -166,5 +260,31 @@ mod tests {
             .unwrap();
         assert!(decode_icon(bytes.into_inner()).is_some());
         assert!(decode_icon(b"invalid image".to_vec()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod spoiler_tests {
+    use super::*;
+    #[test]
+    fn spoiler_decoder_preserves_aspect_ratio_and_obscures_detail() {
+        let mut pixels = image::RgbaImage::new(240, 80);
+        for (x, _, pixel) in pixels.enumerate_pixels_mut() {
+            *pixel = if x < 120 {
+                image::Rgba([0, 0, 0, 255])
+            } else {
+                image::Rgba([255, 255, 255, 255])
+            };
+        }
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(pixels)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let source = png.into_inner();
+        let clean = decode_banner(source.clone()).unwrap();
+        let blurred = decode_spoiler(source).unwrap();
+        assert_eq!(clean.size(0), blurred.size(0));
+        assert_eq!(u32::from(blurred.size(0).width), 240);
+        assert_eq!(u32::from(blurred.size(0).height), 80);
     }
 }

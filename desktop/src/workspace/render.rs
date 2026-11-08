@@ -61,6 +61,9 @@ impl Render for Workspace {
             .when(self.modal.is_some(), |root| {
                 root.child(deferred(self.modal_surface.clone()).with_priority(2))
             })
+            .when_some(self.image_viewer.as_ref(), |root, open| {
+                root.child(deferred(open.view.clone()).with_priority(4))
+            })
             .when(self.profile_popover.is_some(), |root| {
                 root.child(deferred(self.profile_menu_surface.clone()).with_priority(3))
             })
@@ -612,7 +615,8 @@ impl Workspace {
                     img(image.clone())
                         .size_full()
                         .rounded(super::people::portrait_radius(px(30.), cx))
-                        .object_fit(gpui::ObjectFit::Cover),
+                        .object_fit(gpui::ObjectFit::Cover)
+                        .id("account-panel-avatar-image"),
                 )
                 .into_any_element()
         } else {
@@ -870,6 +874,7 @@ impl Workspace {
                         .size(px(36.0))
                         .rounded(super::people::portrait_radius(px(36.), cx))
                         .object_fit(gpui::ObjectFit::Cover)
+                        .id(SharedString::from(format!("server-rail-icon-{}", server.id)))
                         .into_any_element()
                 } else {
                     div()

@@ -1,20 +1,27 @@
 mod api;
+mod embeds;
 mod gateway;
 pub mod locale;
 mod timeline;
-mod embeds;
-pub use embeds::{Embed, EmbedAuthor, EmbedFooter, EmbedField, valid_url};
+pub use embeds::{valid_url, Embed, EmbedAuthor, EmbedField, EmbedFooter};
 
 pub use api::{
-    auth_error_code, is_unauthorized, Api, Category, Channel, ChannelDraft, ChannelOverwrite, Config, DirectMessage, DmFolder, DmPreferences,
-    History, SearchFilters, SearchHit, SearchPage, Member, Profile, Registration, Relationship, RelationshipType, Role, RolePatch, Server,
+    auth_error_code, is_unauthorized, Api, Category, Channel, ChannelDraft, ChannelOverwrite,
+    Config, DirectMessage, DmFolder, DmPreferences, History, Member, Profile, Registration,
+    Relationship, RelationshipType, Role, RolePatch, SearchFilters, SearchHit, SearchPage, Server,
     ServerAccess, ServerPatch, ServerProfile, Session, SessionDetails, User, PAGE_SIZE,
 };
 pub use gateway::{watch_channel, watch_presence, GatewayEvent, PresenceEvent};
 pub use timeline::{Delta, Message, Timeline, TimelineChange};
 
 mod notifications;
-pub use notifications::{GlobalNotifications, NotificationMode, NotificationPreferences, NotificationRule, MessageNotification};
+pub use notifications::{
+    GlobalNotifications, MessageNotification, NotificationMode, NotificationPreferences,
+    NotificationRule,
+};
 
 mod inbox;
 pub use inbox::{InboxItem, InboxPage};
+
+mod media;
+pub use media::{deserialize_media, Media, ATTACHMENT_COUNT_LIMIT, ATTACHMENT_LIMIT};

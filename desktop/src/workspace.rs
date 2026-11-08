@@ -1,6 +1,7 @@
 use crate::locale::tr;
 mod account_popover;
 mod artwork;
+mod attachments;
 mod channel_layout;
 mod channel_list;
 pub(crate) mod chat;
@@ -8,6 +9,7 @@ mod controls;
 mod drafts;
 mod embeds;
 mod home;
+mod image_viewer;
 mod inbox;
 mod localization;
 mod members;
@@ -143,6 +145,7 @@ pub struct Workspace {
     selection: Option<selection::Selection>,
     editing: Option<chat::EditingMessage>,
     context_menu: Option<menus::ContextMenu>,
+    image_viewer: Option<image_viewer::Opened>,
     delete_pending: bool,
     delete_error: Option<String>,
     modal: Option<modals::OpenModal>,
@@ -220,6 +223,7 @@ pub struct Workspace {
     before: Option<u64>,
     older: Option<PendingPage>,
     connection: postline_core::locale::Text,
+    attachments: attachments::State,
     notice: Option<String>,
 }
 
@@ -394,6 +398,7 @@ impl Workspace {
             selection: None,
             editing: None,
             context_menu: None,
+            image_viewer: None,
             delete_pending: false,
             delete_error: None,
             modal: None,
@@ -470,6 +475,7 @@ impl Workspace {
             before: None,
             older: None,
             connection: Default::default(),
+            attachments: Default::default(),
             notice: None,
         }
     }
@@ -677,7 +683,15 @@ impl Workspace {
                 .get_or_init(|| async {
                     let image = async {
                         let _slot = slots.acquire().await.ok()?;
-                        let bytes = api.server_icon(&source).await.ok()?;
+                        let bytes = if std::ptr::fn_addr_eq(
+                            decode,
+                            decode_icon as fn(Vec<u8>) -> Option<Arc<RenderImage>>,
+                        ) {
+                            api.server_icon(&source).await
+                        } else {
+                            api.media_image(&source).await
+                        }
+                        .ok()?;
                         tokio::task::spawn_blocking(move || decode(bytes))
                             .await
                             .ok()?
@@ -914,6 +928,9 @@ impl Workspace {
         self.timeline.replace(Vec::new());
         self.list.reset(0);
         self.connection.clear();
+        if self.image_viewer.is_some() {
+            self.close_image_viewer(window, cx);
+        }
         self.notice = None;
         self.draft
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -1460,6 +1477,7 @@ impl Workspace {
                 &outgoing.embeds,
                 outgoing.reply_to,
                 &outgoing.nonce,
+                &outgoing.media,
             )
             .await
         });
@@ -1535,7 +1553,18 @@ impl Workspace {
                 .map(|m| m.embeds.clone())
                 .unwrap_or_default(),
         };
-        if draft.trim().is_empty() && cards.is_empty() {
+        let media = if edit_id.is_none() {
+            self.drafts
+                .get(&channel.id)
+                .map(|draft| draft.media.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if edit_id.is_none() && self.current_attachment_pending() {
+            return;
+        }
+        if draft.trim().is_empty() && cards.is_empty() && media.is_empty() {
             return;
         }
         if draft.chars().count() > MESSAGE_LIMIT {
@@ -1553,6 +1582,7 @@ impl Workspace {
                 nonce: drafts::next_nonce(),
                 content: draft,
                 embeds: cards,
+                media,
                 reply_to: self.reply_target(),
                 sending: true,
                 error: None,
@@ -1561,6 +1591,7 @@ impl Workspace {
                 .entry(channel_id.clone())
                 .or_default()
                 .push(outgoing.clone());
+            self.clear_attachment_preview(&channel_id);
             self.embed_drafts.remove(&channel_id);
             self.drafts.remove(&channel_id);
             input.update(cx, |input, cx| input.set_value("", window, cx));

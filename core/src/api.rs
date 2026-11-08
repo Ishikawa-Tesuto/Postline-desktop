@@ -952,11 +952,72 @@ impl Api {
         Ok(reply.item)
     }
 
+    pub fn media_url(&self, source: &str) -> Result<String> {
+        let url = self.base.join(source)?;
+        ensure!(
+            url.username().is_empty()
+                && url.password().is_none()
+                && (url.scheme() == "https"
+                    || (url.scheme() == "http" && url.origin() == self.base.origin())),
+            tr("errors.api.invalid_image_url")
+        );
+        Ok(url.into())
+    }
+    pub async fn upload_attachment(
+        &self,
+        session: &Session,
+        channel: &str,
+        name: String,
+        mime: &str,
+        bytes: Vec<u8>,
+    ) -> Result<crate::Media> {
+        ensure!(
+            !bytes.is_empty() && bytes.len() as u64 <= crate::ATTACHMENT_LIMIT,
+            tr("attachments.file_size_limit")
+        );
+        // Pass the real filename in the multipart Content-Disposition header. The
+        // server must store this metadata independently of its collision-proof ID.
+        let upload_name: String = name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("file")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(255)
+            .collect();
+        ensure!(!upload_name.is_empty(), tr("attachments.file_size_limit"));
+        let part = reqwest::multipart::Part::bytes(bytes)
+            .file_name(upload_name.clone())
+            .mime_str(mime)?;
+        #[derive(Deserialize)]
+        struct Uploaded {
+            media: crate::Media,
+        }
+        let mut result: Uploaded = response(
+            self.client
+                .post(append(&self.base, &["channels", channel, "upload"]))
+                .bearer_auth(self.access_token(session).await?)
+                .multipart(reqwest::multipart::Form::new().part("file", part)),
+        )
+        .await?;
+        ensure!(
+            result.media.rel.starts_with("/uploads/")
+                && !result.media.rel.split('/').any(|part| part == ".."),
+            tr("errors.api.invalid_image_url")
+        );
+        // Old servers may omit originalName. Preserve the selected name locally
+        // without replacing metadata supplied by updated servers.
+        if result.media.original_name.is_empty() {
+            result.media.original_name = upload_name;
+        }
+        Ok(result.media)
+    }
     pub async fn upload_artwork(
         &self,
         session: &Session,
         kind: &str,
         bytes: Vec<u8>,
+        gif: bool,
     ) -> Result<String> {
         let (path, field, result) = match kind {
             "avatar" => (vec!["me", "avatar"], "avatar", "avatarUrl"),
@@ -964,8 +1025,8 @@ impl Api {
             _ => (vec!["upload"], "file", "rel"),
         };
         let part = reqwest::multipart::Part::bytes(bytes)
-            .file_name("artwork.png")
-            .mime_str("image/png")?;
+            .file_name(if gif { "artwork.gif" } else { "artwork.png" })
+            .mime_str(if gif { "image/gif" } else { "image/png" })?;
         let reply: serde_json::Value = response(
             self.client
                 .post(append(&self.base, &path))
@@ -989,7 +1050,14 @@ impl Api {
     }
 
     pub async fn server_icon(&self, source: &str) -> Result<Vec<u8>> {
-        const MAX_ICON_BYTES: usize = 2 * 1024 * 1024;
+        // Animated server banners use the normal 15 MB attachment upload route.
+        self.fetch_image(source, 16 * 1024 * 1024).await
+    }
+    pub async fn media_image(&self, source: &str) -> Result<Vec<u8>> {
+        self.fetch_image(source, crate::ATTACHMENT_LIMIT as usize)
+            .await
+    }
+    async fn fetch_image(&self, source: &str, max_bytes: usize) -> Result<Vec<u8>> {
         let url = self.base.join(source.trim())?;
         ensure!(
             (url.scheme() == "https" || url.origin() == self.base.origin())
@@ -1000,13 +1068,13 @@ impl Api {
 
         let mut reply = self.client.get(url).send().await?.error_for_status()?;
         ensure!(
-            reply.content_length().unwrap_or(0) <= MAX_ICON_BYTES as u64,
+            reply.content_length().unwrap_or(0) <= max_bytes as u64,
             tr("errors.api.the_image_is_too_large")
         );
         let mut bytes = Vec::new();
         while let Some(chunk) = reply.chunk().await? {
             ensure!(
-                bytes.len() + chunk.len() <= MAX_ICON_BYTES,
+                bytes.len() + chunk.len() <= max_bytes,
                 tr("errors.api.the_image_is_too_large")
             );
             bytes.extend_from_slice(&chunk);
@@ -1405,7 +1473,12 @@ impl Api {
         embeds: &[crate::Embed],
         reply_to: Option<u64>,
         client_nonce: &str,
+        media: &[crate::Media],
     ) -> Result<crate::Message> {
+        anyhow::ensure!(
+            media.len() <= crate::ATTACHMENT_COUNT_LIMIT,
+            "too_many_attachments"
+        );
         #[derive(Deserialize)]
         struct Ack {
             item: crate::Message,
@@ -1418,6 +1491,8 @@ impl Api {
                     "content": content, "embeds": embeds,
                     "replyToId": reply_to.map(|id| id.to_string()),
                     "clientNonce": client_nonce,
+                    "kind":media.first().map_or("text",crate::Media::kind),
+                    "media":match media { [] => serde_json::Value::Null, [one] => serde_json::to_value(one)?, many => serde_json::to_value(many)? },
                 })),
         )
         .await?;
@@ -1575,5 +1650,142 @@ impl Api {
             request = request.query(&[("beforeId", before)]);
         }
         response(request).await
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+    #[tokio::test(flavor = "current_thread")]
+    async fn uploaded_file_and_batch_retries_keep_identical_media_and_nonce() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut posts = vec![];
+            for (index, stream) in listener.incoming().take(5).enumerate() {
+                let mut stream = stream.unwrap();
+                let mut data = vec![];
+                let mut chunk = [0; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    assert!(n > 0);
+                    data.extend_from_slice(&chunk[..n]);
+                    if let Some(position) = data.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                        break position + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&data[..header_end]);
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap();
+                while data.len() < header_end + length {
+                    let n = stream.read(&mut chunk).unwrap();
+                    assert!(n > 0);
+                    data.extend_from_slice(&chunk[..n]);
+                }
+                let body = if index == 0 {
+                    assert!(String::from_utf8_lossy(&data[..header_end])
+                        .starts_with("POST /channels/c/upload "));
+                    let multipart = String::from_utf8_lossy(&data[header_end..]);
+                    assert!(multipart.contains("filename=\"写真.txt\""));
+                    assert!(multipart.contains("\r\n\r\nhello\r\n"));
+                    json!({"media":{"rel":"/uploads/media/file.bin","filename":"file.bin","mime":"application/octet-stream","size":5}})
+                } else {
+                    let request: serde_json::Value =
+                        serde_json::from_slice(&data[header_end..header_end + length]).unwrap();
+                    posts.push(request.clone());
+                    json!({"item":{"id":"42","channelId":"c","authorId":"u","content":request["content"],"kind":request["kind"],"media":request["media"],"clientNonce":request["clientNonce"]}})
+                };
+                let body = body.to_string();
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+            }
+            assert_eq!(posts[0], posts[1]);
+            assert_eq!(posts[0]["kind"], "file");
+            assert_eq!(posts[0]["media"]["originalName"], "写真.txt");
+            assert_eq!(posts[2], posts[3]);
+            assert_eq!(posts[2]["media"].as_array().unwrap().len(), 10);
+            assert_eq!(posts[2]["media"][0]["spoiler"], true);
+            assert_eq!(posts[2]["media"][9]["originalName"], "9.txt");
+        });
+        let api = Api::new(Config {
+            api: format!("http://{address}/").parse().unwrap(),
+            gateway: format!("ws://{address}/").parse().unwrap(),
+        })
+        .unwrap();
+        let session = Session {
+            user: serde_json::from_value(json!({"id":"u","username":"test"})).unwrap(),
+            details: serde_json::from_value(
+                json!({"id":"s","createdAt":0,"lastUsedAt":0,"expiresAt":4102444800000i64}),
+            )
+            .unwrap(),
+            refresh_token: "fixture".into(),
+            access: Arc::new(Mutex::new(AccessToken {
+                value: "fixture".into(),
+                renew_at: Instant::now() + Duration::from_secs(60),
+            })),
+        };
+        let media = api
+            .upload_attachment(
+                &session,
+                "c",
+                "写真.txt".into(),
+                "application/octet-stream",
+                b"hello".to_vec(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(media.source(), "/uploads/media/file.bin");
+        for _ in 0..2 {
+            let ack = api
+                .send(
+                    &session,
+                    "c",
+                    "Caption",
+                    &[],
+                    None,
+                    "same_nonce",
+                    std::slice::from_ref(&media),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ack.media, vec![media.clone()]);
+        }
+        let batch: Vec<_> = (0..10)
+            .map(|i| crate::Media {
+                original_name: format!("{i}.txt"),
+                spoiler: i % 2 == 0,
+                ..media.clone()
+            })
+            .collect();
+        for _ in 0..2 {
+            let ack = api
+                .send(&session, "c", "Caption", &[], None, "batch_nonce", &batch)
+                .await
+                .unwrap();
+            assert_eq!(ack.media, batch);
+        }
+        let too_many = vec![media.clone(); 11];
+        assert!(api
+            .send(&session, "c", "", &[], None, "over_limit", &too_many)
+            .await
+            .is_err());
+        server.join().unwrap();
+        assert!(api.media_url("javascript:alert(1)").is_err());
+        assert!(api
+            .media_url("https://user:password@example.test/file")
+            .is_err());
+        assert_eq!(
+            api.media_url("/uploads/file.bin").unwrap(),
+            format!("http://{address}/uploads/file.bin")
+        );
     }
 }

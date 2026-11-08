@@ -13,7 +13,8 @@ use gpui_component::{
     Disableable, Theme,
 };
 use image::{
-    imageops::FilterType, DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, Limits,
+    codecs::gif::{GifDecoder, GifEncoder, Repeat}, imageops::FilterType,
+    AnimationDecoder, DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, Limits,
 };
 
 use super::{modals::ModalContent, Workspace};
@@ -121,6 +122,7 @@ struct CropWindow {
 pub(super) struct ArtworkEditor {
     target: ArtworkTarget,
     source: Arc<DynamicImage>,
+    animated: Option<Arc<Vec<Frame>>>,
     thumbnail: DynamicImage,
     previews: [Option<Arc<RenderImage>>; 8],
     transform: Transform,
@@ -137,7 +139,14 @@ impl ArtworkEditor {
     fn prepare_orientation(&mut self) {
         let index = self.preview_index();
         if self.previews[index].is_none() {
-            self.previews[index] = Some(render_image(&self.transform.oriented(&self.thumbnail)));
+            let transform = self.transform;
+            let preview = match &self.animated {
+                Some(frames) => render_animated(frames, |image| {
+                    transform.oriented(image).into_owned().thumbnail(960, 960)
+                }),
+                None => render_image(&transform.oriented(&self.thumbnail)),
+            };
+            self.previews[index] = Some(preview);
         }
     }
 
@@ -164,6 +173,61 @@ fn render_image(image: &DynamicImage) -> Arc<RenderImage> {
         pixel.swap(0, 2);
     }
     Arc::new(RenderImage::new(vec![Frame::new(pixels)]))
+}
+
+// GIF preview and final rendering use every frame with its individual delay.
+fn render_animated(
+    frames: &[Frame],
+    transform: impl Fn(&DynamicImage) -> DynamicImage,
+) -> Arc<RenderImage> {
+    let frames: Vec<Frame> = frames.iter().map(|frame| {
+        let image = DynamicImage::ImageRgba8(frame.buffer().clone());
+        let mut pixels = transform(&image).into_rgba8();
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        Frame::from_parts(pixels, 0, 0, frame.delay())
+    }).collect();
+    Arc::new(RenderImage::new(frames))
+}
+
+// Bound animated artwork both by source canvas and by total decompressed frames.
+fn load_gif(path: &Path) -> anyhow::Result<Option<Vec<Frame>>> {
+    ensure!(path.metadata()?.len() <= 24 * 1024 * 1024,
+        tr("artwork.the_file_exceeds_24_mb"));
+    let bytes = std::fs::read(path)?;
+    if image::guess_format(&bytes)? != ImageFormat::Gif {
+        return Ok(None);
+    }
+    let decoder = GifDecoder::new(Cursor::new(bytes))?;
+    let (w, h) = decoder.dimensions();
+    ensure!(w > 0 && h > 0 && w <= 2048 && h <= 2048,
+        tr("artwork.the_image_is_too_large"));
+    let mut frames = Vec::new();
+    let mut pixels = 0u64;
+    for frame in decoder.into_frames() {
+        let frame = frame?;
+        pixels += u64::from(frame.buffer().width()) * u64::from(frame.buffer().height());
+        ensure!(frames.len() < 120 && pixels <= 40_000_000,
+            tr("artwork.the_image_is_too_large"));
+        frames.push(frame);
+    }
+    ensure!(!frames.is_empty(), tr("artwork.could_not_open_the_image"));
+    Ok(Some(frames))
+}
+
+fn encode_gif(frames: &[Frame], transform: Transform, target: ArtworkTarget) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = GifEncoder::new(&mut bytes);
+        encoder.set_repeat(Repeat::Infinite)?;
+        for frame in frames {
+            let original = DynamicImage::ImageRgba8(frame.buffer().clone());
+            let cropped = transform.crop(&original, target.dimensions(), FilterType::Lanczos3);
+            encoder.encode_frame(Frame::from_parts(cropped.into_rgba8(), 0, 0, frame.delay()))?;
+        }
+    }
+    Ok(bytes)
 }
 
 fn crop_mask(left: f32, top: f32, width: f32, height: f32, round: bool) -> impl IntoElement {
@@ -279,7 +343,7 @@ impl Workspace {
         });
         let runtime = self.runtime.clone();
         cx.spawn_in(window, async move |view, cx| {
-            let result: anyhow::Result<Option<(DynamicImage, DynamicImage, Arc<RenderImage>)>> =
+            let result: anyhow::Result<Option<(DynamicImage, Option<Vec<Frame>>, DynamicImage, Arc<RenderImage>)>> =
                 async {
                     let Some(path) = dialog.await??.and_then(|paths| paths.into_iter().next())
                     else {
@@ -287,10 +351,17 @@ impl Workspace {
                     };
                     let result = runtime
                         .spawn_blocking(move || {
-                            let source = load_image(&path)?;
+                            let animated = load_gif(&path)?;
+                            let source = match &animated {
+                                Some(frames) => DynamicImage::ImageRgba8(frames[0].buffer().clone()),
+                                None => load_image(&path)?,
+                            };
                             let thumbnail = source.thumbnail(960, 960);
-                            let preview = render_image(&thumbnail);
-                            Ok::<_, anyhow::Error>((source, thumbnail, preview))
+                            let preview = match &animated {
+                                Some(frames) => render_animated(frames, |image| image.thumbnail(960, 960)),
+                                None => render_image(&thumbnail),
+                            };
+                            Ok::<_, anyhow::Error>((source, animated, thumbnail, preview))
                         })
                         .await??;
                     Ok(Some(result))
@@ -302,7 +373,7 @@ impl Workspace {
                 }
                 view.artwork_loading = false;
                 match result {
-                    Ok(Some((source, thumbnail, preview))) => {
+                    Ok(Some((source, animated, thumbnail, preview))) => {
                         let zoom_slider = cx.new(|_| {
                             SliderState::new()
                                 .min(1.)
@@ -330,6 +401,7 @@ impl Workspace {
                         view.artwork = Some(ArtworkEditor {
                             target,
                             source: Arc::new(source),
+                            animated: animated.map(Arc::new),
                             thumbnail,
                             previews,
                             transform: Transform::default(),
@@ -366,22 +438,34 @@ impl Workspace {
         }
         editor.pending = true;
         self.artwork_error = None;
-        let (sequence, target, transform, source) = (
+        let (sequence, target, transform, source, animated) = (
             modal.sequence,
             editor.target,
             editor.transform,
             editor.source.clone(),
+            editor.animated.clone(),
         );
         let api = self.api.clone();
         let task = self.runtime.spawn(async move {
-            let (bytes, preview) = tokio::task::spawn_blocking(move || {
-                let mut png = Cursor::new(Vec::new());
-                let cropped = transform.crop(&source, target.dimensions(), FilterType::Lanczos3);
-                cropped.write_to(&mut png, ImageFormat::Png)?;
-                Ok::<_, anyhow::Error>((
-                    png.into_inner(),
-                    render_image(&cropped.thumbnail(360, 360)),
-                ))
+            let (bytes, preview, gif) = tokio::task::spawn_blocking(move || {
+                if let Some(frames) = &animated {
+                    let encoded = encode_gif(frames, transform, target)?;
+                    if matches!(target, ArtworkTarget::Avatar | ArtworkTarget::ProfileBanner) {
+                        ensure!(encoded.len() <= 8_000_000, "GIF exceeds the 8 MB profile image limit");
+                    }
+                    let preview = render_animated(frames, |frame| {
+                        transform.crop(frame, target.dimensions(), FilterType::Lanczos3)
+                            .thumbnail(360, 360)
+                    });
+                    Ok::<_, anyhow::Error>((encoded, preview, true))
+                } else {
+                    let mut png = Cursor::new(Vec::new());
+                    let cropped = transform.crop(&source, target.dimensions(), FilterType::Lanczos3);
+                    cropped.write_to(&mut png, ImageFormat::Png)?;
+                    Ok::<_, anyhow::Error>((
+                        png.into_inner(), render_image(&cropped.thumbnail(360, 360)), false,
+                    ))
+                }
             })
             .await??;
             let kind = match target {
@@ -389,7 +473,7 @@ impl Workspace {
                 ArtworkTarget::ProfileBanner => "banner",
                 _ => "server",
             };
-            let url = api.upload_artwork(&session, kind, bytes).await?;
+            let url = api.upload_artwork(&session, kind, bytes, gif).await?;
             Ok::<_, anyhow::Error>((url, preview))
         });
         cx.spawn_in(window, async move |view, cx| {
@@ -522,7 +606,8 @@ impl Workspace {
                             .top(px(top - crop.y * scale))
                             .w(px(image_width))
                             .h(px(image_height))
-                            .object_fit(gpui::ObjectFit::Fill),
+                            .object_fit(gpui::ObjectFit::Fill)
+                            .id("artwork-animation-preview"),
                     )
                     .child(crop_mask(left, top, frame_width, frame_height, round)),
             )
@@ -686,4 +771,21 @@ mod tests {
             (960, 540)
         );
     }
+    #[test]
+    fn gif_artwork_crop_preserves_frame_count_and_timing() {
+        use image::{Delay, Rgba, RgbaImage};
+        let frames: Vec<Frame> = [80, 140].iter().enumerate().map(|(index, delay)| {
+            let pixels = RgbaImage::from_pixel(16, 8,
+                Rgba([index as u8 * 100, 33, 99, 255]));
+            Frame::from_parts(pixels, 0, 0, Delay::from_numer_denom_ms(*delay, 1))
+        }).collect();
+        let encoded = encode_gif(&frames, Transform::default(), ArtworkTarget::Avatar).unwrap();
+        let decoded = GifDecoder::new(Cursor::new(encoded)).unwrap()
+            .into_frames().collect_frames().unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].buffer().dimensions(), (256, 256));
+        assert_eq!(decoded[0].delay().numer_denom_ms(), (80, 1));
+        assert_eq!(decoded[1].delay().numer_denom_ms(), (140, 1));
+    }
+
 }
