@@ -252,6 +252,7 @@ impl Workspace {
         let channel = editor.channel.clone();
         let Some(id) = editor.message else {
             self.embed_drafts.insert(channel, cards);
+            self.schedule_draft_save(cx);
             self.close_modal(window, cx);
             cx.notify();
             return;
@@ -330,6 +331,7 @@ impl Workspace {
                         .on_click(cx.listener(|v, _, _, cx| {
                             if let Some(c) = &v.channel {
                                 v.embed_drafts.remove(&c.id);
+                                v.schedule_draft_save(cx);
                             }
                             cx.notify();
                         })),

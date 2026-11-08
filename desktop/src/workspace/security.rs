@@ -336,6 +336,7 @@ impl Workspace {
         };
         self.load_account_avatar(session.user.avatar_url.clone(), cx);
         self.session = Some(session);
+        self.load_account_drafts();
         self.start_global_presence(window, cx);
         for server in &servers {
             self.load_server_icon(server, cx);
@@ -473,7 +474,12 @@ impl Workspace {
     }
 
     fn clear_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture_composer_draft(cx);
+        self.flush_drafts();
         self.account_revision += 1;
+        self.drafts.clear();
+        self.outbox.clear();
+        self.draft_revision = 0;
         self.home = super::home::Home::new(window, cx);
         self.server_action_pending = false;
         self.delete_pending = false;

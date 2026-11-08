@@ -4,6 +4,7 @@ mod channel_layout;
 mod channel_list;
 pub(crate) mod chat;
 mod controls;
+mod drafts;
 mod embeds;
 mod home;
 mod members;
@@ -20,7 +21,7 @@ mod server_settings;
 use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
 
 use gpui::{
-    px, AppContext, ClipboardItem, Context, Entity, ListAlignment, ListState, RenderImage, Window,
+    px, AppContext, ClipboardItem, Context, Entity, ListAlignment, ListOffset, ListScrollEvent, ListState, RenderImage, Window,
 };
 use gpui_component::input::InputState;
 use postline_core::{
@@ -94,6 +95,9 @@ pub struct Workspace {
     auth_mode: AuthMode,
     auth_info: Option<String>,
     draft: Entity<InputState>,
+    drafts: HashMap<String, drafts::DraftEntry>,
+    outbox: HashMap<String, Vec<drafts::Outgoing>>,
+    draft_revision: u64,
     embed_drafts: HashMap<String, Vec<postline_core::Embed>>,
     embed_editor: Option<embeds::EmbedEditor>,
     home: home::Home,
@@ -144,6 +148,13 @@ pub struct Workspace {
     panel_drag: Option<panels::PanelDrag>,
     timeline: Timeline,
     list: ListState,
+    history_at_bottom: bool,
+    new_messages_away: usize,
+    looking_at_history: bool,
+    jump_to_unread: bool,
+    jump_pending: bool,
+    read_request_up_to: u64,
+    positions: HashMap<String, ListOffset>,
     server_revision: u64,
     channel_revision: u64,
     stream_revision: u64,
@@ -186,13 +197,30 @@ impl Workspace {
         });
         cx.subscribe(
             &draft,
-            |_, _, event: &gpui_component::input::InputEvent, cx| {
+            |view, _, event: &gpui_component::input::InputEvent, cx| {
                 if matches!(event, gpui_component::input::InputEvent::Change) {
+                    view.capture_composer_draft(cx);
                     cx.notify();
                 }
             },
         )
         .detach();
+        let list = ListState::new(0, ListAlignment::Bottom, px(850.0));
+        let scroll_view = workspace.downgrade();
+        list.set_scroll_handler(move |event: &ListScrollEvent, _, cx| {
+            let _ = scroll_view.update(cx, |view, cx| {
+                // Ignore stale events after channel changes and list resets.
+                if event.count == view.timeline.items().len() && view.channel.is_some() {
+                    let at_bottom = !event.is_scrolled;
+                    if view.history_at_bottom != at_bottom || (at_bottom && view.new_messages_away > 0) {
+                        view.history_at_bottom = at_bottom;
+                        if at_bottom { view.new_messages_away = 0; }
+                        cx.notify();
+                    }
+                    if at_bottom && !view.looking_at_history { view.mark_current_read(cx); }
+                }
+            });
+        });
         Self {
             base_surface: cx.new(|cx| {
                 // Animation surfaces notify themselves, leaving this sibling clean.
@@ -237,6 +265,9 @@ impl Workspace {
             auth_mode: AuthMode::SignIn,
             auth_info: None,
             draft,
+            drafts: HashMap::new(),
+            outbox: HashMap::new(),
+            draft_revision: 0,
             embed_drafts: HashMap::new(),
             embed_editor: None,
             home: home::Home::new(window, cx),
@@ -286,7 +317,14 @@ impl Workspace {
             member_panel: None,
             panel_drag: None,
             timeline: Timeline::default(),
-            list: ListState::new(0, ListAlignment::Bottom, px(850.0)),
+            list,
+            history_at_bottom: true,
+            new_messages_away: 0,
+            looking_at_history: false,
+            jump_to_unread: false,
+            jump_pending: false,
+            read_request_up_to: 0,
+            positions: HashMap::new(),
             server_revision: 0,
             channel_revision: 0,
             stream_revision: 0,
@@ -638,6 +676,16 @@ impl Workspace {
     }
 
     fn clear_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture_composer_draft(cx);
+        if let Some(channel) = self.channel.as_ref() {
+            self.positions.insert(channel.id.clone(), self.list.logical_scroll_top());
+        }
+        self.history_at_bottom = true;
+        self.new_messages_away = 0;
+        self.looking_at_history = false;
+        self.jump_to_unread = false;
+        self.jump_pending = false;
+        self.read_request_up_to = 0;
         if let Some(watch) = self.watch.take() {
             watch.abort();
         }
@@ -687,6 +735,7 @@ impl Workspace {
         self.clear_channel(window, cx);
         let id = channel.id.clone();
         self.channel = Some(channel);
+        self.restore_composer_draft(window, cx);
         self.connection = tr("Подключение…", "Connecting…").into();
         let revision = self.channel_revision;
         let (sender, mut receiver) = mpsc::channel(128);
@@ -713,7 +762,7 @@ impl Workspace {
                         }
                         return false;
                     }
-                    view.receive(event);
+                    view.receive(event, cx);
                     cx.notify();
                     true
                 });
@@ -726,18 +775,42 @@ impl Workspace {
         cx.notify();
     }
 
-    fn receive(&mut self, event: GatewayEvent) {
+    fn receive(&mut self, event: GatewayEvent, cx: &mut Context<Self>) {
         match event {
             GatewayEvent::Snapshot(history) => {
                 self.stream_revision += 1;
                 self.older = None;
                 self.before = page_cursor(&history);
+                self.reconcile_outbox_history(&history.items, cx);
                 self.timeline.replace(history.items);
                 self.list.reset(self.timeline.items().len());
+                // Loading unread history may request an earlier page immediately.
+                // The channel must be considered live before that request starts.
                 self.connection = tr("В сети", "Online").into();
                 self.live = true;
+                self.history_at_bottom = true;
+                self.looking_at_history = false;
+                self.jump_pending = false;
+                self.new_messages_away = 0;
+                if let Some(channel) = self.channel.as_ref() {
+                    if let Some(offset) = self.positions.remove(&channel.id) {
+                        if offset.item_ix < self.timeline.items().len() {
+                            self.list.scroll_to(offset);
+                            self.history_at_bottom = false;
+                        }
+                    } else if channel.unread_count > 0 {
+                        self.jump_to_unread = true;
+                        self.go_to_first_unread(cx);
+                    }
+                }
             }
             GatewayEvent::Delta(delta) => {
+                if let Delta::Create(message) = &delta {
+                    self.reconcile_outbox_message(message, cx);
+                }
+                if matches!(delta, Delta::Create(_)) && !self.history_at_bottom {
+                    self.new_messages_away = self.new_messages_away.saturating_add(1);
+                }
                 if let Some(pending) = &mut self.older {
                     if delta.id() < pending.before {
                         pending.replay.push(delta.clone());
@@ -759,6 +832,9 @@ impl Workspace {
                         }
                     };
                     self.refresh_message_row(next);
+                }
+                if self.history_at_bottom && !self.looking_at_history {
+                    self.mark_current_read(cx);
                 }
             }
             GatewayEvent::Retrying(reason) => {
@@ -827,6 +903,7 @@ impl Workspace {
                         if let Some(index) = next {
                             view.refresh_message_row(index);
                         }
+                        if view.jump_to_unread { view.go_to_first_unread(cx); }
                     }
                     Ok(Err(error)) => {
                         view.notice = Some(crate::locale::localized_format!(
@@ -847,32 +924,250 @@ impl Workspace {
         .detach();
     }
 
+    /// Open the first unread message even if it requires loading earlier pages.
+    fn go_to_first_unread(&mut self, cx: &mut Context<Self>) {
+        self.history_at_bottom = false;
+        let Some(channel) = self.channel.as_ref() else { return; };
+        if self.timeline.items().is_empty() { self.jump_to_unread = false; return; }
+        let last_read = channel.last_read_message_id.as_deref()
+            .and_then(|id| id.parse::<u64>().ok()).unwrap_or(0);
+        if self.timeline.items()[0].id > last_read && self.before.is_some() {
+            self.jump_to_unread = true;
+            self.load_older(cx);
+            return;
+        }
+        self.jump_to_unread = false;
+        let index = self.timeline.items().partition_point(|message| message.id <= last_read);
+        if index < self.timeline.items().len() {
+            self.history_at_bottom = false;
+            self.list.scroll_to_reveal_item(index);
+            cx.notify();
+        }
+    }
+
+    /// Only mark messages read after the bottom is visible. Never mark future
+    /// messages by omitting the ID, and never mark old context pages as latest.
+    fn mark_current_read(&mut self, cx: &mut Context<Self>) {
+        if !self.history_at_bottom || self.looking_at_history { return; }
+        let (Some(session), Some(channel), Some(last)) = (
+            self.session.clone(), self.channel.as_ref(), self.timeline.items().last()) else { return; };
+        let previous = channel.last_read_message_id.as_deref()
+            .and_then(|id| id.parse::<u64>().ok()).unwrap_or(0);
+        let id = last.id;
+        if id <= previous || id <= self.read_request_up_to { return; }
+        let channel_id = channel.id.clone();
+        let revision = self.channel_revision;
+        self.read_request_up_to = id;
+        let api = self.api.clone();
+        let request = self.runtime.spawn(async move { api.mark_read(&session, &channel_id, id).await });
+        cx.spawn(async move |view, cx| {
+            let result = request.await;
+            let _ = view.update(cx, |view, cx| {
+                if revision != view.channel_revision { return; }
+                match result {
+                    Ok(Ok(())) => {
+                        if let Some(channel) = &mut view.channel {
+                            channel.last_read_message_id = Some(id.to_string());
+                            channel.unread_count = 0;
+                            for item in &mut view.channels {
+                                if item.id == channel.id {
+                                    item.last_read_message_id = Some(id.to_string());
+                                    item.unread_count = 0;
+                                }
+                            }
+                            view.home.mark_dm_read(&channel.id, id);
+                        }
+                        cx.notify();
+                    }
+                    _ => { view.read_request_up_to = 0; }
+                }
+            });
+        }).detach();
+    }
+
+    /// Jump to a reply target, including targets older than the loaded page.
+    pub(super) fn jump_to_message(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Ok(index) = self.timeline.items().binary_search_by_key(&id, |message| message.id) {
+            self.history_at_bottom = false;
+            self.list.scroll_to_reveal_item(index);
+            cx.notify();
+            return;
+        }
+        let (Some(session), Some(channel)) = (self.session.clone(), self.channel.as_ref()) else { return; };
+        if self.jump_pending { return; }
+        self.jump_pending = true;
+        let channel_id = channel.id.clone();
+        let revision = self.channel_revision;
+        let api = self.api.clone();
+        let request = self.runtime.spawn(async move { api.history_through(&session, &channel_id, id).await });
+        cx.spawn(async move |view, cx| {
+            let result = request.await;
+            let _ = view.update(cx, |view, cx| {
+                if revision != view.channel_revision { return; }
+                view.jump_pending = false;
+                match result {
+                    Ok(Ok(history)) if history.items.iter().any(|m| m.id == id) => {
+                        view.before = page_cursor(&history);
+                        view.timeline.replace(history.items);
+                        view.list.reset(view.timeline.items().len());
+                        view.looking_at_history = true;
+                        view.history_at_bottom = false;
+                        let index = view.timeline.items().binary_search_by_key(&id, |m| m.id).unwrap_or(0);
+                        view.list.scroll_to_reveal_item(index);
+                    }
+                    Ok(Ok(_)) => view.notice = Some(tr("Исходное сообщение удалено.", "Original message was deleted.").into()),
+                    Ok(Err(error)) => view.notice = Some(error.to_string()),
+                    Err(error) => view.notice = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    pub(super) fn return_to_latest(&mut self, cx: &mut Context<Self>) {
+        let (Some(session), Some(channel)) = (self.session.clone(), self.channel.as_ref()) else { return; };
+        if self.jump_pending { return; }
+        self.jump_pending = true;
+        let channel_id = channel.id.clone();
+        let revision = self.channel_revision;
+        let api = self.api.clone();
+        let request = self.runtime.spawn(async move { api.history(&session, &channel_id, None).await });
+        cx.spawn(async move |view, cx| {
+            let result = request.await;
+            let _ = view.update(cx, |view, cx| {
+                if revision != view.channel_revision { return; }
+                view.jump_pending = false;
+                match result {
+                    Ok(Ok(history)) => {
+                        view.before = page_cursor(&history);
+                        view.timeline.replace(history.items);
+                        view.list.reset(view.timeline.items().len());
+                        view.looking_at_history = false;
+                        view.history_at_bottom = true;
+                        view.new_messages_away = 0;
+                        view.list.scroll_to(ListOffset { item_ix: view.timeline.items().len(), offset_in_item: px(0.) });
+                        view.mark_current_read(cx);
+                    }
+                    Ok(Err(error)) => view.notice = Some(error.to_string()),
+                    Err(error) => view.notice = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     fn refresh_message_row(&self, index: usize) {
         if index < self.list.item_count() {
             self.list.splice(index..index + 1, 1);
         }
     }
 
+    /// A failed request can be retried with the original nonce. It is never
+    /// re-created as a new logical message, even after switching channels.
+    fn retry_outgoing(&mut self, channel_id: &str, nonce: &str, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else { return; };
+        if !self.live || self.channel.as_ref().is_none_or(|ch| ch.id != channel_id) { return; }
+        let Some(item) = self.outbox.get_mut(channel_id)
+            .and_then(|items| items.iter_mut().find(|item| item.nonce == nonce && !item.sending))
+        else { return; };
+        item.sending = true;
+        item.error = None;
+        let sending = item.clone();
+        self.schedule_draft_save(cx);
+        self.start_outgoing_request(session, channel_id.to_string(), sending, cx);
+    }
+
+    fn discard_outgoing(&mut self, channel_id: &str, nonce: &str, cx: &mut Context<Self>) {
+        if let Some(items) = self.outbox.get_mut(channel_id) {
+            items.retain(|item| item.nonce != nonce || item.sending);
+            if items.is_empty() { self.outbox.remove(channel_id); }
+        }
+        self.schedule_draft_save(cx);
+        cx.notify();
+    }
+
+    fn reconcile_outbox_message(&mut self, message: &postline_core::Message, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return; };
+        if message.author_id != session.user.id { return; }
+        let Some(nonce) = message.client_nonce.as_deref() else { return; };
+        if let Some(items) = self.outbox.get_mut(&message.channel_id) {
+            let previous = items.len();
+            items.retain(|item| item.nonce != nonce);
+            if items.len() != previous {
+                if items.is_empty() { self.outbox.remove(&message.channel_id); }
+                self.schedule_draft_save(cx);
+            }
+        }
+    }
+
+    fn reconcile_outbox_history(&mut self, messages: &[postline_core::Message], cx: &mut Context<Self>) {
+        for message in messages { self.reconcile_outbox_message(message, cx); }
+    }
+
+    fn start_outgoing_request(
+        &mut self, session: Session, channel_id: String,
+        outgoing: drafts::Outgoing, cx: &mut Context<Self>,
+    ) {
+        let api = self.api.clone();
+        let account_revision = self.account_revision;
+        let nonce = outgoing.nonce.clone();
+        let channel_for_request = channel_id.clone();
+        // Persist the nonce before making the request. Disk IO runs off the
+        // GPUI thread, and a failed persistence aborts the network request.
+        let user_id = session.user.id.clone();
+        let draft_snapshot = self.drafts.clone();
+        let embed_snapshot = self.embed_drafts.clone();
+        let outbox_snapshot = self.outbox.clone();
+        let request = self.runtime.spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                drafts::write_file(&user_id, draft_snapshot, embed_snapshot, outbox_snapshot)
+            }).await??;
+            api.send(&session, &channel_for_request, &outgoing.content,
+                &outgoing.embeds, outgoing.reply_to, &outgoing.nonce).await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.account_revision != account_revision { return; }
+                match result {
+                    Ok(Ok(message)) => {
+                        view.reconcile_outbox_message(&message, cx);
+                        if view.channel.as_ref().is_some_and(|ch| ch.id == channel_id)
+                            && !view.looking_at_history
+                        {
+                            view.receive(GatewayEvent::Delta(Delta::Create(message)), cx);
+                        }
+                    }
+                    error => {
+                        if let Some(item) = view.outbox.get_mut(&channel_id)
+                            .and_then(|items| items.iter_mut().find(|item| item.nonce == nonce)) {
+                            item.sending = false;
+                            item.error = Some(match error {
+                                Ok(Err(error)) => error.to_string(),
+                                Err(error) => error.to_string(),
+                                Ok(Ok(_)) => unreachable!(),
+                            });
+                            view.schedule_draft_save(cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(session), Some(channel)) = (self.session.clone(), self.channel.as_ref()) else {
             return;
         };
-        if !self.live || self.send_pending {
-            return;
-        }
+        if self.send_pending { return; }
         let edit_id = self.editing.as_ref().map(|edit| edit.id);
+        if edit_id.is_some() && !self.live { return; }
         if let Some(id) = edit_id {
-            if !self
-                .own_message(id)
-                .is_some_and(|message| message.kind == "text")
-            {
-                self.notice = Some(
-                    tr(
-                        "Сообщение больше недоступно для редактирования.",
-                        "This message can no longer be edited.",
-                    )
-                    .into(),
-                );
+            if !self.own_message(id).is_some_and(|message| message.kind == "text") {
+                self.notice = Some(tr("Сообщение больше недоступно для редактирования.",
+                    "This message can no longer be edited.").into());
                 cx.notify();
                 return;
             }
@@ -883,78 +1178,61 @@ impl Workspace {
             None => self.embed_drafts.get(&channel.id).cloned().unwrap_or_default(),
             Some(id) => self.own_message(id).map(|m| m.embeds.clone()).unwrap_or_default(),
         };
-        if draft.trim().is_empty() && cards.is_empty() {
-            return;
-        }
+        if draft.trim().is_empty() && cards.is_empty() { return; }
         if draft.chars().count() > MESSAGE_LIMIT {
             self.notice = Some(crate::locale::localized_format!(
                 "Максимум {MESSAGE_LIMIT} символов в сообщении.",
-                "Messages can be up to {MESSAGE_LIMIT} characters."
-            ));
+                "Messages can be up to {MESSAGE_LIMIT} characters."));
             cx.notify();
             return;
         }
-
-        self.send_pending = true;
         self.notice = None;
-        cx.notify();
-
+        let channel_id = channel.id.clone();
+        if edit_id.is_none() {
+            let outgoing = drafts::Outgoing {
+                nonce: drafts::next_nonce(),
+                content: draft,
+                embeds: cards,
+                reply_to: self.reply_target(),
+                sending: true,
+                error: None,
+            };
+            self.outbox.entry(channel_id.clone()).or_default().push(outgoing.clone());
+            self.embed_drafts.remove(&channel_id);
+            self.drafts.remove(&channel_id);
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+            self.start_outgoing_request(session, channel_id, outgoing, cx);
+            return;
+        }
+        // Edits retain their existing request lifecycle and do not create a
+        // second logical message. The draft stays intact on failure.
+        let id = edit_id.expect("checked above");
+        self.send_pending = true;
         let api = self.api.clone();
-        let id = channel.id.clone();
-        let content = draft.clone();
-        let sent_cards = cards.clone();
-        let account_revision = self.account_revision;
-        let sent_channel = id.clone();
         let revision = self.channel_revision;
-        let request = self.runtime.spawn(async move {
-            match edit_id {
-                Some(id) => api.edit_message(&session, id, &content).await,
-                None => api.send(&session, &id, &content, &cards).await,
-            }
-        });
-        let action = if edit_id.is_some() {
-            tr("Редактирование", "Editing")
-        } else {
-            tr("Отправка", "Sending")
-        };
+        let account_revision = self.account_revision;
+        let request = self.runtime.spawn(async move { api.edit_message(&session, id, &draft).await });
         cx.spawn_in(window, async move |this, cx| {
             let result = request.await;
             let _ = this.update_in(cx, |view, window, cx| {
-                if view.account_revision != account_revision {
-                    return;
-                }
-                if edit_id.is_none()
-                    && matches!(&result, Ok(Ok(())))
-                    && view.embed_drafts.get(&sent_channel) == Some(&sent_cards)
-                {
-                    view.embed_drafts.remove(&sent_channel);
-                    cx.notify();
-                }
-                if revision != view.channel_revision {
-                    return;
-                }
+                if view.account_revision != account_revision || view.channel_revision != revision { return; }
                 view.send_pending = false;
                 match result {
-                    Ok(Ok(())) if edit_id.is_some() => {
-                        view.finish_edit(window, cx);
-                    }
-                    Ok(Ok(())) => {
-                        if input.read(cx).value().as_str() == draft.as_str() {
-                            input.update(cx, |input, cx| input.set_value("", window, cx));
-                        }
-                    }
-                    Ok(Err(error)) => view.notice = Some(format!("{action}: {error}")),
-                    Err(error) => view.notice = Some(format!("{action}: {error}")),
+                    Ok(Ok(())) => view.finish_edit(window, cx),
+                    Ok(Err(error)) => view.notice = Some(format!("{}: {error}", tr("Редактирование", "Editing"))),
+                    Err(error) => view.notice = Some(format!("{}: {error}", tr("Редактирование", "Editing"))),
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }).detach();
+        cx.notify();
     }
+
 }
 
 impl Drop for Workspace {
     fn drop(&mut self) {
+        self.flush_drafts();
         if let Some(watch) = self.watch.take() {
             watch.abort();
         }

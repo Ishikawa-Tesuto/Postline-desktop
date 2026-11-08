@@ -1,11 +1,14 @@
+use std::time::Duration;
+
 use crate::locale::tr;
 use chrono::{DateTime, Local};
 use gpui::prelude::*;
 use gpui::{
-    actions, anchored, deferred, div, list, px, AnyElement, AnyView, App, ClipboardItem, Context,
-    DismissEvent, Entity, FocusHandle, Focusable, KeyBinding, MouseButton, Pixels, Point,
-    Subscription, Window,
+    actions, anchored, deferred, div, list, px, Animation, AnimationExt, AnyElement, AnyView, App,
+    ClipboardItem, Context, DismissEvent, Entity, FocusHandle, Focusable, KeyBinding, MouseButton,
+    Pixels, Point, Subscription, Window,
 };
+use gpui_component::scroll::ScrollableElement;
 use gpui_component::{
     button::{Button, ButtonVariants},
     input::{Enter, Input, InputState},
@@ -276,7 +279,132 @@ impl Workspace {
                     .cloned()
                     .map(|text| notice(text, colors.danger)),
             )
+            .child(self.outgoing_panel(cx))
             .child(self.composer(cx))
+    }
+
+    /// Show unacknowledged messages above the composer. The outbox is sized
+    /// to its contents: a scrollable with only `max_h` expands to that maximum
+    /// even for a single row, creating a large empty area in the chat.
+    fn outgoing_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = Theme::global(cx).colors;
+        let channel_id = self.channel.as_ref().map(|channel| channel.id.clone());
+        let entries = channel_id.as_deref()
+            .and_then(|id| self.outbox.get(id))
+            .cloned()
+            .unwrap_or_default();
+        let count = entries.len();
+        if count == 0 {
+            return div().into_any_element();
+        }
+
+        let panel = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .children(entries.into_iter().map(|entry| {
+                let retry_channel = channel_id.clone().unwrap_or_default();
+                let drop_channel = retry_channel.clone();
+                let retry_nonce = entry.nonce.clone();
+                let drop_nonce = entry.nonce.clone();
+                let is_sending = entry.sending;
+                let status = if is_sending {
+                    tr("Отправляется…", "Sending…").to_string()
+                } else {
+                    entry.error.clone().unwrap_or_else(||
+                        tr("Не удалось отправить", "Could not send").to_string())
+                };
+                let description = if entry.content.is_empty() {
+                    tr("Сообщение с Embed", "Message with embeds").to_string()
+                } else {
+                    entry.content.clone()
+                };
+                let row = div()
+                    .id(gpui::SharedString::from(format!("outgoing-{}", entry.nonce)))
+                    .w_full()
+                    .flex_shrink_0()
+                    // Match the text column of an ordinary chat message.
+                    .pl(px(56.0))
+                    .pr_4()
+                    .py_2()
+                    // Sending messages are borderless; keep the error indicator for failures.
+                    .when(!is_sending, |row| {
+                        row.border_t_1()
+                            .border_color(colors.border)
+                            .border_l_2()
+                            .border_color(colors.danger)
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().truncate().child(description))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(if is_sending {
+                                        colors.muted_foreground
+                                    } else {
+                                        colors.danger
+                                    })
+                                    .child(status),
+                            ),
+                    )
+                    .when(!is_sending, |row| {
+                        row.child(
+                            Button::new(gpui::SharedString::from(format!("retry-{}", retry_nonce)))
+                                .ghost()
+                                .compact()
+                                .label(tr("Повторить", "Retry"))
+                                .disabled(!self.live)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.retry_outgoing(&retry_channel, &retry_nonce, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(gpui::SharedString::from(format!("discard-{}", drop_nonce)))
+                                .ghost()
+                                .compact()
+                                .label(tr("Удалить", "Discard"))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.discard_outgoing(&drop_channel, &drop_nonce, cx);
+                                })),
+                        )
+                    });
+
+                if is_sending {
+                    // A smooth 2.6-second breathe cycle (1.0 -> 0.48 -> 1.0).
+                    // The stable nonce keeps the animation phase across renders,
+                    // and the animation disappears as soon as sending ends.
+                    row.with_animation(
+                        gpui::SharedString::from(format!("sending-pulse-{}", entry.nonce)),
+                        Animation::new(Duration::from_millis(2600)).repeat(),
+                        |row, progress| {
+                            let wave = (std::f32::consts::TAU * progress).cos();
+                            row.opacity(0.74 + 0.26 * wave)
+                        },
+                    )
+                    .into_any_element()
+                } else {
+                    row.into_any_element()
+                }
+            }));
+
+        // A normal one-to-three-message outbox takes only its natural height.
+        // Allow scrolling only once there are enough entries to justify a cap.
+        if count > 3 {
+            panel.h(px(168.0)).overflow_y_scrollbar().into_any_element()
+        } else {
+            panel.into_any_element()
+        }
     }
 
     pub(super) fn chat_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -325,7 +453,24 @@ impl Workspace {
                     }
                 }),
             )
+            .relative()
             .child(timeline)
+            .when(self.looking_at_history || self.new_messages_away > 0, |history| {
+                let label = if self.looking_at_history {
+                    tr("К последним сообщениям", "Back to latest messages").to_owned()
+                } else {
+                    crate::locale::localized_format!(
+                        "Новые сообщения · {}", "New messages · {}", self.new_messages_away
+                    )
+                };
+                history.child(
+                    div().absolute().bottom_3().left_4().right_4()
+                        .flex().justify_center()
+                        .child(Button::new("jump-to-latest").primary().label(label)
+                            .disabled(self.jump_pending)
+                            .on_click(cx.listener(|view, _, _, cx| view.return_to_latest(cx))))
+                )
+            })
     }
 
     pub(super) fn composer_input(&self) -> &Entity<InputState> {
@@ -386,6 +531,28 @@ impl Workspace {
                                 })),
                         ),
                 )
+            })
+            .when(!editing, |composer| {
+                if let Some(reply_id) = self.reply_target() {
+                    let description = self.message(reply_id)
+                        .map(|target| {
+                            let author = author_name(self, target);
+                            let preview: String = target.content.chars().take(85).collect();
+                            format!("{author}: {preview}")
+                        })
+                        .unwrap_or_else(|| format!("#{}", reply_id));
+                    composer.child(
+                        div().flex().items_center().gap_2().px_2().py_1()
+                            .border_l_2().border_color(colors.primary)
+                            .child(div().flex_1().min_w(px(0.0)).truncate().text_sm()
+                                .child(format!("{} · {description}", tr("Ответ", "Reply"))))
+                            .child(Button::new("cancel-reply").ghost().compact()
+                                .label(tr("Отмена", "Cancel"))
+                                .on_click(cx.listener(|view, _, _, cx| view.cancel_reply(cx)))),
+                    )
+                } else {
+                    composer
+                }
             })
             .when(!editing, |composer| composer.child(self.embed_draft_strip(cx)))
             .child(
@@ -518,6 +685,10 @@ impl Workspace {
                 ))
                 .when(own && has_embeds && can_write && can_embed, |menu| menu.item(item(tr("Изменить Embed", "Edit embeds"), Self::edit_message_embeds)))
                 .item(item(
+                    tr("Ответить", "Reply"),
+                    Self::start_reply_to_message,
+                ).disabled(!can_write))
+                .item(item(
                     tr("Профиль автора", "Author profile"),
                     Self::show_message_author,
                 ))
@@ -642,6 +813,12 @@ impl Workspace {
             .with_priority(1)
             .into_any_element(),
         )
+    }
+
+    fn start_reply_to_message(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.message(id).is_some() && self.live {
+            self.reply_to_message(id, window, cx);
+        }
     }
 
     fn show_message_author(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -820,14 +997,29 @@ fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &A
                 .zip(time)
                 .is_some_and(|(previous, current)| previous.date_naive() == current.date_naive())
     });
+    let last_read = workspace.channel.as_ref()
+        .and_then(|channel| channel.last_read_message_id.as_deref())
+        .and_then(|id| id.parse::<u64>().ok()).unwrap_or(0);
+    let is_first_unread = message.id > last_read &&
+        (previous.is_some_and(|previous| previous.id <= last_read)
+            || (index == 0 && workspace.before.is_none()));
     let name = author_name(workspace, message);
     let selectable = !message.content.is_empty();
+    let replied_to = message.reply_to_id.as_deref().and_then(|value| value.parse::<u64>().ok());
+    let reply_preview = replied_to.map(|target_id| {
+        workspace.message(target_id).map(|target| {
+            let author = author_name(workspace, target);
+            let snippet: String = target.content.chars().take(100).collect();
+            format!("{author}: {snippet}")
+        }).unwrap_or_else(|| format!("#{}", target_id))
+    });
     let (text, text_layout) = selection::message_text(view, message, cx);
     let drag_view = view.downgrade();
     let id = message.id;
     let author_id = message.author_id.clone();
     let menu_view = view.downgrade();
     let row_view = menu_view.clone();
+    let jump_view = menu_view.clone();
     let profile_view = menu_view.clone();
     let active = workspace.editing.as_ref().is_some_and(|edit| edit.id == id);
     let timestamp = time.map(|time| {
@@ -839,7 +1031,7 @@ fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &A
         time.format(format).to_string()
     });
 
-    div()
+    let row = div()
         .id(("message", id))
         .group("message-row")
         .relative()
@@ -925,6 +1117,18 @@ fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &A
                             })),
                     )
                 })
+                .when_some(replied_to.zip(reply_preview), |body, (target_id, description)| {
+                    body.child(
+                        Button::new(("message-reply", id)).ghost().compact().justify_start()
+                            .tooltip(tr("Перейти к сообщению", "Jump to original message"))
+                            .child(div().min_w(px(0.0)).truncate().text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(format!("↪ {description}")))
+                            .on_click(move |_, _, cx| {
+                                let _ = jump_view.update(cx, |view, cx| view.jump_to_message(target_id, cx));
+                            }),
+                    )
+                })
                 .when(selectable, |body| body.child(text))
                 .when(message.kind != "text", |body| {
                     body.child(div().text_sm().text_color(colors.muted_foreground).child(
@@ -971,6 +1175,18 @@ fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &A
                         }),
                 ),
         )
+        ;
+    // GPUI ListState sizes each item from its root element. Ensure the root
+    // takes the whole chat width, not the intrinsic width of the message text.
+    div().flex().flex_col().w_full().min_w(px(0.0))
+        .when(is_first_unread, |wrapper| wrapper.child(
+            div().flex().items_center().gap_2().px_4().pt_2().pb_1()
+                .text_xs().text_color(colors.danger)
+                .child(div().flex_1().border_t_1().border_color(colors.danger))
+                .child(tr("НЕПРОЧИТАННЫЕ", "UNREAD"))
+                .child(div().flex_1().border_t_1().border_color(colors.danger))
+        ))
+        .child(row)
         .into_any_element()
 }
 

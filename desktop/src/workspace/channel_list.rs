@@ -120,7 +120,12 @@ impl Workspace {
             .child(
                 navigation(
                     format!("channel-{}", channel.id),
-                    channel_title(channel),
+                    div().flex().items_center().justify_between().gap_2()
+                        .child(channel_title(channel).flex_1().min_w(px(0.0)))
+                        .when(channel.unread_count > 0, |label| label.child(
+                            div().px_2().rounded_full().bg(accent).text_color(Theme::global(cx).colors.background)
+                                .text_xs().child(channel.unread_count.min(999).to_string())
+                        )),
                     selected,
                     cx,
                 )

@@ -45,6 +45,19 @@ pub(super) struct Home {
 }
 
 impl Home {
+    pub(super) fn mark_dm_read(&mut self, channel_id: &str, up_to: u64) {
+        for dm in &mut self.dms {
+            if dm.id == channel_id {
+                let current = dm.last_read_message_id.as_deref()
+                    .and_then(|id| id.parse::<u64>().ok()).unwrap_or(0);
+                if up_to > current {
+                    dm.last_read_message_id = Some(up_to.to_string());
+                    dm.unread_count = 0;
+                }
+            }
+        }
+    }
+
     pub(super) fn update_friend_presence(&mut self, user_id: &str, status: &str) {
         for friend in &mut self.friends {
             if friend.user_id == user_id {
@@ -531,7 +544,12 @@ impl Workspace {
                                 ),
                                 cx,
                             ))
-                            .child(div().truncate().child(channel.name));
+                            .child(div().flex_1().min_w(px(0.0)).truncate().child(channel.name))
+                            .when(dm.unread_count > 0, |label| label.child(
+                                div().flex_shrink_0().px_2().rounded_full()
+                                    .bg(colors.list_active_border).text_color(colors.background)
+                                    .text_xs().child(dm.unread_count.min(999).to_string())
+                            ));
                         navigation(format!("dm-{}", dm.id), label, selected, cx).on_click(
                             cx.listener(move |view, _, window, cx| {
                                 view.select_dm(dm.clone(), window, cx)

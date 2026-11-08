@@ -8,12 +8,16 @@ pub struct Message {
     pub channel_id: String,
     pub author_id: String,
     pub author_avatar_url: Option<String>,
+    #[serde(default)]
+    pub client_nonce: Option<String>,
     pub content: String,
     #[serde(default)]
     pub embeds: Vec<crate::Embed>,
     pub kind: String,
     pub ts: Option<u64>,
     pub edited_at: Option<u64>,
+    #[serde(default)]
+    pub reply_to_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -134,11 +138,13 @@ mod tests {
             channel_id: "channel".into(),
             author_id: "author".into(),
             author_avatar_url: None,
+            client_nonce: None,
             content: content.into(),
             embeds: vec![],
             kind: "text".into(),
             ts: None,
             edited_at: None,
+            reply_to_id: None,
         }
     }
 
@@ -193,6 +199,14 @@ mod tests {
         assert_eq!(timeline.items()[0].id, 8);
         assert_eq!(timeline.items()[0].content, "new");
         assert_eq!(timeline.items()[1].id, 9);
+    }
+
+    #[test]
+    fn server_message_carries_nonce_for_outbox_reconciliation() {
+        let message: Message = serde_json::from_str(
+            r#"{"id":"10","channelId":"c1","authorId":"u1","content":"sent","kind":"text","clientNonce":"p_nonce123"}"#,
+        ).unwrap();
+        assert_eq!(message.client_nonce.as_deref(), Some("p_nonce123"));
     }
 
     #[test]

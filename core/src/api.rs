@@ -177,6 +177,23 @@ pub enum RelationshipType {
     Unknown,
 }
 
+// PostgreSQL COUNT(*) is int8, which node-postgres serializes as a string.
+// Other API implementations may send a JSON integer instead.
+fn deserialize_unread_count<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    match raw {
+        serde_json::Value::Number(value) => value.as_u64().ok_or_else(|| {
+            serde::de::Error::custom("invalid unread count")
+        }),
+        serde_json::Value::String(value) => value.parse::<u64>().map_err(serde::de::Error::custom),
+        serde_json::Value::Null => Ok(0),
+        _ => Err(serde::de::Error::custom("invalid unread count")),
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectMessage {
@@ -191,6 +208,10 @@ pub struct DirectMessage {
     pub recipient_username: Option<String>,
     pub recipient_display_name: Option<String>,
     pub recipient_avatar_url: Option<String>,
+    #[serde(default)]
+    pub last_read_message_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_unread_count")]
+    pub unread_count: u64,
 }
 
 #[derive(Clone, Deserialize)]
@@ -229,6 +250,8 @@ impl DirectMessage {
             category_id: None,
             position: 0,
             is_private: false,
+            last_read_message_id: self.last_read_message_id.clone(),
+            unread_count: self.unread_count,
         }
     }
 }
@@ -286,6 +309,10 @@ pub struct Channel {
     pub is_private: bool,
     #[serde(default)]
     pub can_create_embeds: bool,
+    #[serde(default)]
+    pub last_read_message_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_unread_count")]
+    pub unread_count: u64,
 }
 
 #[derive(Clone, Deserialize)]
@@ -1207,15 +1234,44 @@ impl Api {
         response(request).await
     }
 
-    pub async fn send(&self, session: &Session, channel_id: &str, content: &str, embeds: &[crate::Embed]) -> Result<()> {
-        let _: serde_json::Value = response(
+    /// Returns the acknowledged message (and its client nonce), including when
+    /// this request replays an already-committed send after a lost HTTP response.
+    pub async fn send(
+        &self, session: &Session, channel_id: &str, content: &str,
+        embeds: &[crate::Embed], reply_to: Option<u64>, client_nonce: &str,
+    ) -> Result<crate::Message> {
+        #[derive(Deserialize)]
+        struct Ack { item: crate::Message }
+        let ack: Ack = response(
             self.client
                 .post(append(&self.base, &["channels", channel_id, "messages"]))
                 .bearer_auth(self.access_token(session).await?)
-                .json(&json!({ "content": content, "embeds": embeds })),
-        )
-        .await?;
+                .json(&json!({
+                    "content": content, "embeds": embeds,
+                    "replyToId": reply_to.map(|id| id.to_string()),
+                    "clientNonce": client_nonce,
+                })),
+        ).await?;
+        Ok(ack.item)
+    }
+
+    /// Mark exactly the newest message the user has actually seen, never "latest".
+    pub async fn mark_read(&self, session: &Session, channel_id: &str, message_id: u64) -> Result<()> {
+        let _: serde_json::Value = response(
+            self.client
+                .put(append(&self.base, &["channels", channel_id, "read"]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&json!({ "messageId": message_id.to_string() })),
+        ).await?;
         Ok(())
+    }
+
+    /// Load a page ending at the referenced message (for jump-to-original).
+    pub async fn history_through(&self, session: &Session, channel_id: &str, message_id: u64) -> Result<History> {
+        response(
+            self.get(session, &["channels", channel_id, "messages"]).await?
+                .query(&[("limit", PAGE_SIZE.to_string()), ("beforeId", message_id.saturating_add(1).to_string())]),
+        ).await
     }
 
     pub async fn edit_message(&self, session: &Session, id: u64, content: &str) -> Result<()> {
