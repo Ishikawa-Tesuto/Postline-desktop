@@ -11,7 +11,7 @@ use postline_core::Channel;
 
 use super::{
     panels::{PanelLayout, RAIL_WIDTH},
-    AuthMode, ServerAction, Workspace,
+    smooth_scroll::VerticalRegion, AuthMode, ServerAction, Workspace,
 };
 use crate::{
     appearance::{Panel, PRODUCT_NAME},
@@ -844,7 +844,9 @@ impl Workspace {
             );
         }
 
-        rail
+        div().relative().flex().flex_col().w(px(RAIL_WIDTH)).h_full().flex_shrink_0()
+            .child(rail.flex_1().track_scroll(&self.rail_wheel.handle))
+            .child(self.vertical_wheel_mask(VerticalRegion::ServerRail, cx))
     }
 
     fn invite_feedback(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -905,6 +907,7 @@ impl Workspace {
                 channels.child(self.layout_drop_end("categories-end".into(), None, true, cx));
         }
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -912,7 +915,9 @@ impl Workspace {
             .min_h(px(0.0))
             .bg(crate::appearance::themes::surface(crate::appearance::themes::Surface::Panel,cx))
             .children(header)
-            .child(channels)
+            .child(div().relative().flex().flex_col().flex_1().min_h(px(0.0))
+                .child(channels.track_scroll(&self.channels_wheel.handle))
+                .child(self.vertical_wheel_mask(VerticalRegion::Channels, cx)))
     }
 }
 

@@ -275,7 +275,14 @@ impl Workspace {
                     .cached(div().flex_1().min_h(px(0.0)).w_full().style().clone())
                     .into_any_element()
             } else {
-                self.chat_history(cx).into_any_element()
+                // Keep the virtualized history in its own GPUI entity so a
+                // wheel animation never rebuilds the complete Workspace.
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .child(AnyView::from(self.history_surface.clone()))
+                    .into_any_element()
             })
             .children(
                 self.notice
@@ -458,6 +465,10 @@ impl Workspace {
                 }),
             )
             .relative()
+            // Let GPUI's virtualized ListState handle the wheel directly.
+            // Its scrollbar range is initially estimated from measured rows;
+            // intercepting the first wheel ticks using that range consumed
+            // input or jumped when more items became measured.
             .child(timeline)
             .when(self.looking_at_history || self.new_messages_away > 0, |history| {
                 let label = if self.looking_at_history {

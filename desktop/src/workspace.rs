@@ -19,6 +19,7 @@ mod render;
 mod security;
 mod search;
 mod selection;
+mod smooth_scroll;
 mod theme_workshop;
 mod server_settings;
 
@@ -172,6 +173,11 @@ pub struct Workspace {
     panel_drag: Option<panels::PanelDrag>,
     timeline: Timeline,
     list: ListState,
+    // Independent scroll positions/momentum for each visible vertical surface.
+    dm_wheel: smooth_scroll::VerticalWheel,
+    friends_wheel: smooth_scroll::VerticalWheel,
+    rail_wheel: smooth_scroll::VerticalWheel,
+    channels_wheel: smooth_scroll::VerticalWheel,
     history_at_bottom: bool,
     new_messages_away: usize,
     looking_at_history: bool,
@@ -259,7 +265,7 @@ impl Workspace {
                 }
             },
         ).detach();
-        let list = ListState::new(0, ListAlignment::Bottom, px(850.0));
+        let list = ListState::new(0, ListAlignment::Bottom, px(480.0));
         let scroll_view = workspace.downgrade();
         list.set_scroll_handler(move |event: &ListScrollEvent, _, cx| {
             let _ = scroll_view.update(cx, |view, cx| {
@@ -385,6 +391,10 @@ impl Workspace {
             panel_drag: None,
             timeline: Timeline::default(),
             list,
+            dm_wheel: smooth_scroll::VerticalWheel::default(),
+            friends_wheel: smooth_scroll::VerticalWheel::default(),
+            rail_wheel: smooth_scroll::VerticalWheel::default(),
+            channels_wheel: smooth_scroll::VerticalWheel::default(),
             history_at_bottom: true,
             new_messages_away: 0,
             looking_at_history: false,

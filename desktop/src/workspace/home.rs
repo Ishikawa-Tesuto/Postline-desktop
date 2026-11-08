@@ -20,6 +20,7 @@ use serde_json::json;
 
 use super::{
     motion,
+    smooth_scroll::VerticalRegion,
     panels::PanelLayout,
     render::{icon_button, navigation, notice},
     Workspace,
@@ -912,8 +913,10 @@ impl Workspace {
             .children(self.home.load_error.as_ref().map(|error| {
                 div().text_xs().text_color(colors.danger).child(error.clone())
             }))
-            .child(div().id("dm-list").flex().flex_col().flex_1()
-                .min_h(px(0.0)).overflow_y_scroll().gap_1().pt_2()
+            .child(div().relative().flex().flex_col().flex_1().min_h(px(0.0))
+                .child(div().id("dm-list").flex().flex_col().flex_1()
+                .min_h(px(0.0)).overflow_y_scroll()
+                .track_scroll(&self.dm_wheel.handle).gap_1().pt_2()
                 .border_t_1().border_color(colors.border)
                 .children(dms.iter().cloned().map(|dm| {
                     let channel = dm.channel();
@@ -1074,6 +1077,7 @@ impl Workspace {
                             tr("Переписок пока нет", "No conversations here")
                         } else { tr("Ничего не найдено", "No results") }))
                 }))
+                .child(self.vertical_wheel_mask(VerticalRegion::Conversations, cx)))
             .when(self.home.folder_menu_open, |sidebar| {
                 sidebar.child(self.dm_folder_menu(width, cx))
             })
@@ -1331,6 +1335,7 @@ impl Workspace {
                 .flex_1()
                 .min_h(px(0.0))
                 .overflow_y_scroll()
+                .track_scroll(&self.friends_wheel.handle)
                 .gap_3()
                 .p_4()
                 .children(
@@ -1443,7 +1448,9 @@ impl Workspace {
             .flex()
             .flex_col()
             .child(tabs)
-            .child(content)
+            .child(div().relative().flex().flex_col().flex_1().min_h(px(0.0))
+                .child(content)
+                .child(self.vertical_wheel_mask(VerticalRegion::Friends, cx)))
             .into_any_element()
     }
 
