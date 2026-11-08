@@ -199,6 +199,12 @@ where
 pub struct DirectMessage {
     pub id: String,
     #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    #[serde(default)]
     pub is_group: bool,
     pub owner_id: Option<String>,
     pub name: Option<String>,
@@ -212,6 +218,30 @@ pub struct DirectMessage {
     pub last_read_message_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_unread_count")]
     pub unread_count: u64,
+    // Preview is supplied by /me/dms. Older servers may omit these fields.
+    #[serde(default)]
+    pub last_message_content: Option<String>,
+    #[serde(default)]
+    pub last_message_author_id: Option<String>,
+    #[serde(default)]
+    pub last_message_kind: Option<String>,
+    #[serde(default)]
+    pub last_message_at: Option<i64>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DmFolder {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DmPreferences {
+    pub pinned: bool,
+    pub archived: bool,
+    pub folder_id: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -738,6 +768,47 @@ impl Api {
     pub async fn direct_messages(&self, session: &Session) -> Result<Vec<DirectMessage>> {
         let data: Items<DirectMessage> = response(self.get(session, &["me", "dms"]).await?).await?;
         Ok(data.items)
+    }
+
+    pub async fn dm_folders(&self, session: &Session) -> Result<Vec<DmFolder>> {
+        let data: Items<DmFolder> = response(self.get(session, &["me", "dm-folders"]).await?).await?;
+        Ok(data.items)
+    }
+
+    pub async fn create_dm_folder(&self, session: &Session, name: &str) -> Result<DmFolder> {
+        let data: Item<DmFolder> = response(
+            self.client.post(append(&self.base, &["me", "dm-folders"]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&json!({"name": name})),
+        ).await?;
+        Ok(data.item)
+    }
+
+    pub async fn rename_dm_folder(&self, session: &Session, id: &str, name: &str) -> Result<DmFolder> {
+        let data: Item<DmFolder> = response(
+            self.client.patch(append(&self.base, &["me", "dm-folders", id]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&json!({"name": name})),
+        ).await?;
+        Ok(data.item)
+    }
+
+    pub async fn delete_dm_folder(&self, session: &Session, id: &str) -> Result<()> {
+        let _: serde_json::Value = response(
+            self.client.delete(append(&self.base, &["me", "dm-folders", id]))
+                .bearer_auth(self.access_token(session).await?),
+        ).await?;
+        Ok(())
+    }
+
+    pub async fn update_dm_preferences(&self, session: &Session, channel_id: &str,
+        patch: serde_json::Value) -> Result<DmPreferences> {
+        let reply: Item<DmPreferences> = response(
+            self.client.patch(append(&self.base, &["me", "dms", channel_id, "preferences"]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&patch),
+        ).await?;
+        Ok(reply.item)
     }
 
     pub async fn request_friend(
@@ -1398,5 +1469,14 @@ impl Api {
             .bearer_auth(self.access_token(session).await?)
             .json(&json!({"scope":scope,"targetId":target_id,"changes":changes}))).await?;
         Ok(reply.notifications)
+    }
+}
+
+impl Api {
+    pub async fn inbox(&self, session: &Session, mentions: bool, before: Option<&str>) -> Result<crate::InboxPage> {
+        let mut request = self.get(session, &["me", "inbox"]).await?
+            .query(&[("filter", if mentions { "mentions" } else { "unread" }), ("limit", "30")]);
+        if let Some(before) = before { request = request.query(&[("beforeId", before)]); }
+        response(request).await
     }
 }

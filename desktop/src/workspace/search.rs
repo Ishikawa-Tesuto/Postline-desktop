@@ -180,6 +180,13 @@ impl Workspace {
 
     // Quick search lives in the top bar; the full filter form remains available on demand.
     pub(super) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.quick_open {
+            // A second click on the same search button closes its popup.
+            self.search.quick_open = false;
+            cx.notify();
+            return;
+        }
+        self.dismiss_inbox_now(window, cx);
         if self.session.is_none() { return; }
         self.search.quick_open = true;
         let was_advanced = self.search.advanced_mode;
@@ -410,10 +417,10 @@ impl Workspace {
         // Match the search input edge in the 42px top bar. Keep the popup out of
         // normal layout so opening it never resizes the workspace or the chat.
         div()
-            .id("postline-quick-search")
+            .id("postline-quick-search").debug_selector(|| "postline-quick-search".into())
             .absolute()
             .top(px(43.0))
-            .right(px(if self.has_member_panel() { 46.0 } else { 12.0 }))
+            .right(px(12.0))
             .w(px(325.0))
             .max_w(gpui::relative(0.90))
             .max_h(px(510.0))
@@ -426,7 +433,13 @@ impl Workspace {
             .border_color(colors.border)
             .rounded(Theme::global(cx).radius)
             .shadow_lg()
-            .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+            .on_mouse_down_out(cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
+                if view.popover_triggers.quick_search.lock().ok()
+                    .and_then(|bounds| *bounds)
+                    .is_some_and(|bounds| bounds.contains(&event.position))
+                {
+                    return;
+                }
                 view.search.quick_open = false;
                 cx.notify();
             }))

@@ -83,8 +83,15 @@ pub(crate) fn presence_style(size: Pixels, cx: &App) -> PresenceStyle {
         border: theme.colors.background,
         offline_symbol: theme.colors.sidebar,
     };
-    cx.global::<ThemeOverrides>()
-        .resolve(theme.theme_name().as_ref(), size, base)
+    let mut style=cx.global::<ThemeOverrides>().resolve(theme.theme_name().as_ref(),size,base);
+    let document=cx.global::<super::themes::ThemeLibrary>().effective_ref();
+    if !document.paper_style(){
+        let p=document.palette(theme.mode.is_dark());
+        style.radius=px(document.geometry.presence_radius as f32).min(size/2.);
+        style.online=p.color("online");style.idle=p.color("idle");style.dnd=p.color("dnd");style.offline=p.color("offline");
+        style.border=p.color("background");style.offline_symbol=p.color("panel");
+    }
+    style
 }
 
 fn parse_color(value: &str) -> Option<Hsla> {

@@ -765,6 +765,7 @@ impl Workspace {
                                 |image| {
                                     img(image)
                                         .size_full()
+                                        .rounded(super::people::portrait_radius(px(72.), cx))
                                         .object_fit(ObjectFit::Cover)
                                         .into_any_element()
                                 },
@@ -898,13 +899,16 @@ impl Workspace {
                             .absolute()
                             .inset_0()
                             .size_full()
+                            .rounded(Theme::global(cx).radius)
                             .object_fit(ObjectFit::Cover),
                     )
-                    .child(div().absolute().inset_0().bg(linear_gradient(
-                        180.0,
-                        linear_color_stop(rgba(0x100b13bb), 0.30),
-                        linear_color_stop(rgba(0x100b1300), 0.88),
-                    )))
+                    .child(div().absolute().inset_0()
+                        .rounded(Theme::global(cx).radius)
+                        .bg(linear_gradient(
+                            180.0,
+                            linear_color_stop(rgba(0x100b13bb), 0.30),
+                            linear_color_stop(rgba(0x100b1300), 0.88),
+                        )))
             })
             .child(
                 div()

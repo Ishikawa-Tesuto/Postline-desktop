@@ -85,7 +85,8 @@ pub(super) fn portrait_radius(size: Pixels, cx: &App) -> Pixels {
 }
 
 pub(super) fn rounded_portraits(cx: &App) -> bool {
-    Theme::global(cx).radius > px(0.)
+    let document=cx.global::<crate::appearance::themes::ThemeLibrary>().effective_ref();
+    if document.paper_style(){Theme::global(cx).radius>px(0.)}else{document.geometry.round_avatars}
 }
 
 pub(super) fn portrait(name: &str, size: Pixels, image: Option<Arc<RenderImage>>, cx: &App) -> Div {
@@ -98,6 +99,7 @@ pub(super) fn portrait(name: &str, size: Pixels, image: Option<Arc<RenderImage>>
         .items_center()
         .justify_center()
         .rounded(radius)
+        .overflow_hidden()
         .bg(colors.accent)
         .text_color(colors.accent_foreground)
         .text_sm()

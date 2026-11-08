@@ -237,6 +237,8 @@ fn text_frame(
 #[derive(Debug)]
 pub enum PresenceEvent {
     Connected,
+    InboxUpdate,
+    ReadState { channel_id: String, last_read_id: u64 },
     Update { user_id: String, status: String },
     Preference(String),
     Notification(Box<crate::MessageNotification>),
@@ -322,7 +324,13 @@ async fn watch_presence_once(
                 match frame {
                     Some(Ok(Frame::Text(text))) => {
                         if let Ok(message) = serde_json::from_str::<Value>(&text) {
-                            if message["t"] == "MESSAGE_NOTIFICATION" {
+                            if message["t"] == "INBOX_UPDATE" {
+                                let _ = updates.try_send(PresenceEvent::InboxUpdate);
+                            } else if message["t"] == "READ_STATE_UPDATE" {
+                                if let (Some(channel_id), Some(last_read_id)) = (message["d"]["channelId"].as_str(), message["d"]["lastReadMessageId"].as_str().and_then(|id| id.parse::<u64>().ok())) {
+                                    if updates.send(PresenceEvent::ReadState { channel_id: channel_id.to_owned(), last_read_id }).await.is_err() { return Ok(()); }
+                                }
+                            } else if message["t"] == "MESSAGE_NOTIFICATION" {
                                 if let Ok(event) = serde_json::from_value(message["d"].clone()) {
                                     if updates.send(PresenceEvent::Notification(Box::new(event))).await.is_err() { return Ok(()); }
                                 }

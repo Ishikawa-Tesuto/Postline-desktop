@@ -56,11 +56,11 @@ pub(super) struct EditingMessage {
     input: Entity<InputState>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum MenuKind {
-    Message,
+    Message(u64),
     Server,
-    ChannelList,
+    ChannelList(String),
 }
 
 pub(super) struct ContextMenu {
@@ -75,6 +75,9 @@ pub(super) struct ContextMenu {
 impl ContextMenu {
     pub(super) fn is_server(&self) -> bool {
         self.kind == MenuKind::Server
+    }
+    pub(super) fn is_channel_list(&self, id: &str) -> bool {
+        matches!(&self.kind, MenuKind::ChannelList(current) if current.as_str() == id)
     }
     pub(super) fn closing(&self) -> bool {
         self.motion.closing()
@@ -102,6 +105,7 @@ impl Workspace {
         let keys = &event.keystroke;
         let modifiers = keys.modifiers;
         if self.channel.is_none()
+            || self.inbox.visible()
             || self.modal.is_some()
             || self
                 .context_menu
@@ -631,6 +635,12 @@ impl Workspace {
         if self.modal.is_some() {
             return;
         }
+        if self.context_menu.as_ref().is_some_and(|menu| {
+            menu.kind == MenuKind::Message(id)
+        }) {
+            self.close_context_menu(window, cx);
+            return;
+        }
         let Some(message) = self.message(id) else {
             return;
         };
@@ -707,7 +717,7 @@ impl Workspace {
                 })
         });
 
-        self.show_context_menu(MenuKind::Message, popup, position, window, cx);
+        self.show_context_menu(MenuKind::Message(id), popup, position, window, cx);
     }
 
     pub(super) fn show_context_menu(

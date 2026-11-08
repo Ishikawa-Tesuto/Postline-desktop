@@ -645,7 +645,7 @@ fn escaped(s: &str) -> String {
         .replace('"', "&quot;")
         .replace('\n', "<br>")
 }
-fn rich_html(value: &str) -> String {
+pub(super) fn rich_html(value: &str) -> String {
     let mut options = markdown::Options::gfm();
     // Images use the bounded, asynchronous image cache, rather than inline HTML loaders.
     options.parse.constructs.label_start_image = false;

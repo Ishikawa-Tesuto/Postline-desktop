@@ -50,7 +50,7 @@ impl Workspace {
         if self
             .profile_popover
             .as_ref()
-            .is_some_and(|menu| menu.roles == roles && !menu.motion.closing())
+            .is_some_and(|menu| menu.roles == roles)
         {
             self.close_profile_popover(window, cx);
             return;

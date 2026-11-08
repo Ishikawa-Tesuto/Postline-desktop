@@ -477,6 +477,8 @@ impl Workspace {
         self.capture_composer_draft(cx);
         self.flush_drafts();
         self.account_revision += 1;
+        self.dismiss_inbox_now(window, cx);
+        self.inbox = super::inbox::Inbox::default();
         self.notifications = super::notifications::Notifications::default();
         self.drafts.clear();
         self.outbox.clear();
@@ -508,6 +510,7 @@ impl Workspace {
         if let Some(watch) = self.presence_watch.take() { watch.abort(); }
         self.presence_activity = None;
         self.presence_menu_open = false;
+        self.account_mini_open = false;
         self.presence_pending = false;
         self.presence_mode = "online".into();
         self.session = None;
@@ -515,9 +518,11 @@ impl Workspace {
         self.embed_editor = None;
         self.security = SecurityState::default();
         self.account_avatar = None;
+        self.account_mini_details = None;
+        self.account_mini_banner = None;
+        self.account_mini_loading = false;
         self.image_cache = super::people::new_cache();
         self.profile_cards.clear();
-        self.member_panel = None;
         self.panel_drag = None;
         self.servers.clear();
         self.server_icons.clear();

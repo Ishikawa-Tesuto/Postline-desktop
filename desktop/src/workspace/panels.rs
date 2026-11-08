@@ -11,7 +11,6 @@ const HANDLE_WIDTH: f32 = 7.0;
 pub(super) struct PanelLayout {
     pub(super) left: f32,
     pub(super) right: f32,
-    pub(super) friends: f32,
     left_limit: f32,
     right_limit: f32,
     friends_limit: f32,
@@ -43,11 +42,9 @@ impl PanelLayout {
             0.0
         };
         let friends_limit = (available - left - right - HANDLE_WIDTH).max(0.0);
-        let friends = Panel::Friends.clamp(widths.get(Panel::Friends), friends_limit);
         Self {
             left,
             right,
-            friends,
             left_limit,
             right_limit,
             friends_limit,
@@ -67,13 +64,14 @@ pub(super) struct PanelDrag {
     panel: Panel,
     start_x: Pixels,
     start_width: f32,
+    direction: f32,
     limit: f32,
     width: f32,
 }
 
 impl Workspace {
     pub(super) fn panel_widths(&self, cx: &Context<Self>) -> PanelWidths {
-        let mut widths = cx.global::<AppearancePreferences>().options.panels;
+        let mut widths = crate::appearance::themes::ThemeLibrary::layout(cx).widths;
         if let Some(drag) = &self.panel_drag {
             widths.set(drag.panel, drag.width);
         }
@@ -121,6 +119,7 @@ impl Workspace {
                         panel,
                         start_x: event.position.x,
                         start_width: width,
+                        direction: if crate::appearance::themes::ThemeLibrary::layout(cx).positions.side(panel)==crate::appearance::themes::Side::Left {1.} else {-1.},
                         limit,
                         width,
                     });
@@ -144,12 +143,7 @@ impl Workspace {
                     return;
                 }
                 if let Some(drag) = &mut view.panel_drag {
-                    let direction = if drag.panel == Panel::Members {
-                        -1.0
-                    } else {
-                        1.0
-                    };
-                    let delta = f32::from(event.position.x - drag.start_x) * direction;
+                    let delta = f32::from(event.position.x - drag.start_x) * drag.direction;
                     let width = drag
                         .panel
                         .clamp(drag.start_width + delta, drag.limit)

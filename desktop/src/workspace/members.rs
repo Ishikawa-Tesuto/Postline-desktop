@@ -108,7 +108,7 @@ impl Workspace {
             .flex_shrink_0()
             .w(px(width))
             .min_h(px(0.0))
-            .bg(colors.sidebar)
+            .bg(crate::appearance::themes::surface(crate::appearance::themes::Surface::Panel,cx))
             .p_2()
             .gap_1()
             .child(

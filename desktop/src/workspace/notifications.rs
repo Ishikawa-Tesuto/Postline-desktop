@@ -174,17 +174,6 @@ impl Workspace {
         });
         self.open_notification_settings(target, window, cx);
     }
-    pub(super) fn show_current_notification_settings(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let target = self
-            .channel
-            .as_ref()
-            .map(|c| Target::channel(c.id.clone(), c.name.clone(), self.server.is_none()));
-        self.open_notification_settings(target, window, cx);
-    }
     pub(super) fn receive_notification(
         &mut self,
         event: MessageNotification,

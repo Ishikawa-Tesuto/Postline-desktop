@@ -7,6 +7,7 @@ mod controls;
 mod drafts;
 mod embeds;
 mod home;
+mod inbox;
 mod members;
 mod notifications;
 pub(crate) mod modals;
@@ -18,6 +19,7 @@ mod render;
 mod security;
 mod search;
 mod selection;
+mod theme_workshop;
 mod server_settings;
 
 use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
@@ -81,9 +83,21 @@ enum AuthMode {
     VerifyEmail,
 }
 
+/// Actual paint bounds of buttons that toggle independent popovers.
+/// Using these instead of hard-coded screen coordinates prevents an outside-
+/// click dismiss handler from closing a menu just before its button reopens it.
+#[derive(Default)]
+struct PopoverTriggerRects {
+    account: Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
+    presence: Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
+    quick_search: Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
+}
+
 pub struct Workspace {
     base_surface: Entity<render::WorkspaceSurface>,
     history_surface: Entity<render::WorkspaceSurface>,
+    inbox_surface: Entity<render::WorkspaceSurface>,
+    inbox_content_surface: Entity<render::WorkspaceSurface>,
     modal_surface: Entity<render::WorkspaceSurface>,
     modal_content_surface: Entity<render::WorkspaceSurface>,
     menu_surface: Entity<render::WorkspaceSurface>,
@@ -100,6 +114,8 @@ pub struct Workspace {
     drafts: HashMap<String, drafts::DraftEntry>,
     outbox: HashMap<String, Vec<drafts::Outgoing>>,
     notifications: notifications::Notifications,
+    inbox: inbox::Inbox,
+    theme_workshop: theme_workshop::Workshop,
     draft_revision: u64,
     draft_writer: Arc<drafts::DraftWriter>,
     embed_drafts: HashMap<String, Vec<postline_core::Embed>>,
@@ -130,6 +146,9 @@ pub struct Workspace {
     restore_pending: bool,
     restore_retry: bool,
     account_avatar: Option<Arc<RenderImage>>,
+    account_mini_details: Option<postline_core::Profile>,
+    account_mini_banner: Option<Arc<RenderImage>>,
+    account_mini_loading: bool,
     image_cache: Arc<std::sync::Mutex<people::ImageCache>>,
     profile_cards: HashMap<String, Entity<modals::ProfileCard>>,
     profile_editor: Option<profiles::ProfileEditor>,
@@ -150,7 +169,6 @@ pub struct Workspace {
     author_colors: HashMap<String, gpui::Hsla>,
     server_members: Option<Result<Vec<Member>, String>>,
     members_loading: bool,
-    member_panel: Option<bool>,
     panel_drag: Option<panels::PanelDrag>,
     timeline: Timeline,
     list: ListState,
@@ -171,6 +189,8 @@ pub struct Workspace {
     last_ui_activity: Instant,
     presence_mode: String,
     presence_menu_open: bool,
+    account_mini_open: bool,
+    popover_triggers: PopoverTriggerRects,
     presence_pending: bool,
     login_pending: bool,
     channels_pending: bool,
@@ -229,6 +249,7 @@ impl Workspace {
                     }
                     gpui_component::input::InputEvent::Focus => {
                         if view.session.is_some() && view.modal.is_none() {
+                            view.hide_inbox_for_search(cx);
                             view.search.quick_open = true;
                             view.search.advanced_mode = false;
                             cx.notify();
@@ -268,6 +289,11 @@ impl Workspace {
                 cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
                 render::WorkspaceSurface::History(workspace.downgrade())
             }),
+            inbox_surface: cx.new(|_| render::WorkspaceSurface::Inbox(workspace.downgrade())),
+            inbox_content_surface: cx.new(|cx| {
+                cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+                render::WorkspaceSurface::InboxContent(workspace.downgrade())
+            }),
             modal_surface: cx.new(|_| render::WorkspaceSurface::Modal(workspace.downgrade())),
             modal_content_surface: cx.new(|cx| {
                 // Rebuild modal content only when Workspace state changes.
@@ -301,6 +327,8 @@ impl Workspace {
             drafts: HashMap::new(),
             outbox: HashMap::new(),
             notifications: notifications::Notifications::default(),
+            inbox: inbox::Inbox::default(),
+            theme_workshop: theme_workshop::Workshop::default(),
             draft_revision: 0,
             draft_writer: Arc::new(drafts::DraftWriter::default()),
             embed_drafts: HashMap::new(),
@@ -331,6 +359,9 @@ impl Workspace {
             restore_pending: false,
             restore_retry: false,
             account_avatar: None,
+            account_mini_details: None,
+            account_mini_banner: None,
+            account_mini_loading: false,
             image_cache: people::new_cache(),
             profile_cards: HashMap::new(),
             profile_editor: None,
@@ -351,7 +382,6 @@ impl Workspace {
             author_colors: HashMap::new(),
             server_members: None,
             members_loading: false,
-            member_panel: None,
             panel_drag: None,
             timeline: Timeline::default(),
             list,
@@ -372,6 +402,8 @@ impl Workspace {
             last_ui_activity: Instant::now(),
             presence_mode: "online".into(),
             presence_menu_open: false,
+            account_mini_open: false,
+            popover_triggers: PopoverTriggerRects::default(),
             presence_pending: false,
             login_pending: false,
             channels_pending: false,
@@ -447,7 +479,10 @@ impl Workspace {
                             // pushes the current account settings after every READY.
                             view.notifications.loaded = false;
                             view.notifications.revision += 1;
+                            view.load_inbox(false, cx);
                         }
+                        PresenceEvent::InboxUpdate => view.invalidate_inbox(cx),
+                        PresenceEvent::ReadState { channel_id, last_read_id } => view.apply_inbox_read(&channel_id, last_read_id, cx),
                         PresenceEvent::Update { user_id: ref target, status: ref next } => {
                             if target != &user_id {
                                 view.home.update_friend_presence(target, next);
@@ -483,6 +518,7 @@ impl Workspace {
         let Some(session) = self.session.clone() else { return; };
         if self.presence_pending { return; }
         self.presence_menu_open = false;
+        self.account_mini_open = false;
         self.presence_pending = true;
         let revision = self.account_revision;
         let api = self.api.clone();
@@ -868,9 +904,13 @@ impl Workspace {
                 }
             }
             GatewayEvent::Delta(delta) => {
+                self.invalidate_inbox(cx);
                 if let Some(replay) = &mut self.history_replay { replay.push(delta.clone()); }
                 if let Delta::Create(message) = &delta {
                     self.reconcile_outbox_message(message, cx);
+                    if self.server.is_none() {
+                        self.home.note_dm_message(message, false);
+                    }
                 }
                 if matches!(delta, Delta::Create(_)) && !self.history_at_bottom {
                     self.new_messages_away = self.new_messages_away.saturating_add(1);

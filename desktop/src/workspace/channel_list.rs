@@ -10,7 +10,7 @@ use postline_core::{Category, Channel};
 use super::{
     channel_layout::LayoutAction,
     chat::MenuKind,
-    render::{channel_title, icon_button, navigation},
+    render::{channel_title, icon_button},
     Workspace,
 };
 use crate::server_icons::{ADD, SETTINGS};
@@ -66,7 +66,10 @@ impl Workspace {
         let group = SharedString::from(format!("channel-row-{}", item.id));
         let manage = self.can_manage_channels();
         let settings = self.can_change_channel_access();
-        let accent = Theme::global(cx).colors.list_active_border;
+        let theme = Theme::global(cx);
+        let accent = theme.colors.list_active_border;
+        let colors = theme.colors;
+        let radius = theme.radius;
         let select = channel.clone();
         let edit = channel.clone();
         let menu_channel = channel.clone();
@@ -75,19 +78,26 @@ impl Workspace {
         div()
             .id(group.clone())
             .group(group.clone())
+            .w_full()
             .flex()
             .items_center()
+            .rounded(radius)
+            .cursor_pointer()
+            .border_l_1()
+            .border_color(if selected { accent } else { gpui::transparent_black() })
+            .hover(move |row| row.bg(colors.list_hover))
+            .when(selected, |row| row.bg(colors.list_active))
             .when(manage, |row| {
-                row.border_t_1()
-                    .border_color(gpui::transparent_black())
-                    .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                row.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
                     .drag_over::<LayoutItem>({
                         let id = target.id.clone();
                         move |style, drag, _, _| {
                             if drag.category || drag.id == id {
                                 style
                             } else {
-                                style.border_color(accent)
+                                // Show the drop marker only while dragging.
+                                // A permanent top border leaks into selected rows.
+                                style.border_t_1().border_color(accent)
                             }
                         }
                     })
@@ -117,19 +127,19 @@ impl Workspace {
                 }),
             )
             .child(
-                navigation(
-                    format!("channel-{}", channel.id),
-                    div().flex().items_center().justify_between().gap_2()
-                        .child(channel_title(channel).flex_1().min_w(px(0.0)))
-                        .when(channel.unread_count > 0, |label| label.child(
-                            div().px_2().rounded_full().bg(accent).text_color(Theme::global(cx).colors.background)
-                                .text_xs().child(channel.unread_count.min(999).to_string())
-                        )),
-                    selected,
-                    cx,
-                )
+                div()
+                .id(SharedString::from(format!("channel-{}", channel.id)))
                 .flex_1()
                 .min_w(px(0.0))
+                .px_2()
+                .py_1()
+                .text_sm()
+                .child(div().flex().items_center().justify_between().gap_2()
+                    .child(channel_title(channel).flex_1().min_w(px(0.0)))
+                    .when(channel.unread_count > 0, |label| label.child(
+                        div().px_2().rounded_full().bg(accent).text_color(colors.background)
+                            .text_xs().child(channel.unread_count.min(999).to_string())
+                    )))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.select_channel(select.clone(), window, cx);
                 })),
@@ -348,6 +358,12 @@ impl Workspace {
         if self.modal.is_some() {
             return;
         }
+        if self.context_menu.as_ref().is_some_and(|menu| {
+            menu.is_channel_list(&item.id)
+        }) {
+            self.close_context_menu(window, cx);
+            return;
+        }
         let manage = self.can_manage_channels();
         let weak = cx.weak_entity();
         let make = |label: SharedString, action: ListAction| {
@@ -469,6 +485,6 @@ impl Workspace {
                 menu
             }
         });
-        self.show_context_menu(MenuKind::ChannelList, popup, position, window, cx);
+        self.show_context_menu(MenuKind::ChannelList(item.id.clone()), popup, position, window, cx);
     }
 }

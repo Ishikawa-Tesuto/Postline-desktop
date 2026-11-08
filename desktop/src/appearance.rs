@@ -1,3 +1,6 @@
+pub(crate) mod themes;
+mod color;
+pub(crate) use color::Hsv;
 mod presence;
 pub(crate) use presence::{presence_style, ThemeOverrides};
 
@@ -11,6 +14,7 @@ use std::{
 };
 
 use gpui::{App, Global, Window};
+use serde::{Serialize, Deserialize};
 use gpui_component::{Theme, ThemeConfig, ThemeMode};
 
 pub const PRODUCT_NAME: &str = "Postline";
@@ -65,6 +69,7 @@ pub(crate) struct ClientOptions {
     pub(crate) animate_modals: bool,
     pub(crate) enter_sends: bool,
     pub(crate) panels: PanelWidths,
+    pub(crate) positions: themes::PanelPositions,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,7 +81,7 @@ pub(crate) enum Panel {
 }
 
 impl Panel {
-    const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 4] = [
         Self::Channels,
         Self::Conversations,
         Self::Friends,
@@ -100,7 +105,7 @@ impl Panel {
         }
     }
 
-    fn max_width(self) -> f32 {
+    pub(crate) fn max_width(self) -> f32 {
         if self == Self::Friends {
             1100.0
         } else {
@@ -114,7 +119,7 @@ impl Panel {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PanelWidths([u16; 4]);
 
 impl Default for PanelWidths {
@@ -140,6 +145,7 @@ impl Default for ClientOptions {
             animate_modals: true,
             enter_sends: true,
             panels: PanelWidths::default(),
+            positions: themes::PanelPositions::default(),
         }
     }
 }
@@ -156,6 +162,14 @@ impl ClientOptions {
                     let Some((key, value)) = line.split_once('=') else {
                         continue;
                     };
+                    match (key,value) {
+                        ("navigation_side","right")=>{options.positions.navigation=themes::Side::Right;continue;},
+                        ("members_side","left")=>{options.positions.members=themes::Side::Left;continue;},
+                        ("friends_side","right")=>{options.positions.friends=themes::Side::Right;continue;},
+                        ("members_visible","true")=>{options.positions.members_visible=Some(true);continue;},
+                        ("members_visible","false")=>{options.positions.members_visible=Some(false);continue;},
+                        _=>{},
+                    }
                     let Some(panel) = Panel::ALL.into_iter().find(|panel| panel.key() == key)
                     else {
                         continue;
@@ -207,6 +221,10 @@ fn save_preferences(path: &Path, choice: ThemeChoice, options: ClientOptions) ->
     for panel in Panel::ALL {
         writeln!(pending, "{}={}", panel.key(), options.panels.get(panel))?;
     }
+    writeln!(pending, "navigation_side={}", if options.positions.navigation==themes::Side::Left {"left"}else{"right"})?;
+    writeln!(pending, "members_side={}", if options.positions.members==themes::Side::Left {"left"}else{"right"})?;
+    writeln!(pending, "friends_side={}", if options.positions.friends==themes::Side::Left {"left"}else{"right"})?;
+    writeln!(pending, "members_visible={}", options.positions.members_visible.map(|visible|visible.to_string()).unwrap_or_else(||"auto".into()))?;
     pending
         .persist(path)
         .map(|_| ())
@@ -214,11 +232,11 @@ fn save_preferences(path: &Path, choice: ThemeChoice, options: ClientOptions) ->
 }
 
 pub(crate) fn apply_window_theme(window: &mut Window, cx: &mut App) {
-    let mode = match cx.global::<AppearancePreferences>().choice {
+    let mode = cx.try_global::<themes::ThemeLibrary>().and_then(|library|library.preview_mode).unwrap_or_else(|| match cx.global::<AppearancePreferences>().choice {
         ThemeChoice::System => window.appearance().into(),
         ThemeChoice::Light => ThemeMode::Light,
         ThemeChoice::Dark => ThemeMode::Dark,
-    };
+    });
     Theme::change(mode, Some(window), cx);
 }
 
@@ -283,6 +301,7 @@ pub fn install_paper_a3(cx: &mut App) {
         path,
         save_error: false,
     });
+    themes::ThemeLibrary::install(cx);
 }
 
 fn paper_variant(base: &ThemeConfig, palette: PaperPalette) -> ThemeConfig {
@@ -345,6 +364,10 @@ mod tests {
             ..Default::default()
         };
         options.panels.set(Panel::Friends, 750.0);
+        options.positions.navigation=super::themes::Side::Right;
+        options.positions.members=super::themes::Side::Left;
+        options.positions.friends=super::themes::Side::Right;
+        options.positions.members_visible=Some(false);
         save_preferences(&path, ThemeChoice::Dark, options).unwrap();
         let saved = fs::read_to_string(path).unwrap();
         let mut lines = saved.lines();

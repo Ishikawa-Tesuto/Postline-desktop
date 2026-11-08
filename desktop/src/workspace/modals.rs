@@ -39,6 +39,7 @@ actions!(
 
 pub(crate) fn init(cx: &mut App) {
     super::profiles::init(cx);
+    super::inbox::init(cx);
     cx.bind_keys([
         KeyBinding::new("escape", DismissModal, Some(MODAL_CONTEXT)),
         KeyBinding::new("enter", ConfirmModal, Some(MODAL_CONTEXT)),
@@ -59,6 +60,7 @@ pub(super) enum ModalContent {
     ServerAction,
     Search,
     EmbedEditor,
+    ThemeWorkshop,
     ServerSettings(ServerSettings),
     Layout(LayoutDialog),
     DeleteMessage(u64),
@@ -142,6 +144,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(self.modal.as_ref().map(|modal|&modal.content),Some(ModalContent::ThemeWorkshop)) && !matches!(&content,ModalContent::ThemeWorkshop) {
+            crate::appearance::themes::ThemeLibrary::end_preview(window,cx);
+        }
+        self.dismiss_inbox_now(window, cx);
         self.close_context_menu(window, cx);
         self.search.quick_open = false;
         self.profile_popover = None;
@@ -231,6 +237,9 @@ impl Workspace {
 
     pub(super) fn dismiss_modal_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(modal) = self.modal.take() {
+            if matches!(&modal.content,ModalContent::ThemeWorkshop) {
+                crate::appearance::themes::ThemeLibrary::end_preview(window,cx);
+            }
             self.discard_artwork_editor(window);
             self.profile_popover = None;
             self.profile_editor = None;
@@ -295,6 +304,7 @@ impl Workspace {
             return Some(self.artwork_body(editor, window, cx).into_any_element());
         }
         let body = match &modal.content {
+            ModalContent::ThemeWorkshop => self.theme_workshop_body(window,cx).into_any_element(),
             ModalContent::EmbedEditor => self
                 .embed_editor_body(window.viewport_size().width >= px(760.0), cx)
                 .into_any_element(),
@@ -332,7 +342,8 @@ impl Workspace {
                 ModalContent::ServerSettings(_)
                 | ModalContent::Search
                 | ModalContent::Settings(_)
-                | ModalContent::EmbedEditor => true,
+                | ModalContent::EmbedEditor
+                | ModalContent::ThemeWorkshop => true,
                 _ => false,
             };
         // Dimensions stay constant throughout the animation. Resizing the rem
@@ -341,6 +352,7 @@ impl Workspace {
             (tr("Редактор изображения", "Image editor"), 500.0, 510.0)
         } else {
             match &modal.content {
+                ModalContent::ThemeWorkshop => (tr("Мастерская тем", "Theme workshop"), 1040.0, 730.0),
                 ModalContent::EmbedEditor => ("Embed", 940.0, 680.0),
                 ModalContent::Search => (tr("Расширенный поиск", "Advanced search"), 940.0, 690.0),
                 ModalContent::ServerAction => {
@@ -687,6 +699,7 @@ impl Workspace {
                         }))
                     },
                 ))
+                .child(controls_workshop_entry(self,cx))
                 .child(settings_section(
                     tr("Тема клиента", "App theme"),
                     colors.muted_foreground,
@@ -787,7 +800,7 @@ impl Workspace {
                                 Button::new("account-profile")
                                     .label(tr("Открыть профиль", "Open profile"))
                                     .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.show_profile(user_id.clone(), window, cx);
+                                        view.show_global_profile(user_id.clone(), window, cx);
                                     })),
                             )
                             .child(
@@ -843,6 +856,8 @@ impl Workspace {
                     .w(px(super::profiles::PROFILE_WIDTH))
                     .max_w_full()
                     .min_w(px(0.))
+                    .rounded(Theme::global(cx).radius)
+                    .overflow_hidden()
                     .bg(colors.sidebar)
                     .pb_4()
                     .child(div().relative().child(card.clone()).when(
@@ -997,6 +1012,25 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_profile_scoped(user_id, false, window, cx);
+    }
+
+    pub(super) fn show_global_profile(
+        &mut self,
+        user_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_profile_scoped(user_id, true, window, cx);
+    }
+
+    fn show_profile_scoped(
+        &mut self,
+        user_id: String,
+        force_global: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.server_action_pending
             || self.delete_pending
             || self.server_settings_pending()
@@ -1039,6 +1073,7 @@ impl Workspace {
         let server = self
             .server
             .as_ref()
+            .filter(|_| !force_global)
             .map(|server| (server.id.clone(), server.name.clone()));
         self.open_modal(
             ModalContent::Profile {
@@ -1051,7 +1086,7 @@ impl Workspace {
             cx,
         );
 
-        if self.server.is_some() {
+        if !force_global && self.server.is_some() {
             self.select_profile_scope(true, cx);
         }
         let api = self.api.clone();
@@ -1210,7 +1245,7 @@ impl Render for ProfileCard {
             Some(image) => img(image.clone())
                 .size_full()
                 .rounded(if super::people::rounded_portraits(cx) {
-                    px(44.)
+                    px(48.)
                 } else {
                     px(0.)
                 })
@@ -1239,10 +1274,14 @@ impl Render for ProfileCard {
                     .child(
                         div()
                             .h(px(super::profiles::PROFILE_BANNER_HEIGHT))
+                            .rounded(Theme::global(cx).radius)
                             .overflow_hidden()
                             .bg(accent)
                             .children(self.banner.iter().map(|image| {
-                                img(image.clone()).size_full().object_fit(ObjectFit::Cover)
+                                img(image.clone())
+                                    .size_full()
+                                    .rounded(Theme::global(cx).radius)
+                                    .object_fit(ObjectFit::Cover)
                             })),
                     )
                     .child(
@@ -1362,4 +1401,12 @@ impl IntoElement for ModalScene {
         // No per-frame rem resizing, text relayout or changing hit-box sizes.
         self.layer.child(self.scrim.opacity(self.progress)).child(self.panel)
     }
+}
+
+fn controls_workshop_entry(_view:&Workspace,cx:&Context<Workspace>)->impl IntoElement {
+    let name=cx.global::<crate::appearance::themes::ThemeLibrary>().active().name;
+    div().flex().flex_col().gap_2()
+        .child(div().text_sm().child(format!("{}: {name}",tr("Оформление","Theme"))))
+        .child(super::controls::labelled_action("open-theme-workshop",tr("Мастерская тем","Theme workshop"))
+            .on_click(cx.listener(|view,_,window,cx|view.show_theme_workshop(window,cx))))
 }
