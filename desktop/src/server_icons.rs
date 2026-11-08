@@ -57,6 +57,7 @@ pub(crate) const ADD: &str = "rail/add.svg";
 pub(crate) const JOIN: &str = "rail/join.svg";
 pub(crate) const COPY: &str = "rail/copy.svg";
 pub(crate) const SETTINGS: &str = "rail/settings.svg";
+pub(crate) const BELL: &str = "rail/bell.svg";
 pub(crate) const MAIL: &str = "rail/mail.svg";
 pub(crate) const PEOPLE: &str = "rail/people.svg";
 pub(crate) const HISTORY: &str = "rail/history.svg";
@@ -91,6 +92,7 @@ impl AssetSource for RailAssets {
             JOIN => include_bytes!("rail/join.svg").as_slice(),
             COPY => include_bytes!("rail/copy.svg").as_slice(),
             SETTINGS => include_bytes!("rail/settings.svg").as_slice(),
+            BELL => include_bytes!("rail/bell.svg").as_slice(),
             MAIL => include_bytes!("rail/mail.svg").as_slice(),
             PEOPLE => include_bytes!("rail/people.svg").as_slice(),
             HISTORY => include_bytes!("rail/history.svg").as_slice(),
@@ -112,6 +114,7 @@ impl AssetSource for RailAssets {
             JOIN,
             COPY,
             SETTINGS,
+            BELL,
             MAIL,
             PEOPLE,
             HISTORY,

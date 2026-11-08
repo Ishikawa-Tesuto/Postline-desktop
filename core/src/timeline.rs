@@ -83,6 +83,21 @@ impl Timeline {
         self.items = items;
     }
 
+    /// HTTP snapshots may have been taken before events already received over
+    /// the gateway. Replay those events without rolling a newer snapshot edit back.
+    pub fn replace_and_replay(&mut self, items: Vec<Message>, replay: Vec<Delta>) {
+        self.replace(items);
+        for event in replay {
+            if let Delta::Update(update) = &event {
+                if self.items.binary_search_by_key(&update.id, |message| message.id).ok()
+                    .is_some_and(|index| self.items[index].edited_at > update.edited_at) {
+                    continue;
+                }
+            }
+            self.apply(event);
+        }
+    }
+
     pub fn prepend(
         &mut self,
         mut items: Vec<Message>,
@@ -146,6 +161,38 @@ mod tests {
             edited_at: None,
             reply_to_id: None,
         }
+    }
+
+    #[test]
+    fn replacing_http_history_replays_intervening_creates_edits_and_deletes() {
+        let mut timeline = Timeline::default();
+        let mut edited = message(1, "fresh edit"); edited.edited_at = Some(20);
+        timeline.replace_and_replay(vec![message(1, "stale"), message(2, "deleted")], vec![
+            Delta::Update(edited),
+            Delta::Create(message(3, "new message")),
+            Delta::Delete(RemovedMessage { id: 2, channel_id: "channel".into() }),
+        ]);
+        assert_eq!(timeline.items().iter().map(|m| m.id).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(timeline.items()[0].content, "fresh edit");
+    }
+
+    #[test]
+    fn replay_keeps_wire_order_and_does_not_restore_a_deleted_reply_target() {
+        let mut timeline = Timeline::default();
+        timeline.replace_and_replay(vec![], vec![
+            Delta::Create(message(7, "created")), Delta::Update(message(7, "edited")),
+            Delta::Delete(RemovedMessage { id: 7, channel_id: "channel".into() }),
+        ]);
+        assert!(timeline.items().is_empty());
+    }
+
+    #[test]
+    fn snapshot_with_a_newer_edit_is_not_rolled_back_by_an_older_buffered_event() {
+        let mut current = message(1, "newest"); current.edited_at = Some(30);
+        let mut older = message(1, "older"); older.edited_at = Some(20);
+        let mut timeline = Timeline::default();
+        timeline.replace_and_replay(vec![current], vec![Delta::Update(older)]);
+        assert_eq!(timeline.items()[0].content, "newest");
     }
 
     #[test]

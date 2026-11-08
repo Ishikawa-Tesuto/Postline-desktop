@@ -115,9 +115,16 @@ impl Workspace {
                 view.channels_pending = false;
                 match result {
                     Ok(Ok((channels, categories))) => {
+                        if view.search_jump_target.as_ref().is_some_and(|(id, _)|
+                            !channels.iter().any(|channel| channel.id == *id)) {
+                            view.search_jump_target = None;
+                            view.notice = Some(tr("Канал больше недоступен.",
+                                "Channel is no longer available.").into());
+                        }
                         let current = view.channel.as_ref().map(|channel| channel.id.as_str());
                         let chosen = preferred
                             .as_deref()
+                            .or_else(|| view.search_jump_target.as_ref().map(|(id, _)| id.as_str()))
                             .and_then(|id| channels.iter().find(|channel| channel.id == id))
                             .or_else(|| {
                                 current

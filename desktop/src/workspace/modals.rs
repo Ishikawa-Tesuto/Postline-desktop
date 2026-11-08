@@ -57,6 +57,7 @@ pub(super) struct OpenModal {
 
 pub(super) enum ModalContent {
     ServerAction,
+    Search,
     EmbedEditor,
     ServerSettings(ServerSettings),
     Layout(LayoutDialog),
@@ -74,17 +75,19 @@ pub(super) enum ModalContent {
 pub(super) enum SettingsTab {
     Appearance,
     Chat,
+    Notifications,
     Account,
     Security,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 4] = [Self::Appearance, Self::Chat, Self::Account, Self::Security];
+    const ALL: [Self; 5] = [Self::Appearance, Self::Chat, Self::Notifications, Self::Account, Self::Security];
 
     fn label(self) -> &'static str {
         match self {
             Self::Appearance => tr("Оформление", "Appearance"),
             Self::Chat => tr("Чат", "Chat"),
+            Self::Notifications => tr("Уведомления", "Notifications"),
             Self::Account => tr("Аккаунт", "Account"),
             Self::Security => tr("Безопасность", "Security"),
         }
@@ -140,6 +143,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.close_context_menu(window, cx);
+        self.search.quick_open = false;
         self.profile_popover = None;
         self.profile_editor = None;
         self.embed_editor = None;
@@ -297,6 +301,7 @@ impl Workspace {
             ModalContent::ServerAction => {
                 self.server_action_body(cx).into_any_element()
             }
+            ModalContent::Search => self.search_body(cx).into_any_element(),
             ModalContent::Layout(dialog) => {
                 self.layout_editor_body(dialog, cx).into_any_element()
             }
@@ -325,6 +330,7 @@ impl Workspace {
             && match &modal.content {
                 ModalContent::Layout(dialog) => dialog.channel_settings(),
                 ModalContent::ServerSettings(_)
+                | ModalContent::Search
                 | ModalContent::Settings(_)
                 | ModalContent::EmbedEditor => true,
                 _ => false,
@@ -336,6 +342,7 @@ impl Workspace {
         } else {
             match &modal.content {
                 ModalContent::EmbedEditor => ("Embed", 940.0, 680.0),
+                ModalContent::Search => (tr("Расширенный поиск", "Advanced search"), 940.0, 690.0),
                 ModalContent::ServerAction => {
                     let action = self.server_action?;
                     (action.title(), 420.0, 245.0)
@@ -627,6 +634,10 @@ impl Workspace {
                         }) = &mut view.modal
                         {
                             *selected = tab;
+                            if tab == SettingsTab::Notifications {
+                                view.notifications.selected = None;
+                                if !view.notifications.loaded { view.load_notifications(cx); }
+                            }
                             if tab == SettingsTab::Security {
                                 view.load_security_sessions(true, window, cx);
                             }
@@ -732,6 +743,7 @@ impl Workspace {
                         tr("Ctrl+Enter — отправить", "Ctrl+Enter to send")
                     },
                 )),
+            SettingsTab::Notifications => content.child(self.notifications_body(cx)),
             SettingsTab::Security => content.child(self.security_body(cx)),
             SettingsTab::Account => {
                 let Some(session) = &self.session else {

@@ -1,6 +1,6 @@
 //! Local, per-account composer drafts. Keep them off the UI thread while typing.
 //! No auth tokens or account secrets are stored in this file.
-use std::{collections::HashMap, fs, io::Write, path::PathBuf, time::{Duration, SystemTime, UNIX_EPOCH}, sync::atomic::{AtomicU64, Ordering}};
+use std::{collections::HashMap, fs, io::Write, path::PathBuf, time::{Duration, SystemTime, UNIX_EPOCH}, sync::{Mutex, atomic::{AtomicU64, Ordering}}};
 use crate::locale::tr;
 use gpui::{Context, Focusable, Window};
 use postline_core::Embed;
@@ -53,7 +53,7 @@ struct DraftFile {
 }
 
 fn draft_path(user_id: &str) -> Option<PathBuf> {
-    if !user_id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
+    if user_id.is_empty() || !user_id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
         return None;
     }
     Some(dirs::data_local_dir()?.join("postline").join("drafts").join(format!("{user_id}.json")))
@@ -66,15 +66,49 @@ fn read_file(user_id: &str) -> DraftFile {
         .unwrap_or_default()
 }
 
-pub(super) fn write_file(user_id: &str, drafts: HashMap<String, DraftEntry>, embeds: HashMap<String, Vec<Embed>>, outbox: HashMap<String, Vec<Outgoing>>) -> std::io::Result<()> {
-    let path = draft_path(user_id).ok_or_else(|| std::io::Error::other("invalid draft path"))?;
-    let folder = path.parent().ok_or_else(|| std::io::Error::other("invalid draft folder"))?;
-    fs::create_dir_all(folder)?;
-    let mut temp = tempfile::NamedTempFile::new_in(folder)?;
-    serde_json::to_writer(&mut temp, &DraftFile { drafts, embeds, outbox }).map_err(std::io::Error::other)?;
-    temp.flush()?;
-    temp.persist(&path).map_err(|err| err.error)?;
-    Ok(())
+/// Tickets are issued while capturing state on the UI thread. Workers may run in
+/// any order; the mutex serializes commits and the revision rejects stale ones.
+#[derive(Default)]
+pub(super) struct DraftWriter {
+    next_revision: AtomicU64,
+    committed: Mutex<HashMap<PathBuf, u64>>,
+}
+
+pub(super) struct DraftWrite {
+    path: PathBuf,
+    revision: u64,
+    file: DraftFile,
+}
+
+impl DraftWriter {
+    fn ticket(&self, path: PathBuf, file: DraftFile) -> DraftWrite {
+        DraftWrite { path, file, revision: self.next_revision.fetch_add(1, Ordering::Relaxed) + 1 }
+    }
+
+    pub(super) fn snapshot(&self, user_id: &str, drafts: HashMap<String, DraftEntry>,
+        embeds: HashMap<String, Vec<Embed>>, outbox: HashMap<String, Vec<Outgoing>>) -> std::io::Result<DraftWrite> {
+        let path = draft_path(user_id).ok_or_else(|| std::io::Error::other("invalid draft path"))?;
+        Ok(self.ticket(path, DraftFile { drafts, embeds, outbox }))
+    }
+
+    pub(super) fn commit(&self, request: DraftWrite) -> std::io::Result<()> {
+        let mut committed = self.committed.lock().map_err(|_| std::io::Error::other("draft writer lock poisoned"))?;
+        if committed.get(&request.path).is_some_and(|revision| *revision >= request.revision) {
+            // A newer complete snapshot already contains (or acknowledges) this send.
+            return Ok(());
+        }
+        let folder = request.path.parent().ok_or_else(|| std::io::Error::other("invalid draft folder"))?;
+        fs::create_dir_all(folder)?;
+        let mut temp = tempfile::NamedTempFile::new_in(folder)?;
+        serde_json::to_writer(&mut temp, &request.file).map_err(std::io::Error::other)?;
+        temp.flush()?;
+        temp.as_file().sync_all()?;
+        temp.persist(&request.path).map_err(|err| err.error)?;
+        committed.insert(request.path.clone(), request.revision);
+        #[cfg(unix)]
+        fs::File::open(folder)?.sync_all()?;
+        Ok(())
+    }
 }
 
 impl Workspace {
@@ -142,17 +176,19 @@ impl Workspace {
         let revision = self.draft_revision;
         let account_revision = self.account_revision;
         let user_id = session.user.id.clone();
+        let writer = self.draft_writer.clone();
         let runtime = self.runtime.clone();
         let timeout = cx.background_executor().timer(Duration::from_millis(650));
         cx.spawn(async move |view, cx| {
             timeout.await;
             let snapshot = view.update(cx, |view, _| {
                 if view.account_revision != account_revision || view.draft_revision != revision { return None; }
-                Some((view.drafts.clone(), view.embed_drafts.clone(), view.outbox.clone()))
+                Some(writer.snapshot(&user_id, view.drafts.clone(), view.embed_drafts.clone(), view.outbox.clone()))
             }).ok().flatten();
-            if let Some((drafts, embeds, outbox)) = snapshot {
+            if let Some(snapshot) = snapshot {
                 let _ = runtime.spawn_blocking(move || {
-                    if let Err(error) = write_file(&user_id, drafts, embeds, outbox) {
+                    let result = snapshot.and_then(|request| writer.commit(request));
+                    if let Err(error) = result {
                         eprintln!("[Postline] Could not save message drafts: {error}");
                     }
                 }).await;
@@ -162,7 +198,9 @@ impl Workspace {
 
     pub(super) fn flush_drafts(&self) {
         if let Some(session) = self.session.as_ref() {
-            if let Err(error) = write_file(&session.user.id, self.drafts.clone(), self.embed_drafts.clone(), self.outbox.clone()) {
+            let result = self.draft_writer.snapshot(&session.user.id, self.drafts.clone(), self.embed_drafts.clone(), self.outbox.clone())
+                .and_then(|request| self.draft_writer.commit(request));
+            if let Err(error) = result {
                 eprintln!("[Postline] Could not save message drafts: {error}");
             }
         }
@@ -172,6 +210,52 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn draft_file(text: &str, pending: bool) -> DraftFile {
+        DraftFile {
+            drafts: HashMap::from([("channel".into(), DraftEntry { text: text.into(), reply_to: Some(42) })]),
+            embeds: HashMap::new(),
+            outbox: if pending { HashMap::from([("channel".into(), vec![Outgoing { nonce: "persisted_nonce".into(), content: "sent payload".into(), ..Default::default() }])]) } else { HashMap::new() },
+        }
+    }
+
+    #[test]
+    fn delayed_autosave_cannot_erase_a_newer_persisted_send() {
+        let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("drafts.json");
+        let writer = std::sync::Arc::new(DraftWriter::default());
+        let older = writer.ticket(path.clone(), draft_file("old", false));
+        let newer = writer.ticket(path.clone(), draft_file("new", true));
+        let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let worker = { let writer = writer.clone(); let release = release.clone();
+            std::thread::spawn(move || { release.wait(); writer.commit(older).unwrap(); }) };
+        writer.commit(newer).unwrap(); release.wait(); worker.join().unwrap();
+        let restored: DraftFile = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(restored.drafts["channel"].text, "new");
+        assert_eq!(restored.outbox["channel"][0].nonce, "persisted_nonce");
+    }
+
+    #[test]
+    fn delayed_send_snapshot_cannot_resurrect_an_acknowledged_message() {
+        let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("drafts.json");
+        let writer = DraftWriter::default();
+        let pending = writer.ticket(path.clone(), draft_file("", true));
+        let confirmed = writer.ticket(path.clone(), draft_file("next draft", false));
+        writer.commit(confirmed).unwrap(); writer.commit(pending).unwrap();
+        let restored: DraftFile = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert!(restored.outbox.is_empty()); assert_eq!(restored.drafts["channel"].text, "next draft");
+    }
+
+    #[test]
+    fn commit_revisions_are_isolated_between_accounts() {
+        let dir = tempfile::tempdir().unwrap(); let first = dir.path().join("first.json"); let second = dir.path().join("second.json");
+        let writer = DraftWriter::default();
+        let a = writer.ticket(first.clone(), draft_file("first account", true));
+        let b = writer.ticket(second.clone(), draft_file("second account", false));
+        writer.commit(b).unwrap(); writer.commit(a).unwrap();
+        let first: DraftFile = serde_json::from_slice(&fs::read(first).unwrap()).unwrap();
+        let second: DraftFile = serde_json::from_slice(&fs::read(second).unwrap()).unwrap();
+        assert_eq!(first.drafts["channel"].text, "first account"); assert_eq!(second.drafts["channel"].text, "second account");
+    }
 
     #[test]
     fn every_send_gets_a_distinct_nonce() {

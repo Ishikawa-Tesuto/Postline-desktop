@@ -37,6 +37,9 @@ impl Render for Workspace {
             .when(self.presence_menu_open, |root| {
                 root.child(self.presence_menu(cx))
             })
+            .when(self.search.quick_open && self.session.is_some() && self.modal.is_none(), |root| {
+                root.child(self.quick_search_layer(cx))
+            })
             .when(self.panel_drag.is_some(), |root| {
                 root.child(self.panel_drag_layer(cx))
             })
@@ -284,6 +287,9 @@ impl Workspace {
             show_members,
         );
         let colors = Theme::global(cx).colors;
+        let advanced_search_open = self.modal.as_ref().is_some_and(|modal| {
+            matches!(&modal.content, super::modals::ModalContent::Search)
+        });
         div()
             .flex()
             .flex_col()
@@ -315,6 +321,25 @@ impl Workspace {
                             .child(PRODUCT_NAME),
                     )
                     .child(div().flex_1())
+                    .child(div().w(px(250.0)).min_w(px(120.0))
+                        .flex().items_center().gap_1()
+                        .when(!advanced_search_open, |bar| {
+                            bar.child(div().flex_1().min_w(px(0.0))
+                                .child(Input::new(&self.search.query)))
+                        })
+                        .when(advanced_search_open, |bar| {
+                            bar.child(div().flex_1().min_w(px(0.0))
+                                .text_sm().text_color(colors.muted_foreground)
+                                .child(tr("Поиск сообщений", "Search messages")))
+                        })
+                        .child(icon_button(
+                            "global-message-search",
+                            tr("Быстрый поиск", "Quick search"),
+                            crate::server_icons::SEARCH,
+                        ).on_click(cx.listener(|view, _, window, cx| view.open_search(window, cx)))))
+                    .when(self.channel.is_some(), |bar| bar.child(icon_button(
+                        "chat-notifications", tr("Уведомления", "Notifications"), crate::server_icons::BELL,
+                    ).on_click(cx.listener(|view, _, window, cx| view.show_current_notification_settings(window, cx)))))
                     .when(self.has_member_panel(), |bar| {
                         bar.child(
                             icon_button(

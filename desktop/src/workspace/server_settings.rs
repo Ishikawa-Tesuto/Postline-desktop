@@ -364,6 +364,7 @@ impl Workspace {
             };
         let popup = PopupMenu::build(window, cx, |menu, _, _| {
             menu.min_w(px(208.0))
+                .item(item(tr("Уведомления", "Notifications"), crate::server_icons::BELL, Self::show_server_notification_settings))
                 .when(can_invite, |menu| {
                     menu.item(
                         item(

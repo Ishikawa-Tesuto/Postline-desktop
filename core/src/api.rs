@@ -386,6 +386,37 @@ pub struct History {
     pub items: Vec<Message>,
 }
 
+#[derive(Clone, Default)]
+pub struct SearchFilters {
+    pub query: String,
+    pub author: String,
+    pub channel_name: String,
+    pub server_name: String,
+    pub server_id: String,
+    pub channel_id: String,
+    pub from_date: String,
+    pub to_date: String,
+    pub exact: bool,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    pub message: crate::Message,
+    pub author_name: String,
+    pub channel_name: String,
+    pub server_id: Option<String>,
+    pub server_name: Option<String>,
+    pub is_dm: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchPage {
+    pub items: Vec<SearchHit>,
+    pub next_before_id: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct Items<T> {
     items: Vec<T>,
@@ -1218,6 +1249,27 @@ impl Api {
         }
     }
 
+    pub async fn search_messages(
+        &self, session: &Session, filters: &SearchFilters, before_id: Option<&str>,
+    ) -> Result<SearchPage> {
+        let mut request = self.get(session, &["messages", "search"]).await?
+            .query(&[
+                ("q", filters.query.as_str()),
+                ("author", filters.author.as_str()),
+                ("channelName", filters.channel_name.as_str()),
+                ("serverName", filters.server_name.as_str()),
+                ("serverId", filters.server_id.as_str()),
+                ("channelId", filters.channel_id.as_str()),
+                ("from", filters.from_date.as_str()),
+                ("to", filters.to_date.as_str()),
+                ("exact", if filters.exact { "true" } else { "false" }),
+            ]);
+        if let Some(cursor) = before_id {
+            request = request.query(&[("beforeId", cursor)]);
+        }
+        response(request).await
+    }
+
     pub async fn history(
         &self,
         session: &Session,
@@ -1332,4 +1384,19 @@ async fn response<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
         "неожиданный ответ Postline",
         "unexpected server response",
     ))
+}
+
+impl Api {
+    pub async fn notifications(&self, session: &Session) -> Result<crate::NotificationPreferences> {
+        #[derive(Deserialize)] struct Reply { notifications: crate::NotificationPreferences }
+        let reply: Reply = response(self.get(session, &["me", "notifications"]).await?).await?;
+        Ok(reply.notifications)
+    }
+    pub async fn update_notifications(&self, session: &Session, scope: &str, target_id: Option<&str>, changes: serde_json::Value) -> Result<crate::NotificationPreferences> {
+        #[derive(Deserialize)] struct Reply { notifications: crate::NotificationPreferences }
+        let reply: Reply = response(self.client.patch(append(&self.base, &["me", "notifications"]))
+            .bearer_auth(self.access_token(session).await?)
+            .json(&json!({"scope":scope,"targetId":target_id,"changes":changes}))).await?;
+        Ok(reply.notifications)
+    }
 }

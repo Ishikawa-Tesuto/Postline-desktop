@@ -236,8 +236,11 @@ fn text_frame(
 /// presence updates for friends and users sharing servers.
 #[derive(Debug)]
 pub enum PresenceEvent {
+    Connected,
     Update { user_id: String, status: String },
     Preference(String),
+    Notification(Box<crate::MessageNotification>),
+    NotificationSettings(crate::NotificationPreferences),
 }
 
 pub async fn watch_presence(
@@ -290,6 +293,7 @@ async fn watch_presence_once(
         }
     }).await.context("presence gateway READY timeout")??;
 
+    if updates.send(PresenceEvent::Connected).await.is_err() { return Ok(()); }
     let initial_idle = *idle_rx.borrow();
     socket.send(Frame::Text(json!({
         "op": "PRESENCE_ACTIVITY", "d": { "idle": initial_idle },
@@ -318,7 +322,15 @@ async fn watch_presence_once(
                 match frame {
                     Some(Ok(Frame::Text(text))) => {
                         if let Ok(message) = serde_json::from_str::<Value>(&text) {
-                            if message["t"] == "PRESENCE_SELF" {
+                            if message["t"] == "MESSAGE_NOTIFICATION" {
+                                if let Ok(event) = serde_json::from_value(message["d"].clone()) {
+                                    if updates.send(PresenceEvent::Notification(Box::new(event))).await.is_err() { return Ok(()); }
+                                }
+                            } else if message["t"] == "NOTIFICATION_SETTINGS_UPDATE" {
+                                if let Ok(settings) = serde_json::from_value(message["d"].clone()) {
+                                    if updates.send(PresenceEvent::NotificationSettings(settings)).await.is_err() { return Ok(()); }
+                                }
+                            } else if message["t"] == "PRESENCE_SELF" {
                                 if let Some(status) = message["d"]["status"].as_str() {
                                     let _ = updates.try_send(PresenceEvent::Preference(status.to_owned()));
                                 }

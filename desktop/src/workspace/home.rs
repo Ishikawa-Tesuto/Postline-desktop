@@ -45,6 +45,14 @@ pub(super) struct Home {
 }
 
 impl Home {
+    pub(super) fn find_dm(&self, channel_id: &str) -> Option<DirectMessage> {
+        self.dms.iter().find(|dm| dm.id == channel_id).cloned()
+    }
+
+    pub(super) fn replace_dms(&mut self, dms: Vec<DirectMessage>) {
+        self.dms = dms;
+    }
+
     pub(super) fn mark_dm_read(&mut self, channel_id: &str, up_to: u64) {
         for dm in &mut self.dms {
             if dm.id == channel_id {
@@ -437,7 +445,7 @@ impl Workspace {
         )
     }
 
-    fn select_dm(&mut self, dm: DirectMessage, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_dm(&mut self, dm: DirectMessage, window: &mut Window, cx: &mut Context<Self>) {
         if self.server.is_some() {
             self.clear_server(window, cx);
         }
@@ -550,7 +558,11 @@ impl Workspace {
                                     .bg(colors.list_active_border).text_color(colors.background)
                                     .text_xs().child(dm.unread_count.min(999).to_string())
                             ));
-                        navigation(format!("dm-{}", dm.id), label, selected, cx).on_click(
+                        let notification_target=super::notifications::Target::channel(dm.id.clone(), dm.channel().name, true);
+                        navigation(format!("dm-{}", dm.id), label, selected, cx)
+                        .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |view, _, window, cx| {
+                            view.open_notification_settings(Some(notification_target.clone()), window, cx);
+                        })).on_click(
                             cx.listener(move |view, _, window, cx| {
                                 view.select_dm(dm.clone(), window, cx)
                             }),

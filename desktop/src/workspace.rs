@@ -8,6 +8,7 @@ mod drafts;
 mod embeds;
 mod home;
 mod members;
+mod notifications;
 pub(crate) mod modals;
 mod motion;
 mod panels;
@@ -15,6 +16,7 @@ mod people;
 mod profiles;
 mod render;
 mod security;
+mod search;
 mod selection;
 mod server_settings;
 
@@ -97,10 +99,14 @@ pub struct Workspace {
     draft: Entity<InputState>,
     drafts: HashMap<String, drafts::DraftEntry>,
     outbox: HashMap<String, Vec<drafts::Outgoing>>,
+    notifications: notifications::Notifications,
     draft_revision: u64,
+    draft_writer: Arc<drafts::DraftWriter>,
     embed_drafts: HashMap<String, Vec<postline_core::Embed>>,
     embed_editor: Option<embeds::EmbedEditor>,
     home: home::Home,
+    search: search::SearchState,
+    search_jump_target: Option<(String, u64)>,
     chat_focus: gpui::FocusHandle,
     selection: Option<selection::Selection>,
     editing: Option<chat::EditingMessage>,
@@ -153,6 +159,7 @@ pub struct Workspace {
     looking_at_history: bool,
     jump_to_unread: bool,
     jump_pending: bool,
+    history_replay: Option<Vec<Delta>>,
     read_request_up_to: u64,
     positions: HashMap<String, ListOffset>,
     server_revision: u64,
@@ -205,6 +212,32 @@ impl Workspace {
             },
         )
         .detach();
+        let search = search::SearchState::new(window, cx);
+        cx.subscribe(
+            &search.query,
+            |view, _, event: &gpui_component::input::InputEvent, cx| {
+                match event {
+                    gpui_component::input::InputEvent::PressEnter { .. } => {
+                        // Enter works in both the compact field and the advanced dialog.
+                        view.search.advanced_mode = view.modal.as_ref().is_some_and(|modal| {
+                            matches!(&modal.content, modals::ModalContent::Search)
+                        });
+                        if view.session.is_some() { view.run_search(false, cx); }
+                    }
+                    gpui_component::input::InputEvent::Change => {
+                        view.search_query_changed(cx);
+                    }
+                    gpui_component::input::InputEvent::Focus => {
+                        if view.session.is_some() && view.modal.is_none() {
+                            view.search.quick_open = true;
+                            view.search.advanced_mode = false;
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                }
+            },
+        ).detach();
         let list = ListState::new(0, ListAlignment::Bottom, px(850.0));
         let scroll_view = workspace.downgrade();
         list.set_scroll_handler(move |event: &ListScrollEvent, _, cx| {
@@ -267,10 +300,14 @@ impl Workspace {
             draft,
             drafts: HashMap::new(),
             outbox: HashMap::new(),
+            notifications: notifications::Notifications::default(),
             draft_revision: 0,
+            draft_writer: Arc::new(drafts::DraftWriter::default()),
             embed_drafts: HashMap::new(),
             embed_editor: None,
             home: home::Home::new(window, cx),
+            search,
+            search_jump_target: None,
             chat_focus: cx.focus_handle(),
             selection: None,
             editing: None,
@@ -323,6 +360,7 @@ impl Workspace {
             looking_at_history: false,
             jump_to_unread: false,
             jump_pending: false,
+            history_replay: None,
             read_request_up_to: 0,
             positions: HashMap::new(),
             server_revision: 0,
@@ -374,6 +412,7 @@ impl Workspace {
 
     /// Starts when the account signs in, not when a channel is selected.
     fn start_global_presence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_notifications(cx);
         if let Some(watch) = self.presence_watch.take() { watch.abort(); }
         let Some(session) = self.session.clone() else { return; };
         let user_id = session.user.id.clone();
@@ -400,9 +439,15 @@ impl Workspace {
         self.presence_watch = Some(watch.abort_handle());
         cx.spawn_in(window, async move |view, cx| {
             while let Some(event) = receiver.recv().await {
-                let result = view.update_in(cx, |view, _, cx| {
+                let result = view.update_in(cx, |view, window, cx| {
                     if view.account_revision != revision { return false; }
                     match event {
+                        PresenceEvent::Connected => {
+                            // Reject pre-reconnect HTTP preferences; the gateway
+                            // pushes the current account settings after every READY.
+                            view.notifications.loaded = false;
+                            view.notifications.revision += 1;
+                        }
                         PresenceEvent::Update { user_id: ref target, status: ref next } => {
                             if target != &user_id {
                                 view.home.update_friend_presence(target, next);
@@ -412,6 +457,15 @@ impl Workspace {
                                     }
                                 }
                             }
+                        }
+                        PresenceEvent::Notification(event) => view.receive_notification(*event, window, cx),
+                        PresenceEvent::NotificationSettings(preferences) => {
+                            if preferences.revision >= view.notifications.preferences.revision {
+                                view.notifications.preferences = preferences;
+                                view.notifications.error = None;
+                            }
+                            view.notifications.loaded = true;
+                            view.notifications.revision += 1;
                         }
                         PresenceEvent::Preference(ref status) => {
                             if !view.presence_pending { view.presence_mode = status.clone(); }
@@ -685,6 +739,7 @@ impl Workspace {
         self.looking_at_history = false;
         self.jump_to_unread = false;
         self.jump_pending = false;
+        self.history_replay = None;
         self.read_request_up_to = 0;
         if let Some(watch) = self.watch.take() {
             watch.abort();
@@ -778,6 +833,7 @@ impl Workspace {
     fn receive(&mut self, event: GatewayEvent, cx: &mut Context<Self>) {
         match event {
             GatewayEvent::Snapshot(history) => {
+                self.history_replay = None;
                 self.stream_revision += 1;
                 self.older = None;
                 self.before = page_cursor(&history);
@@ -792,6 +848,13 @@ impl Workspace {
                 self.looking_at_history = false;
                 self.jump_pending = false;
                 self.new_messages_away = 0;
+                if let Some((target_channel, target_id)) = self.search_jump_target.clone() {
+                    if self.channel.as_ref().is_some_and(|channel| channel.id == target_channel) {
+                        self.search_jump_target = None;
+                        self.jump_to_message(target_id, cx);
+                        return;
+                    }
+                }
                 if let Some(channel) = self.channel.as_ref() {
                     if let Some(offset) = self.positions.remove(&channel.id) {
                         if offset.item_ix < self.timeline.items().len() {
@@ -805,6 +868,7 @@ impl Workspace {
                 }
             }
             GatewayEvent::Delta(delta) => {
+                if let Some(replay) = &mut self.history_replay { replay.push(delta.clone()); }
                 if let Delta::Create(message) = &delta {
                     self.reconcile_outbox_message(message, cx);
                 }
@@ -840,6 +904,8 @@ impl Workspace {
             GatewayEvent::Retrying(reason) => {
                 self.stream_revision += 1;
                 self.older = None;
+                self.history_replay = None;
+                self.jump_pending = false;
                 self.connection = crate::locale::localized_format!(
                     "Переподключение · {reason}",
                     "Reconnecting · {reason}"
@@ -849,6 +915,8 @@ impl Workspace {
             GatewayEvent::Stopped(reason) => {
                 self.stream_revision += 1;
                 self.older = None;
+                self.history_replay = None;
+                self.jump_pending = false;
                 self.connection = reason;
                 self.live = false;
             }
@@ -864,7 +932,7 @@ impl Workspace {
         else {
             return;
         };
-        if self.older.is_some() || !self.live {
+        if self.older.is_some() || !self.live || self.jump_pending {
             return;
         }
         self.older = Some(PendingPage {
@@ -985,8 +1053,18 @@ impl Workspace {
         }).detach();
     }
 
+    fn begin_history_reload(&mut self) {
+        // Any earlier pagination request belongs to the old timeline basis.
+        self.stream_revision += 1;
+        self.older = None;
+        self.jump_to_unread = false;
+        self.jump_pending = true;
+        self.history_replay = Some(Vec::new());
+    }
+
     /// Jump to a reply target, including targets older than the loaded page.
     pub(super) fn jump_to_message(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.jump_pending { return; }
         if let Ok(index) = self.timeline.items().binary_search_by_key(&id, |message| message.id) {
             self.history_at_bottom = false;
             self.list.scroll_to_reveal_item(index);
@@ -994,28 +1072,33 @@ impl Workspace {
             return;
         }
         let (Some(session), Some(channel)) = (self.session.clone(), self.channel.as_ref()) else { return; };
-        if self.jump_pending { return; }
-        self.jump_pending = true;
         let channel_id = channel.id.clone();
-        let revision = self.channel_revision;
+        self.begin_history_reload();
+        let revision = (self.channel_revision, self.stream_revision);
         let api = self.api.clone();
         let request = self.runtime.spawn(async move { api.history_through(&session, &channel_id, id).await });
         cx.spawn(async move |view, cx| {
             let result = request.await;
             let _ = view.update(cx, |view, cx| {
-                if revision != view.channel_revision { return; }
+                if revision != (view.channel_revision, view.stream_revision) { return; }
+                let Some(replay) = view.history_replay.take() else { return; };
                 view.jump_pending = false;
                 match result {
-                    Ok(Ok(history)) if history.items.iter().any(|m| m.id == id) => {
-                        view.before = page_cursor(&history);
-                        view.timeline.replace(history.items);
-                        view.list.reset(view.timeline.items().len());
-                        view.looking_at_history = true;
-                        view.history_at_bottom = false;
-                        let index = view.timeline.items().binary_search_by_key(&id, |m| m.id).unwrap_or(0);
-                        view.list.scroll_to_reveal_item(index);
+                    Ok(Ok(history)) => {
+                        let before = page_cursor(&history);
+                        let mut timeline = Timeline::default();
+                        timeline.replace_and_replay(history.items, replay);
+                        if let Ok(index) = timeline.items().binary_search_by_key(&id, |m| m.id) {
+                            view.before = before;
+                            view.timeline = timeline;
+                            view.list.reset(view.timeline.items().len());
+                            view.looking_at_history = true;
+                            view.history_at_bottom = false;
+                            view.list.scroll_to_reveal_item(index);
+                        } else {
+                            view.notice = Some(tr("Исходное сообщение удалено.", "Original message was deleted.").into());
+                        }
                     }
-                    Ok(Ok(_)) => view.notice = Some(tr("Исходное сообщение удалено.", "Original message was deleted.").into()),
                     Ok(Err(error)) => view.notice = Some(error.to_string()),
                     Err(error) => view.notice = Some(error.to_string()),
                 }
@@ -1027,20 +1110,21 @@ impl Workspace {
     pub(super) fn return_to_latest(&mut self, cx: &mut Context<Self>) {
         let (Some(session), Some(channel)) = (self.session.clone(), self.channel.as_ref()) else { return; };
         if self.jump_pending { return; }
-        self.jump_pending = true;
         let channel_id = channel.id.clone();
-        let revision = self.channel_revision;
+        self.begin_history_reload();
+        let revision = (self.channel_revision, self.stream_revision);
         let api = self.api.clone();
         let request = self.runtime.spawn(async move { api.history(&session, &channel_id, None).await });
         cx.spawn(async move |view, cx| {
             let result = request.await;
             let _ = view.update(cx, |view, cx| {
-                if revision != view.channel_revision { return; }
+                if revision != (view.channel_revision, view.stream_revision) { return; }
+                let Some(replay) = view.history_replay.take() else { return; };
                 view.jump_pending = false;
                 match result {
                     Ok(Ok(history)) => {
                         view.before = page_cursor(&history);
-                        view.timeline.replace(history.items);
+                        view.timeline.replace_and_replay(history.items, replay);
                         view.list.reset(view.timeline.items().len());
                         view.looking_at_history = false;
                         view.history_at_bottom = true;
@@ -1114,14 +1198,11 @@ impl Workspace {
         let channel_for_request = channel_id.clone();
         // Persist the nonce before making the request. Disk IO runs off the
         // GPUI thread, and a failed persistence aborts the network request.
-        let user_id = session.user.id.clone();
-        let draft_snapshot = self.drafts.clone();
-        let embed_snapshot = self.embed_drafts.clone();
-        let outbox_snapshot = self.outbox.clone();
+        let writer = self.draft_writer.clone();
+        let snapshot = writer.snapshot(&session.user.id, self.drafts.clone(), self.embed_drafts.clone(), self.outbox.clone());
         let request = self.runtime.spawn(async move {
-            tokio::task::spawn_blocking(move || {
-                drafts::write_file(&user_id, draft_snapshot, embed_snapshot, outbox_snapshot)
-            }).await??;
+            let snapshot = snapshot?;
+            tokio::task::spawn_blocking(move || writer.commit(snapshot)).await??;
             api.send(&session, &channel_for_request, &outgoing.content,
                 &outgoing.embeds, outgoing.reply_to, &outgoing.nonce).await
         });

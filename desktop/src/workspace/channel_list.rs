@@ -41,6 +41,7 @@ impl Render for LayoutItem {
 
 enum ListAction {
     Open(LayoutAction),
+    Notifications(Channel),
     CreateIn(String),
     Move(Option<String>, Option<String>),
 }
@@ -102,21 +103,19 @@ impl Workspace {
                         }
                     }))
             })
-            .when(manage || settings, |row| {
-                row.on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-                        view.show_layout_menu(
-                            item.clone(),
-                            Some(menu_channel.clone()),
-                            None,
-                            event.position,
-                            window,
-                            cx,
-                        );
-                    }),
-                )
-            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                    view.show_layout_menu(
+                        item.clone(),
+                        Some(menu_channel.clone()),
+                        None,
+                        event.position,
+                        window,
+                        cx,
+                    );
+                }),
+            )
             .child(
                 navigation(
                     format!("channel-{}", channel.id),
@@ -366,6 +365,8 @@ impl Workspace {
                         }
                         view.close_context_menu(window, cx);
                         match action.as_ref() {
+                            ListAction::Notifications(channel) => view.open_notification_settings(
+                                Some(super::notifications::Target::channel(channel.id.clone(), channel.name.clone(), false)), window, cx),
                             ListAction::Open(action) => {
                                 view.open_layout_editor(action.clone(), window, cx)
                             }
@@ -386,15 +387,18 @@ impl Workspace {
         };
         let mut options = Vec::new();
         if let Some(channel) = channel {
-            let action = if manage {
-                LayoutAction::Channel(Some(channel))
-            } else {
-                LayoutAction::Access(channel)
-            };
-            options.push(make(
-                tr("Настройки канала", "Channel settings").into(),
-                ListAction::Open(action),
-            ));
+            options.push(make(tr("Уведомления", "Notifications").into(), ListAction::Notifications(channel.clone())));
+            if manage || self.can_change_channel_access() {
+                let action = if manage {
+                    LayoutAction::Channel(Some(channel))
+                } else {
+                    LayoutAction::Access(channel)
+                };
+                options.push(make(
+                    tr("Настройки канала", "Channel settings").into(),
+                    ListAction::Open(action),
+                ));
+            }
         }
         if let Some(category) = category {
             options.push(make(

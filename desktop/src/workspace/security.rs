@@ -477,9 +477,29 @@ impl Workspace {
         self.capture_composer_draft(cx);
         self.flush_drafts();
         self.account_revision += 1;
+        self.notifications = super::notifications::Notifications::default();
         self.drafts.clear();
         self.outbox.clear();
         self.draft_revision = 0;
+        self.search.generation += 1;
+        self.search.loading = false;
+        self.search.searched = false;
+        self.search.scope = super::search::SearchScope::Server;
+        self.search.selected_author = None;
+        self.search.quick_open = false;
+        self.search.advanced_mode = false;
+        self.search.exact = false;
+        self.search.results.clear();
+        self.search.next = None;
+        self.search.applied = None;
+        self.search.error = None;
+        self.search_jump_target = None;
+        for input in [
+            &self.search.query, &self.search.author,
+            &self.search.channel_name, &self.search.from_date, &self.search.to_date,
+        ] {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
         self.home = super::home::Home::new(window, cx);
         self.server_action_pending = false;
         self.delete_pending = false;
