@@ -36,6 +36,27 @@ impl Render for Workspace {
                 }
             }))
             .child(body)
+            .when(self.layout_editor.editing(), |root| {
+                root.child(self.layout_editor_backdrop())
+            })
+            .when(self.session.is_some(), |root| {
+                root.child(self.floating_account_panel(window, cx))
+            })
+            .when(self.voice.phase != super::voice::Phase::Disconnected && !self.layout_editor.editing(), |root| {
+                root.child(self.floating_voice_controls(cx))
+            })
+            .when(self.voice_chat.open && !self.layout_editor.editing(), |root| {
+                root.child(self.floating_voice_chat(window, cx))
+            })
+            .when(self.voice_chat.dragging.is_some(), |root| {
+                root.child(self.voice_chat_drag_capture(cx))
+            })
+            .when(self.layout_editor.editing(), |root| {
+                root.child(self.layout_editor_toolbar(window, cx))
+            })
+            .when(self.layout_editor.dragging(), |root| {
+                root.child(self.widget_drag_capture(cx))
+            })
             .when(self.folder_popup_visible(), |root| {
                 root.child(deferred(self.folder_popup_surface.clone()).with_priority(1))
             })
@@ -589,7 +610,61 @@ impl Workspace {
                         self.channel_sidebar(width, cx).into_any_element()
                     }),
             )
-            .child(self.account_panel(cx))
+            // Reserve the historical bottom space while the widget is in its
+            // default corner. Other positions give this space back to the list.
+            .when(self.layout_editor.account_is_default(), |nav| {
+                nav.child(div().h(px(crate::appearance::layout::ACCOUNT_HEIGHT)).flex_shrink_0())
+            })
+    }
+
+    fn floating_account_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let widget = crate::appearance::layout::WidgetId::AccountPanel;
+        let (x, y) = self.layout_editor.position(widget, window);
+        let colors = Theme::global(cx).colors;
+        div()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(crate::appearance::layout::ACCOUNT_WIDTH.min(
+                (f32::from(window.viewport_size().width) - crate::appearance::layout::MARGIN * 2.).max(0.),
+            )))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(self.account_panel(cx))
+                    .when(self.layout_editor.editing(), |panel| {
+                        panel.child(
+                            div()
+                                .id("account-panel-move-grip")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .cursor_grab()
+                                .rounded(Theme::global(cx).radius)
+                                .border_2()
+                                .border_color(colors.ring)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(Theme::global(cx).radius)
+                                        .bg(colors.sidebar)
+                                        .text_sm()
+                                        .child(crate::locale::tr("layout.drag_hint")),
+                                )
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                                        view.begin_widget_drag(widget, event, window, cx);
+                                    }),
+                                ),
+                        )
+                    }),
+            )
     }
 
     fn account_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -962,9 +1037,9 @@ impl Workspace {
 
     fn channel_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let header = self.server_header(width, cx);
-        let mut channels = sidebar("channels", tr("app.text_channels"), width, cx).flex_1();
+        let mut channels = sidebar("channels", tr("app.channels"), width, cx).flex_1();
         for channel in self.channels.iter().filter(|channel| {
-            channel
+            !self.is_linked_voice_chat(&channel.id) && channel
                 .category_id
                 .as_ref()
                 .is_none_or(|id| !self.categories.iter().any(|category| category.id == *id))
@@ -978,7 +1053,8 @@ impl Workspace {
             let contents = self
                 .channels
                 .iter()
-                .filter(|channel| channel.category_id.as_deref() == Some(category.id.as_str()));
+                .filter(|channel| !self.is_linked_voice_chat(&channel.id)
+                    && channel.category_id.as_deref() == Some(category.id.as_str()));
             if self.can_manage_channels() || contents.clone().next().is_some() {
                 channels = channels
                     .child(self.category_toolbar(category, cx))
@@ -1098,7 +1174,7 @@ pub(super) fn channel_title(channel: &Channel) -> gpui::Div {
         .as_deref()
         .map(str::trim)
         .filter(|icon| !icon.is_empty())
-        .unwrap_or("#");
+        .unwrap_or(if channel.is_voice() { "🔊" } else { "#" });
     div()
         .flex()
         .items_center()

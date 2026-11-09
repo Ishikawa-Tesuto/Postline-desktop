@@ -8,7 +8,7 @@ use gpui_component::{
     switch::Switch,
     Disableable, Selectable, Theme,
 };
-use postline_core::{Category, Channel, ChannelDraft, ChannelOverwrite, Role};
+use postline_core::{Category, Channel, ChannelDraft, ChannelKind, ChannelOverwrite, Role};
 
 use super::{modals::ModalContent, Workspace};
 
@@ -44,6 +44,7 @@ pub(super) struct LayoutDialog {
     access_tab: bool,
     visible_roles: Vec<String>,
     category: Option<String>,
+    kind: ChannelKind,
     private: bool,
     pending: bool,
     error: Option<String>,
@@ -132,7 +133,9 @@ impl Workspace {
                                 current
                                     .and_then(|id| channels.iter().find(|channel| channel.id == id))
                             })
-                            .or_else(|| channels.first())
+                            .or_else(|| channels.iter().find(|ch| !ch.is_voice()
+                                && !channels.iter().any(|voice| voice.is_voice()
+                                    && voice.linked_text_channel_id.as_deref() == Some(ch.id.as_str()))))
                             .cloned();
                         let same = chosen
                             .as_ref()
@@ -140,6 +143,7 @@ impl Workspace {
                         view.channels = channels;
                         view.categories = categories;
                         match chosen {
+                            Some(channel) if channel.is_voice() => view.open_voice_room(channel, window, cx),
                             Some(channel) if same => view.channel = Some(channel),
                             Some(channel) => view.select_channel(channel, window, cx),
                             None if view.channel.is_some() => view.clear_channel(window, cx),
@@ -193,6 +197,11 @@ impl Workspace {
         let icon = existing
             .and_then(|channel| channel.icon.clone())
             .unwrap_or_default();
+        let kind = if existing.is_some_and(Channel::is_voice) {
+            ChannelKind::Voice
+        } else {
+            ChannelKind::Text
+        };
         let topic = existing
             .and_then(|channel| channel.topic.clone())
             .unwrap_or_default();
@@ -219,6 +228,7 @@ impl Workspace {
                 access_tab: access,
                 visible_roles: Vec::new(),
                 category,
+                kind,
                 private,
                 pending: false,
                 error: None,
@@ -283,8 +293,21 @@ impl Workspace {
         }
         let action = dialog.action.clone();
         let category = dialog.category.clone();
-        let private = dialog.private;
-        let visible_roles = dialog.visible_roles.clone();
+        let kind = dialog.kind;
+        // Preserve privacy when editing an existing voice channel. Only
+        // newly-created voice rooms are restricted to public in this pass.
+        let private = if matches!(dialog.action, LayoutAction::Channel(None))
+            && kind == ChannelKind::Voice
+        {
+            false
+        } else {
+            dialog.private
+        };
+        let visible_roles = if kind == ChannelKind::Text {
+            dialog.visible_roles.clone()
+        } else {
+            Vec::new()
+        };
         dialog.pending = true;
         dialog.error = None;
         let api = self.api.clone();
@@ -298,7 +321,14 @@ impl Workspace {
                             original.as_ref(),
                             ChannelDraft {
                                 name: &name,
-                                icon: (!icon.is_empty()).then_some(icon.as_str()),
+                                kind,
+                                icon: if !icon.is_empty() {
+                                    Some(icon.as_str())
+                                } else if original.is_none() && kind == ChannelKind::Voice {
+                                    Some("🔊")
+                                } else {
+                                    None
+                                },
                                 topic: (!topic.is_empty()).then_some(topic.as_str()),
                                 category: category.as_deref(),
                                 private,
@@ -306,7 +336,9 @@ impl Workspace {
                             },
                         )
                         .await?;
-                    Ok(original.is_none().then_some(channel.id))
+                    // Creating a voice room must not replace the current text view
+                    // or trigger message-history loading against a voice channel.
+                    Ok((original.is_none() && kind == ChannelKind::Text).then_some(channel.id))
                 }
                 LayoutAction::Category(original) => {
                     api.save_category(
@@ -679,6 +711,52 @@ impl Workspace {
         };
         match &page {
             LayoutAction::Channel(_) | LayoutAction::Category(_) => {
+                if matches!(dialog.action, LayoutAction::Channel(None)) {
+                    body = body
+                        .child(div().text_sm().child(tr("channels.channel_type")))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    Button::new("new-channel-text")
+                                        .label(tr("channels.text_channel"))
+                                        .selected(dialog.kind == ChannelKind::Text)
+                                        .disabled(pending)
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            if let Some(dialog) = view.layout_dialog_mut() {
+                                                dialog.kind = ChannelKind::Text;
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new("new-channel-voice")
+                                        .label(tr("channels.voice_channel"))
+                                        .selected(dialog.kind == ChannelKind::Voice)
+                                        .disabled(pending)
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            if let Some(dialog) = view.layout_dialog_mut() {
+                                                dialog.kind = ChannelKind::Voice;
+                                                // The current server only supports per-role
+                                                // visibility at creation for text channels.
+                                                dialog.private = false;
+                                                dialog.visible_roles.clear();
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                        .when(dialog.kind == ChannelKind::Voice, |body| {
+                            body.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child(tr("channels.voice_channel_help")),
+                            )
+                        });
+                }
                 body = body
                     .child(div().text_sm().child(tr("common.name")))
                     .child(Input::new(&dialog.name).disabled(pending));
@@ -715,7 +793,9 @@ impl Workspace {
                                         }),
                                 ),
                             );
-                    if matches!(dialog.action, LayoutAction::Channel(None)) {
+                    if matches!(dialog.action, LayoutAction::Channel(None))
+                        && dialog.kind == ChannelKind::Text
+                    {
                         body = body.child(
                             Button::new("private-channel")
                                 .label(tr("channels.private_channel"))
@@ -736,7 +816,10 @@ impl Workspace {
                         );
                     }
                 }
-                if dialog.private && matches!(dialog.action, LayoutAction::Channel(None)) {
+                if dialog.private
+                    && dialog.kind == ChannelKind::Text
+                    && matches!(dialog.action, LayoutAction::Channel(None))
+                {
                     let default_role = self
                         .server
                         .as_ref()

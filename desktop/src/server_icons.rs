@@ -22,22 +22,29 @@ pub(crate) fn initial(name: &str) -> String {
     }
 }
 
+const ARTWORK_MAX_SIDE: u32 = 2048;
+const ATTACHMENT_MAX_SIDE: u32 = 8192;
+
 pub(crate) fn decode_icon(bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
-    decode_image(bytes, 96, 96, false)
+    decode_image(bytes, 96, 96, false, ARTWORK_MAX_SIDE)
 }
 
 pub(crate) fn decode_banner(bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
-    decode_image(bytes, 768, 320, false)
+    decode_image(bytes, 768, 320, false, ARTWORK_MAX_SIDE)
+}
+
+pub(crate) fn decode_attachment(bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
+    decode_image(bytes, 768, 320, false, ATTACHMENT_MAX_SIDE)
 }
 
 pub(crate) fn decode_full_gif(bytes: &[u8]) -> Option<Arc<RenderImage>> {
-    decode_gif(bytes, 2048, 2048, false)
+    decode_gif(bytes, ARTWORK_MAX_SIDE, ARTWORK_MAX_SIDE, false)
 }
 
 /// Decoded off the UI thread and independently cached by image decoder identity.
 /// The Gaussian blur changes pixels, never the image's aspect ratio.
 pub(crate) fn decode_spoiler(bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
-    decode_image(bytes, 768, 320, true)
+    decode_image(bytes, 768, 320, true, ATTACHMENT_MAX_SIDE)
 }
 
 // Keep GIF frame delays so profiles, server icons and banners animate natively in GPUI.
@@ -45,7 +52,7 @@ pub(crate) fn decode_spoiler(bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
 fn decode_gif(bytes: &[u8], width: u32, height: u32, blurred: bool) -> Option<Arc<RenderImage>> {
     let decoder = GifDecoder::new(Cursor::new(bytes)).ok()?;
     let (source_w, source_h) = decoder.dimensions();
-    if source_w == 0 || source_h == 0 || source_w > 2048 || source_h > 2048 {
+    if source_w == 0 || source_h == 0 || source_w > ARTWORK_MAX_SIDE || source_h > ARTWORK_MAX_SIDE {
         return None;
     }
     let mut frames = Vec::new();
@@ -70,17 +77,31 @@ fn decode_gif(bytes: &[u8], width: u32, height: u32, blurred: bool) -> Option<Ar
     (!frames.is_empty()).then(|| Arc::new(RenderImage::new(frames)))
 }
 
-fn decode_image(bytes: Vec<u8>, width: u32, height: u32, blurred: bool) -> Option<Arc<RenderImage>> {
-    if image::guess_format(&bytes).ok()? == ImageFormat::Gif {
-        return decode_gif(&bytes, width, height, blurred);
-    }
-    let mut reader = ImageReader::new(Cursor::new(bytes))
+fn decode_image(
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    blurred: bool,
+    max_source_side: u32,
+) -> Option<Arc<RenderImage>> {
+    let mut reader = ImageReader::new(Cursor::new(bytes.as_slice()))
         .with_guessed_format()
         .ok()?;
+    if reader.format()? == ImageFormat::Gif {
+        let animated = decode_gif(&bytes, width, height, blurred);
+        if animated.is_some() || max_source_side == ARTWORK_MAX_SIDE {
+            return animated;
+        }
+        // Attachments outside the animation budget can still show their first frame.
+    }
     let mut limits = Limits::default();
-    limits.max_image_width = Some(2048);
-    limits.max_image_height = Some(2048);
-    limits.max_alloc = Some(24 * 1024 * 1024);
+    limits.max_image_width = Some(max_source_side);
+    limits.max_image_height = Some(max_source_side);
+    limits.max_alloc = Some(if max_source_side == ATTACHMENT_MAX_SIDE {
+        96 * 1024 * 1024
+    } else {
+        24 * 1024 * 1024
+    });
     reader.limits(limits);
     let mut pixels = reader.decode().ok()?.thumbnail(width, height).into_rgba8();
     if blurred {
@@ -264,7 +285,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod spoiler_tests {
+mod attachment_preview_tests {
     use super::*;
     #[test]
     fn spoiler_decoder_preserves_aspect_ratio_and_obscures_detail() {
@@ -281,10 +302,58 @@ mod spoiler_tests {
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();
         let source = png.into_inner();
-        let clean = decode_banner(source.clone()).unwrap();
+        let clean = decode_attachment(source.clone()).unwrap();
         let blurred = decode_spoiler(source).unwrap();
         assert_eq!(clean.size(0), blurred.size(0));
-        assert_eq!(u32::from(blurred.size(0).width), 240);
-        assert_eq!(u32::from(blurred.size(0).height), 80);
+        let size = blurred.size(0);
+        let (width, height) = (u32::from(size.width), u32::from(size.height));
+        assert_eq!(width, 3 * height);
+        let center = ((height / 2 * width + width / 2) * 4) as usize;
+        assert!((1..=254).contains(&blurred.as_bytes(0).unwrap()[center]));
+    }
+
+    #[test]
+    fn four_k_attachment_and_spoiler_share_thumbnail_dimensions() {
+        let mut encoded = Cursor::new(Vec::new());
+        let pixels = image::RgbaImage::from_pixel(3840, 2160, image::Rgba([25, 55, 180, 255]));
+        image::DynamicImage::ImageRgba8(pixels)
+            .write_to(&mut encoded, ImageFormat::Png)
+            .unwrap();
+        let bytes = encoded.into_inner();
+        assert!(decode_banner(bytes.clone()).is_none());
+
+        let clean = decode_attachment(bytes.clone()).unwrap();
+        let spoiler = decode_spoiler(bytes).unwrap();
+        let size = clean.size(0);
+        assert_eq!(size, spoiler.size(0));
+        assert_eq!(u32::from(size.height), 320);
+        assert_eq!(u32::from(size.width), 569);
+        assert_eq!(&clean.as_bytes(0).unwrap()[..4], &[180, 55, 25, 255]);
+    }
+
+    #[test]
+    fn large_gif_uses_a_bounded_still_preview() {
+        use image::codecs::gif::GifEncoder;
+        let mut bytes = Vec::new();
+        GifEncoder::new(&mut bytes)
+            .encode_frame(Frame::new(image::RgbaImage::new(2560, 640)))
+            .unwrap();
+
+        assert!(decode_full_gif(&bytes).is_none());
+        let clean = decode_attachment(bytes.clone()).unwrap();
+        let spoiler = decode_spoiler(bytes).unwrap();
+        assert_eq!(clean.frame_count(), 1);
+        assert_eq!(clean.size(0), spoiler.size(0));
+        assert_eq!(u32::from(clean.size(0).width), 768);
+        assert_eq!(u32::from(clean.size(0).height), 192);
+    }
+
+    #[test]
+    fn attachments_still_reject_dimensions_outside_the_decode_budget() {
+        let mut encoded = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(ATTACHMENT_MAX_SIDE + 1, 1)
+            .write_to(&mut encoded, ImageFormat::Png)
+            .unwrap();
+        assert!(decode_attachment(encoded.into_inner()).is_none());
     }
 }

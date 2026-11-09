@@ -849,7 +849,7 @@ impl RenderOnce for EmbedImage {
         let decode: fn(Vec<u8>) -> Option<std::sync::Arc<gpui::RenderImage>> = if self.blurred {
             crate::server_icons::decode_spoiler
         } else {
-            crate::server_icons::decode_banner
+            crate::server_icons::decode_attachment
         };
         let loaded = self
             .view

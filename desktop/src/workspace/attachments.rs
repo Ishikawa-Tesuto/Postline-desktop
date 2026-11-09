@@ -29,6 +29,13 @@ pub(super) struct State {
     blurred_previews: HashMap<String, Arc<gpui::RenderImage>>,
     revealed: HashSet<(u64, String)>,
 }
+impl State {
+    /// Revealing a spoiler only lasts until the user leaves the current channel.
+    pub(super) fn reset_revealed(&mut self) {
+        self.revealed.clear();
+    }
+}
+
 #[derive(Clone)]
 enum Key {
     Uploaded(String),
@@ -192,7 +199,7 @@ impl Workspace {
                         .spawn_blocking(move || {
                             let (name, mime, bytes) = read_attachment(&path)?;
                             let preview = if mime.starts_with("image/") {
-                                crate::server_icons::decode_banner(bytes.clone())
+                                crate::server_icons::decode_attachment(bytes.clone())
                             } else {
                                 None
                             };
@@ -754,10 +761,12 @@ pub(super) fn media_card(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_sm()
                             .text_color(colors.foreground)
                             .bg(gpui::rgba(0x00000055))
-                            .child(tr("attachments.reveal_spoiler")),
+                            .child(
+                                crate::server_icons::action_icon(crate::server_icons::EYE)
+                                    .size(px(30.)),
+                            ),
                     )
                     .on_click(move |_, _, cx| {
                         reveal_media_spoiler(&reveal_view, reveal_key.clone(), message, cx);
@@ -779,8 +788,12 @@ pub(super) fn media_card(
                     .justify_center()
                     .rounded(Theme::global(cx).radius)
                     .bg(colors.sidebar)
+                    .text_color(colors.foreground)
                     .cursor_pointer()
-                    .child(tr("attachments.reveal_spoiler"))
+                    .child(
+                        crate::server_icons::action_icon(crate::server_icons::EYE)
+                            .size(px(30.)),
+                    )
                     .on_click(move |_, _, cx| {
                         reveal_media_spoiler(
                             &reveal_file_view,

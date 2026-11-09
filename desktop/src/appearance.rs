@@ -1,4 +1,5 @@
 mod color;
+pub(crate) mod layout;
 pub(crate) mod themes;
 pub(crate) use color::{owner_accent, Hsv};
 mod presence;

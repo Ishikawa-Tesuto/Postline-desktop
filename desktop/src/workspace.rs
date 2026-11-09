@@ -12,6 +12,7 @@ mod home;
 mod image_viewer;
 mod inbox;
 mod localization;
+mod layout_editor;
 mod members;
 mod menus;
 pub(crate) mod modals;
@@ -27,6 +28,8 @@ mod selection;
 mod server_settings;
 mod smooth_scroll;
 mod theme_workshop;
+mod voice;
+mod voice_chat;
 
 use std::{
     collections::HashMap,
@@ -189,6 +192,9 @@ pub struct Workspace {
     server_members: Option<Result<Vec<Member>, String>>,
     members_loading: bool,
     panel_drag: Option<panels::PanelDrag>,
+    layout_editor: layout_editor::LayoutEditor,
+    voice: voice::Voice,
+    voice_chat: voice_chat::VoiceChat,
     timeline: Timeline,
     list: ListState,
     // Independent scroll positions/momentum for each visible vertical surface.
@@ -442,6 +448,9 @@ impl Workspace {
             server_members: None,
             members_loading: false,
             panel_drag: None,
+            layout_editor: layout_editor::LayoutEditor::new(),
+            voice: voice::Voice::default(),
+            voice_chat: voice_chat::VoiceChat::new(window, cx),
             timeline: Timeline::default(),
             list,
             dm_wheel: smooth_scroll::VerticalWheel::default(),
@@ -872,6 +881,8 @@ impl Workspace {
     }
 
     fn clear_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A voice call (and its floating chat) is independent of navigation.
+        // Sign-out explicitly closes both in security::clear_session.
         self.server_revision += 1;
         self.dismiss_context_menu_now(window, cx);
         self.invite_pending = false;
@@ -891,6 +902,8 @@ impl Workspace {
     }
 
     fn clear_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Spoilers are temporary reveals, never persistent across channel navigation.
+        self.attachments.reset_revealed();
         self.capture_composer_draft(cx);
         if let Some(channel) = self.channel.as_ref() {
             self.positions
@@ -946,6 +959,29 @@ impl Workspace {
         self.refresh_server_info(cx);
         self.reload_layout(None, window, cx);
         self.refresh_server_members(cx);
+    }
+
+    pub(super) fn is_linked_voice_chat(&self, id: &str) -> bool {
+        self.channels.iter().any(|channel| channel.is_voice()
+            && channel.linked_text_channel_id.as_deref() == Some(id))
+    }
+
+    pub(super) fn voice_room_for_chat(&self, id: &str) -> Option<&Channel> {
+        self.channels.iter().find(|channel| channel.is_voice()
+            && channel.linked_text_channel_id.as_deref() == Some(id))
+    }
+
+    pub(super) fn open_voice_room(&mut self, channel: Channel, window: &mut Window, cx: &mut Context<Self>) {
+        // Display the linked text channel as the room's internal chat. It uses
+        // the existing composer, attachments, history, read state and gateway.
+        if let Some(chat_id) = channel.linked_text_channel_id.as_deref() {
+            if let Some(chat) = self.channels.iter().find(|candidate| candidate.id == chat_id).cloned() {
+                if self.channel.as_ref().map(|current| current.id.as_str()) != Some(chat_id) {
+                    self.select_channel(chat, window, cx);
+                }
+            }
+        }
+        self.join_voice_channel(channel, window, cx);
     }
 
     fn select_channel(&mut self, channel: Channel, window: &mut Window, cx: &mut Context<Self>) {

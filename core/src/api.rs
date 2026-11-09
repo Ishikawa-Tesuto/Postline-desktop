@@ -283,6 +283,8 @@ impl DirectMessage {
             topic: None,
             can_create_embeds: true,
             kind: "text".into(),
+            room: None,
+            linked_text_channel_id: None,
             category_id: None,
             position: 0,
             is_private: false,
@@ -338,6 +340,10 @@ pub struct Channel {
     pub topic: Option<String>,
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    pub room: Option<String>,
+    #[serde(default)]
+    pub linked_text_channel_id: Option<String>,
     pub category_id: Option<String>,
     #[serde(default)]
     pub position: i32,
@@ -351,6 +357,30 @@ pub struct Channel {
     pub unread_count: u64,
 }
 
+impl Channel {
+    pub fn is_voice(&self) -> bool {
+        self.kind == "voice" && self.room.as_ref().is_some_and(|room| !room.is_empty())
+    }
+}
+
+#[derive(Clone, Deserialize)]
+pub struct VoiceJoin {
+    pub url: String,
+    pub token: String,
+    pub room: String,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct VoiceParticipant {
+    pub identity: String,
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+struct VoiceParticipantList {
+    items: Vec<VoiceParticipant>,
+}
+
 #[derive(Clone, Deserialize)]
 pub struct Category {
     pub id: String,
@@ -358,8 +388,26 @@ pub struct Category {
     pub position: i32,
 }
 
+/// Only channel types exposed by the current create-channel dialog.
+/// The existing channel type is intentionally not editable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelKind {
+    Text,
+    Voice,
+}
+
+impl ChannelKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Voice => "voice",
+        }
+    }
+}
+
 pub struct ChannelDraft<'a> {
     pub name: &'a str,
+    pub kind: ChannelKind,
     pub icon: Option<&'a str>,
     pub topic: Option<&'a str>,
     pub category: Option<&'a str>,
@@ -1120,10 +1168,10 @@ impl Api {
                 .await?,
         )
         .await?;
-        Ok(data
-            .items
-            .into_iter()
-            .filter(|channel| channel.kind == "text")
+        // Keep voice rooms as first-class channels. Their linked text channels
+        // remain available for message history but are hidden by the sidebar.
+        Ok(data.items.into_iter()
+            .filter(|channel| channel.kind == "text" || channel.kind == "voice")
             .collect())
     }
 
@@ -1198,6 +1246,7 @@ impl Api {
     ) -> Result<Channel> {
         let ChannelDraft {
             name,
+            kind,
             icon,
             topic,
             category,
@@ -1215,7 +1264,10 @@ impl Api {
             ),
         };
         let mut body = json!({ "name": name, "icon": icon, "topic": topic, "categoryId": category, "isPrivate": private });
-        if original.is_none() && private {
+        if original.is_none() {
+            body["type"] = json!(kind.as_str());
+        }
+        if original.is_none() && private && kind == ChannelKind::Text {
             body["visibleRoleIds"] = json!(visible_roles);
         }
         if let Some(original) = original {
@@ -1497,6 +1549,23 @@ impl Api {
         )
         .await?;
         Ok(ack.item)
+    }
+
+    /// Room names and permission checks remain server-authoritative.
+    pub async fn join_voice(&self, session: &Session, channel_id: &str) -> Result<VoiceJoin> {
+        response(
+            self.client
+                .post(append(&self.base, &["voice", "join"]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&json!({ "channelId": channel_id })),
+        ).await
+    }
+
+    pub async fn voice_participants(&self, session: &Session, room: &str) -> Result<Vec<VoiceParticipant>> {
+        let reply: VoiceParticipantList = response(
+            self.get(session, &["voice", "rooms", room, "participants"]).await?,
+        ).await?;
+        Ok(reply.items)
     }
 
     /// Mark exactly the newest message the user has actually seen, never "latest".
@@ -1787,5 +1856,27 @@ mod attachment_tests {
             api.media_url("/uploads/file.bin").unwrap(),
             format!("http://{address}/uploads/file.bin")
         );
+    }
+}
+
+#[cfg(test)]
+mod voice_channel_shape_tests {
+    use super::Channel;
+
+    #[test]
+    fn linked_chat_is_part_of_voice_room_metadata() {
+        let room: Channel = serde_json::from_value(serde_json::json!({
+            "id": "c_voice", "name": "Lobby", "type": "voice",
+            "room": "s-lobby", "linkedTextChannelId": "c_voice-chat",
+            "position": 10
+        })).unwrap();
+        assert!(room.is_voice());
+        assert_eq!(room.linked_text_channel_id.as_deref(), Some("c_voice-chat"));
+        let linked: Channel = serde_json::from_value(serde_json::json!({
+            "id": "c_voice-chat", "name": "Lobby-chat", "type": "text",
+            "position": 11
+        })).unwrap();
+        assert!(!linked.is_voice());
+        assert_eq!(linked.linked_text_channel_id, None);
     }
 }

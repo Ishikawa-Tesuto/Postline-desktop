@@ -130,6 +130,7 @@ impl Workspace {
                 );
         };
 
+        let voice_room = self.voice_room_for_chat(&channel.id);
         let header = div()
             .id("channel-toolbar")
             .flex()
@@ -147,7 +148,7 @@ impl Workspace {
                     .items_center()
                     .gap_3()
                     .min_w(px(0.0))
-                    .child(channel_title(channel).font_weight(gpui::FontWeight::BOLD))
+                    .child(channel_title(voice_room.unwrap_or(channel)).font_weight(gpui::FontWeight::BOLD))
                     .children(channel.topic.as_ref().map(|topic| {
                         let text = topic.clone();
                         div()
@@ -188,6 +189,19 @@ impl Workspace {
                     .items_center()
                     .flex_shrink_0()
                     .gap_2()
+                    .when(voice_room.is_some(), |tools| {
+                        tools.child(
+                            Button::new("voice-chat-popout")
+                                .compact()
+                                .label(tr("voice.chat_popout"))
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    if let Some(room) = view.channel.as_ref()
+                                        .and_then(|current| view.voice_room_for_chat(&current.id)).cloned() {
+                                        view.toggle_floating_voice_chat(room, window, cx);
+                                    }
+                                })),
+                        )
+                    })
                     .when(!self.live && !self.connection.is_empty(), |tools| {
                         tools.child(
                             div()
@@ -216,6 +230,24 @@ impl Workspace {
             );
 
         area.child(header)
+            .when(voice_room.is_some(), |area| {
+                let participants = voice_room.and_then(|room| {
+                    (self.voice.channel_id.as_deref() == Some(room.id.as_str()))
+                        .then_some(self.voice.people.as_slice())
+                }).unwrap_or(&[]);
+                area.child(div().flex().flex_wrap().items_center().gap_2()
+                    .px_3().py_2().border_b_1().border_color(colors.border)
+                    .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(tr("voice.participants")))
+                    .children(participants.iter().map(|person| {
+                        div().px_2().py_1().rounded(Theme::global(cx).radius)
+                            .bg(colors.list_active).text_xs().child(person.name.clone())
+                    }))
+                    .when(participants.is_empty(), |bar| {
+                        bar.child(div().text_xs().text_color(colors.muted_foreground)
+                            .child(tr("voice.connecting")))
+                    }))
+            })
             .when(self.live && self.timeline.items().is_empty(), |area| {
                 area.child(
                     div()

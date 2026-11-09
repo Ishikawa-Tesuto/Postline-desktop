@@ -520,6 +520,8 @@ impl Workspace {
         self.account_mini_open = false;
         self.presence_pending = false;
         self.presence_mode = "online".into();
+        self.voice.leave();
+        self.close_floating_voice_chat(cx);
         self.session = None;
         self.embed_drafts.clear();
         self.embed_editor = None;

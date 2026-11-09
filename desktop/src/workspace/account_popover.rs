@@ -141,11 +141,19 @@ impl Workspace {
             &self.popover_triggers.presence
         };
         let bounds = trigger.lock().ok().and_then(|bounds| *bounds)?;
-        let right = crate::appearance::themes::ThemeLibrary::layout(cx)
-            .positions
-            .navigation
-            == crate::appearance::themes::Side::Right;
-        let (position, corner) = above_trigger(bounds, right);
+        // A floating account panel can occupy any corner. Anchor to its
+        // *painted* button bounds and open toward available window space.
+        let right = f32::from(bounds.origin.x) > f32::from(window.viewport_size().width) * 0.5;
+        let below = f32::from(bounds.origin.y) < f32::from(window.viewport_size().height) * 0.5;
+        let (position, corner) = if below {
+            if right {
+                (bounds.bottom_right() + gpui::point(px(0.), px(6.)), gpui::Corner::TopRight)
+            } else {
+                (bounds.bottom_left() + gpui::point(px(0.), px(6.)), gpui::Corner::TopLeft)
+            }
+        } else {
+            above_trigger(bounds, right)
+        };
         let style = Style::get(
             if popup.content == Content::Account {
                 Kind::Popover

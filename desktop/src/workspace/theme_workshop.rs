@@ -1099,7 +1099,30 @@ impl Workspace {
             })
             .when(state.section == Section::Layout, |body| {
                 let positions = document.layout.positions;
-                body.children(
+                body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .rounded(Theme::global(cx).radius)
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.sidebar)
+                        .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(tr("layout.floating_title")))
+                        .child(div().text_xs().text_color(colors.muted_foreground)
+                            .child(tr("layout.floating_description")))
+                        .child(
+                            Button::new("edit-floating-elements")
+                                .label(tr("layout.open_editor"))
+                                .disabled(busy)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.start_layout_editor(window, cx);
+                                })),
+                        ),
+                )
+                .children(
                     [
                         (tr("themes.navigation"), positions.navigation, 0),
                         (tr("common.members"), positions.members, 1),

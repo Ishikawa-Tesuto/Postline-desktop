@@ -11,7 +11,7 @@ use super::{
     render::{channel_title, icon_button},
     Workspace,
 };
-use crate::server_icons::{ADD, SETTINGS};
+use crate::server_icons::{ADD, CHAT, SETTINGS};
 
 #[derive(Clone)]
 struct LayoutItem {
@@ -60,7 +60,9 @@ impl Workspace {
         let selected = self
             .channel
             .as_ref()
-            .is_some_and(|active| active.id == item.id);
+            .is_some_and(|active| active.id == item.id)
+            || (channel.is_voice() && (self.voice.channel_id.as_deref() == Some(item.id.as_str())
+                || (self.channel.as_ref().map(|c| c.id.as_str()) == channel.linked_text_channel_id.as_deref())));
         let group = SharedString::from(format!("channel-row-{}", item.id));
         let manage = self.can_manage_channels();
         let settings = self.can_change_channel_access();
@@ -69,11 +71,15 @@ impl Workspace {
         let colors = theme.colors;
         let radius = theme.radius;
         let select = channel.clone();
+        let voice_channel = channel.is_voice();
+        let participant_channel = channel.id.clone();
+        let voice_active = voice_channel && self.voice.channel_id.as_deref() == Some(channel.id.as_str());
         let edit = channel.clone();
+        let chat_room = channel.clone();
         let menu_channel = channel.clone();
         let drag = item.clone();
         let target = item.clone();
-        div()
+        let row = div()
             .id(group.clone())
             .group(group.clone())
             .w_full()
@@ -156,9 +162,22 @@ impl Workspace {
                             }),
                     )
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        view.select_channel(select.clone(), window, cx);
+                        if voice_channel {
+                            view.open_voice_room(select.clone(), window, cx);
+                        } else {
+                            view.select_channel(select.clone(), window, cx);
+                        }
                     })),
             )
+            .when(voice_channel, |row| {
+                row.child(
+                    icon_button("voice-row-open-chat", tr("voice.chat_popout"), CHAT)
+                        .size(px(24.0))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.toggle_floating_voice_chat(chat_room.clone(), window, cx);
+                        })),
+                )
+            })
             .when(settings || manage, |row| {
                 row.child(
                     div()
@@ -182,7 +201,14 @@ impl Workspace {
                                 })),
                         ),
                 )
-            })
+            });
+        let people = self.voice_people(&participant_channel, cx);
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(row)
+            .when(voice_active, |column| column.child(people))
     }
 
     pub(super) fn category_toolbar(

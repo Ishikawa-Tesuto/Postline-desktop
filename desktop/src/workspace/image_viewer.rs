@@ -77,12 +77,13 @@ fn decode(bytes: Vec<u8>) -> anyhow::Result<Loaded> {
     for pixel in pixels.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
-    let rendered = if matches!(format, gpui::ImageFormat::Gif) {
+    let animation = if matches!(format, gpui::ImageFormat::Gif) {
         crate::server_icons::decode_full_gif(&bytes)
-            .ok_or_else(|| anyhow::anyhow!(tr("viewer.unsupported_image")))?
     } else {
-        Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]))
+        None
     };
+    let rendered =
+        animation.unwrap_or_else(|| Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])));
     Ok(Loaded {
         bytes: Arc::new(bytes),
         image: rendered,
