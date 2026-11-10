@@ -235,6 +235,9 @@ impl Workspace {
                     (self.voice.channel_id.as_deref() == Some(room.id.as_str()))
                         .then_some(self.voice.people.as_slice())
                 }).unwrap_or(&[]);
+                let unavailable = voice_room.is_some_and(|room| {
+                    self.voice.unavailable_channel_id.as_deref() == Some(room.id.as_str())
+                });
                 area.child(div().flex().flex_wrap().items_center().gap_2()
                     .px_3().py_2().border_b_1().border_color(colors.border)
                     .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD)
@@ -243,7 +246,11 @@ impl Workspace {
                         div().px_2().py_1().rounded(Theme::global(cx).radius)
                             .bg(colors.list_active).text_xs().child(person.name.clone())
                     }))
-                    .when(participants.is_empty(), |bar| {
+                    .when(unavailable, |bar| {
+                        bar.child(div().text_sm().text_color(colors.muted_foreground)
+                            .child(tr("voice.temporarily_unavailable")))
+                    })
+                    .when(!unavailable && participants.is_empty(), |bar| {
                         bar.child(div().text_xs().text_color(colors.muted_foreground)
                             .child(tr("voice.connecting")))
                     }))

@@ -755,6 +755,7 @@
     "voice.signaling_misroute": "Сервер голосовой связи настроен неправильно: запросы LiveKit попадают в API Postline. Проверьте LIVEKIT_PUBLIC_URL и маршрутизацию /rtc в Caddy.",
     "voice.sound_off": "Включить звук",
     "voice.sound_on": "Заглушить",
-    "voice.voice_panel": "Голосовая связь"
+    "voice.voice_panel": "Голосовая связь",
+    "voice.temporarily_unavailable": "Голосовая связь временно недоступна"
   }
 }

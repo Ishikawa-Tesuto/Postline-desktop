@@ -747,6 +747,7 @@
     "voice.signaling_misroute": "Voice server is misconfigured: LiveKit requests are reaching the Postline API. Check LIVEKIT_PUBLIC_URL and the /rtc route in Caddy.",
     "voice.sound_off": "Undeafen",
     "voice.sound_on": "Deafen",
-    "voice.voice_panel": "Voice call"
+    "voice.voice_panel": "Voice call",
+    "voice.temporarily_unavailable": "Voice is temporarily unavailable"
   }
 }

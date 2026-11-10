@@ -364,6 +364,11 @@ impl Channel {
 }
 
 #[derive(Clone, Deserialize)]
+pub struct VoiceStatus {
+    pub enabled: bool,
+}
+
+#[derive(Clone, Deserialize)]
 pub struct VoiceJoin {
     pub url: String,
     pub token: String,
@@ -1549,6 +1554,11 @@ impl Api {
         )
         .await?;
         Ok(ack.item)
+    }
+
+    /// Check server-side voice availability before asking for a LiveKit token.
+    pub async fn voice_status(&self, session: &Session) -> Result<VoiceStatus> {
+        response(self.get(session, &["voice", "status"]).await?).await
     }
 
     /// Room names and permission checks remain server-authoritative.

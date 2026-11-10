@@ -41,6 +41,7 @@ enum Event {
     Microphone(bool),
     Deafened(bool),
     Failed(String),
+    Unavailable,
     Disconnected,
 }
 
@@ -52,6 +53,9 @@ pub(super) struct Voice {
     pub people: Vec<Person>,
     pub microphone_muted: bool,
     pub deafened: bool,
+    // Only used to show a persistent informational banner in the voice room.
+    // This is not an active voice connection and must not create a call overlay.
+    pub unavailable_channel_id: Option<String>,
     generation: u64,
     commands: Option<mpsc::UnboundedSender<Command>>,
 }
@@ -66,6 +70,7 @@ impl Default for Voice {
             people: Vec::new(),
             microphone_muted: true, // Avoid broadcasting unexpectedly on join.
             deafened: false,
+            unavailable_channel_id: None,
             generation: 0,
             commands: None,
         }
@@ -85,6 +90,7 @@ impl Voice {
         self.people.clear();
         self.microphone_muted = true;
         self.deafened = false;
+        self.unavailable_channel_id = None;
     }
 }
 
@@ -141,13 +147,38 @@ async fn run_room(
     mut commands: mpsc::UnboundedReceiver<Command>,
     events: mpsc::UnboundedSender<Event>,
 ) {
+    // Preflight: when the VDS is in text-only mode, never start WebRTC.
+    let status = tokio::select! {
+        result = api.voice_status(&session) => result,
+        _ = until_leave(&mut commands) => return,
+    };
+    match status {
+        Ok(status) if !status.enabled => {
+            let _ = events.send(Event::Unavailable);
+            return;
+        }
+        Ok(_) => {},
+        Err(error) => {
+            let _ = events.send(Event::Failed(error.to_string()));
+            return;
+        }
+    }
     let join = tokio::select! {
         result = api.join_voice(&session, &channel_id) => result,
         _ = until_leave(&mut commands) => return,
     };
     let join = match join {
         Ok(join) => join,
-        Err(error) => { let _ = events.send(Event::Failed(error.to_string())); return; }
+        Err(error) => {
+            // A deployment may be disabled between preflight and token minting.
+            let event = if postline_core::auth_error_code(&error) == Some("voice_temporarily_unavailable") {
+                Event::Unavailable
+            } else {
+                Event::Failed(error.to_string())
+            };
+            let _ = events.send(event);
+            return;
+        }
     };
     let address = ws_address(&join.url);
     let connect = tokio::select! {
@@ -245,7 +276,7 @@ impl Workspace {
         ));
         cx.spawn_in(window, async move |view, cx| {
             while let Some(event) = event_rx.recv().await {
-                let done = matches!(event, Event::Failed(_) | Event::Disconnected);
+                let done = matches!(event, Event::Failed(_) | Event::Unavailable | Event::Disconnected);
                 let _ = view.update_in(cx, |view, _, cx| {
                     if view.voice.generation != generation {
                         return;
@@ -258,6 +289,12 @@ impl Workspace {
                         Event::People(people) => view.voice.people = people,
                         Event::Microphone(value) => view.voice.microphone_muted = value,
                         Event::Deafened(value) => view.voice.deafened = value,
+                        Event::Unavailable => {
+                            let channel_id = view.voice.channel_id.clone();
+                            view.voice.leave();
+                            view.voice.unavailable_channel_id = channel_id;
+                            view.notice = None;
+                        }
                         Event::Failed(message) => {
                             view.voice.leave();
                             let display = if message.contains("Cannot GET /rtc")
@@ -351,7 +388,7 @@ impl Workspace {
     pub(super) fn voice_people(&self, channel_id: &str, cx: &Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let mut list = div().flex().flex_col().pl(px(36.)).pb_1().gap_1();
-        if self.voice.channel_id.as_deref() == Some(channel_id) {
+        if self.voice.phase == Phase::Connected && self.voice.channel_id.as_deref() == Some(channel_id) {
             for person in &self.voice.people {
                 list = list.child(
                     div().text_xs().text_color(colors.muted_foreground).truncate()
@@ -376,9 +413,11 @@ mod tests {
         let mut voice = Voice::default();
         voice.channel_id = Some("one".into());
         voice.phase = Phase::Connecting;
+        voice.unavailable_channel_id = Some("one".into());
         voice.leave();
         assert_eq!(voice.phase, Phase::Disconnected);
         assert_eq!(voice.channel_id, None);
+        assert!(voice.unavailable_channel_id.is_none());
         assert!(voice.microphone_muted);
     }
 }
