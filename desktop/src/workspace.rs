@@ -48,16 +48,18 @@ use gpui::{
 };
 use gpui_component::input::InputState;
 use postline_core::{
-    watch_channel, watch_presence, Api, Category, Channel, Delta, GatewayEvent, History, Member,
+    Api, Category, Channel, Delta, GatewayEvent, History, Member,
     PresenceEvent, Server, ServerAccess, Session, Timeline, TimelineChange, PAGE_SIZE,
 };
 use tokio::{
     runtime::Handle,
-    sync::{mpsc, watch, Semaphore},
-    task::AbortHandle,
+    sync::{watch, Semaphore},
 };
 
-use crate::server_icons::decode_icon;
+use crate::{
+    background::{BackgroundGateway, OutgoingResult},
+    server_icons::decode_icon,
+};
 
 const MESSAGE_LIMIT: usize = 2000;
 
@@ -133,6 +135,7 @@ pub struct Workspace {
     account_popup_sequence: u64,
     folder_popup_surface: Entity<render::WorkspaceSurface>,
     api: Api,
+    background: BackgroundGateway,
     runtime: Handle,
     email: Entity<InputState>,
     username: Entity<InputState>,
@@ -208,6 +211,8 @@ pub struct Workspace {
     voice_chat: voice_chat::VoiceChat,
     timeline: Timeline,
     list: ListState,
+    // The keystroke observer must follow the actual native window.
+    window_keystrokes: Option<gpui::Subscription>,
     // Independent scroll positions/momentum for each visible vertical surface.
     dm_wheel: smooth_scroll::VerticalWheel,
     friends_wheel: smooth_scroll::VerticalWheel,
@@ -224,8 +229,6 @@ pub struct Workspace {
     server_revision: u64,
     channel_revision: u64,
     stream_revision: u64,
-    watch: Option<AbortHandle>,
-    presence_watch: Option<AbortHandle>,
     presence_activity: Option<watch::Sender<bool>>,
     last_ui_activity: Instant,
     presence_mode: String,
@@ -245,21 +248,20 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(api: Api, proxy_settings: postline_core::ProxySettings, runtime: Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(api: Api, proxy_settings: postline_core::ProxySettings, runtime: Handle, background: BackgroundGateway, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let workspace = cx.entity();
         let handle = window.window_handle();
-        cx.observe_keystrokes(move |view, event, window, cx| {
+        let window_keystrokes = cx.observe_keystrokes(move |view, event, window, cx| {
             if window.window_handle() == handle {
                 if view.note_ui_activity() {
                     cx.notify();
                 }
                 view.focus_composer_on_typing(event, window, cx);
             }
-        })
-        .detach();
+        });
         let weak = workspace.downgrade();
         window.defer(cx, move |window, cx| {
-            let _ = weak.update(cx, |view, cx| view.restore_login(window, cx));
+            let _ = weak.update(cx, |view, cx| view.resume_or_restore(window, cx));
         });
         let draft = cx.new(|cx| {
             InputState::new(window, cx)
@@ -324,8 +326,14 @@ impl Workspace {
                         }
                         cx.notify();
                     }
-                    if at_bottom && !view.looking_at_history {
-                        view.mark_current_read(cx);
+                    if !view.looking_at_history && view.session.is_some() {
+                        if at_bottom {
+                            view.mark_current_read(cx);
+                        } else {
+                            // A message becomes read when it enters the visible
+                            // viewport, not only when scrolling to the bottom.
+                            view.mark_visible_read(event.visible_range.end, cx);
+                        }
                     }
                 }
             });
@@ -383,6 +391,7 @@ impl Workspace {
                 render::WorkspaceSurface::FolderPopup(workspace.downgrade())
             }),
             api,
+            background,
             runtime,
             email: cx.new(|cx| InputState::new(window, cx).placeholder(tr("common.email"))),
             username: cx.new(|cx| InputState::new(window, cx).placeholder(tr("app.username"))),
@@ -466,6 +475,7 @@ impl Workspace {
             voice_chat: voice_chat::VoiceChat::new(window, cx),
             timeline: Timeline::default(),
             list,
+            window_keystrokes: Some(window_keystrokes),
             dm_wheel: smooth_scroll::VerticalWheel::default(),
             friends_wheel: smooth_scroll::VerticalWheel::default(),
             rail_wheel: smooth_scroll::VerticalWheel::default(),
@@ -481,8 +491,6 @@ impl Workspace {
             server_revision: 0,
             channel_revision: 0,
             stream_revision: 0,
-            watch: None,
-            presence_watch: None,
             presence_activity: None,
             last_ui_activity: Instant::now(),
             presence_mode: "online".into(),
@@ -500,6 +508,47 @@ impl Workspace {
             attachments: Default::default(),
             notice: None,
         }
+    }
+
+    /// The root window was closed while Postline stayed in the tray. Reattach
+    /// its existing Workspace to the new window instead of logging in again or
+    /// losing the selected chat, open settings, local drafts, or voice-room UI.
+    /// Window-scoped GPUI tasks must be restarted: they refer to a destroyed
+    /// native window and otherwise stop receiving server notifications.
+    pub(crate) fn reattach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = window.window_handle();
+        self.window_keystrokes = Some(cx.observe_keystrokes(move |view, event, window, cx| {
+            if window.window_handle() == handle {
+                if view.note_ui_activity() {
+                    cx.notify();
+                }
+                view.focus_composer_on_typing(event, window, cx);
+            }
+        }));
+
+        // This subscribes a new UI receiver to the same background Gateway.
+        // BackgroundGateway::attach will NOT restart an existing network session.
+        if self.session.is_some() {
+            self.start_global_presence(window, cx);
+            // Authoritative HTTP snapshots close gaps while no UI receiver
+            // existed. A saved Workspace is not assumed to be current.
+            self.refresh_inbox_badges(cx);
+            self.refresh_home(cx);
+        }
+        if let Some(channel_id) = self.channel.as_ref().map(|c| c.id.clone()) {
+            self.start_channel_watcher(channel_id, window, cx);
+        }
+        self.resume_floating_voice_chat(window, cx);
+        // Pending window-scoped operations no longer have completion callbacks.
+        // Reset their busy indicators rather than leaving controls locked.
+        self.server_action_pending = false;
+        self.invite_pending = false;
+        self.members_loading = false;
+        self.channels_pending = false;
+        self.send_pending = false;
+        self.voice_chat.sending = false;
+        self.voice_chat.dragging = None;
+        cx.notify();
     }
 
     /// Only an actual idle/active transition needs a workspace repaint.
@@ -547,10 +596,6 @@ impl Workspace {
 
     /// Starts when the account signs in, not when a channel is selected.
     fn start_global_presence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.load_notifications(cx);
-        if let Some(watch) = self.presence_watch.take() {
-            watch.abort();
-        }
         let Some(session) = self.session.clone() else {
             return;
         };
@@ -568,6 +613,7 @@ impl Workspace {
                     return;
                 }
                 if let Ok(Ok(status)) = result {
+                    view.background.update_presence_mode(status.clone());
                     view.presence_mode = status;
                     cx.notify();
                 }
@@ -576,16 +622,50 @@ impl Workspace {
         .detach();
 
         self.last_ui_activity = Instant::now();
-        let (activity_tx, activity_rx) = watch::channel(false);
+        let (mut receiver, activity_tx, snapshot) =
+            self.background.attach(self.api.clone(), session);
         self.presence_activity = Some(activity_tx);
-        let (sender, mut receiver) = mpsc::channel(128);
-        let watch = self.runtime.spawn(watch_presence(
-            self.api.clone(),
-            session,
-            sender,
-            activity_rx,
-        ));
-        self.presence_watch = Some(watch.abort_handle());
+        self.start_outgoing_listener(window, cx);
+        // Replay compacted account state while the native window was absent.
+        // The same lock used to create this snapshot installed the receiver,
+        // so new events follow it in order and cannot vanish between the two.
+        if let Some(preferences) = snapshot.notifications {
+            if preferences.revision >= self.notifications.preferences.revision {
+                self.notifications.preferences = preferences;
+                self.notifications.loaded = true;
+                self.notifications.error = None;
+            }
+        }
+        if let Some(mode) = snapshot.own_mode {
+            if !self.presence_pending {
+                self.presence_mode = mode;
+            }
+        }
+        for (target_id, status) in snapshot.users {
+            if target_id != user_id {
+                self.home.update_friend_presence(&target_id, &status);
+                if let Some(Ok(members)) = &mut self.server_members {
+                    for member in members {
+                        if member.user_id == target_id { member.status = Some(status.clone()); }
+                    }
+                }
+            }
+        }
+        for (channel_id, last_read) in snapshot.read_receipts {
+            self.apply_inbox_read(&channel_id, last_read, cx);
+        }
+        // Server invalidations accumulated while the window was closed must be
+        // applied even though the Gateway never disconnected.
+        for (server_id, flags) in snapshot.server_changes {
+            if flags & 8 != 0 { self.refresh_server_list(window, cx); }
+            if flags & 1 != 0 { self.apply_server_change(&server_id, "server", window, cx); }
+            if flags & 2 != 0 { self.apply_server_change(&server_id, "layout", window, cx); }
+            if flags & 4 != 0 { self.apply_server_change(&server_id, "members", window, cx); }
+        }
+        if snapshot.inbox_revision > 0 {
+            self.inbox.dirty = true;
+        }
+        self.load_notifications(cx);
         cx.spawn_in(window, async move |view, cx| {
             while let Some(event) = receiver.recv().await {
                 let result = view.update_in(cx, |view, window, cx| {
@@ -594,17 +674,30 @@ impl Workspace {
                     }
                     match event {
                         PresenceEvent::Connected => {
-                            // Reject pre-reconnect HTTP preferences; the gateway
-                            // pushes the current account settings after every READY.
-                            view.notifications.loaded = false;
-                            view.notifications.revision += 1;
+                            // A reconnect might have missed events. Refresh the
+                            // authoritative server projection as well as inbox.
                             view.load_inbox(false, cx);
+                            view.refresh_server_list(window, cx);
+                            if view.server.is_some() {
+                                view.refresh_server_info(cx);
+                                view.reload_layout(None, window, cx);
+                                view.refresh_server_members(cx);
+                            }
                         }
-                        PresenceEvent::InboxUpdate => view.invalidate_inbox(cx),
+                        PresenceEvent::InboxUpdate => {
+                            view.invalidate_inbox(cx);
+                            view.refresh_inbox_badges(cx);
+                        },
                         PresenceEvent::ReadState {
                             channel_id,
                             last_read_id,
-                        } => view.apply_inbox_read(&channel_id, last_read_id, cx),
+                        } => {
+                            view.apply_inbox_read(&channel_id, last_read_id, cx);
+                            view.refresh_inbox_badges(cx);
+                        }
+                        PresenceEvent::ServerState { server_id, scope } => {
+                            view.apply_server_change(&server_id, &scope, window, cx);
+                        }
                         PresenceEvent::Update {
                             user_id: ref target,
                             status: ref next,
@@ -625,6 +718,7 @@ impl Workspace {
                         }
                         PresenceEvent::NotificationSettings(preferences) => {
                             if preferences.revision >= view.notifications.preferences.revision {
+                                view.background.update_notifications(preferences.clone());
                                 view.notifications.preferences = preferences;
                                 view.notifications.error = None;
                             }
@@ -646,6 +740,73 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    /// Respond to an account-wide server invalidation without switching away
+    /// from the selected server or rebuilding the active message timeline.
+    fn apply_server_change(
+        &mut self, server_id: &str, scope: &str,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if matches!(scope, "removed" | "servers") {
+            self.refresh_server_list(window, cx);
+            return;
+        }
+        if self.server.as_ref().is_none_or(|server| server.id != server_id) {
+            // A non-selected server will be fetched when it is selected.
+            // Server name/icon in the rail is refreshed separately.
+            if scope == "server" {
+                self.refresh_server_list(window, cx);
+            }
+            return;
+        }
+        match scope {
+            "server" => self.refresh_server_info(cx),
+            "layout" => self.reload_layout(None, window, cx),
+            "members" => self.refresh_server_members(cx),
+            "permissions" => {
+                self.refresh_server_info(cx);
+                self.reload_layout(None, window, cx);
+                self.refresh_server_members(cx);
+                // The roles editor is its own snapshot of the same data.
+                if self.modal.as_ref().is_some_and(|modal|
+                    matches!(&modal.content, modals::ModalContent::ServerSettings(_)))
+                {
+                    self.load_settings_roles(false, window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Refresh the sidebar's server list without discarding open conversations.
+    /// Losing access to the selected server is the only case that closes it.
+    fn refresh_server_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else { return; };
+        let account = self.account_revision;
+        let api = self.api.clone();
+        let request = self.runtime.spawn(async move { api.servers(&session).await });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = request.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.account_revision != account { return; }
+                let Ok(Ok(servers)) = result else { return; };
+                let previous = std::mem::replace(&mut view.servers, servers);
+                for server in &view.servers {
+                    if !previous.iter().any(|old| old.id == server.id && old.icon == server.icon) {
+                        view.server_icons.remove(&server.id);
+                        view.load_server_icon(server, cx);
+                    }
+                }
+                let active = view.server.as_ref().map(|server| server.id.clone());
+                if let Some(active) = active {
+                    if !view.servers.iter().any(|server| server.id == active) {
+                        view.clear_server(window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn set_global_presence(&mut self, status: &'static str, cx: &mut Context<Self>) {
@@ -672,6 +833,7 @@ impl Workspace {
                 view.presence_pending = false;
                 match result {
                     Ok(Ok(saved)) => {
+                        view.background.update_presence_mode(saved.clone());
                         view.presence_mode = saved;
                     }
                     Ok(Err(error)) => view.notice = Some(error.to_string()),
@@ -925,9 +1087,7 @@ impl Workspace {
         self.jump_pending = false;
         self.history_replay = None;
         self.read_request_up_to = 0;
-        if let Some(watch) = self.watch.take() {
-            watch.abort();
-        }
+        self.background.stop_channel();
         self.channel_revision += 1;
         self.channel = None;
         self.live = false;
@@ -992,20 +1152,23 @@ impl Workspace {
     }
 
     fn select_channel(&mut self, channel: Channel, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        if self.session.is_none() {
             return;
-        };
+        }
         self.clear_channel(window, cx);
         let id = channel.id.clone();
         self.channel = Some(channel);
         self.restore_composer_draft(window, cx);
         self.connection = postline_core::locale::Text::key("app.connecting");
+        self.start_channel_watcher(id, window, cx);
+        cx.notify();
+    }
+
+    fn start_channel_watcher(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else { return; };
         let revision = self.channel_revision;
-        let (sender, mut receiver) = mpsc::channel(128);
-        let watch = self
-            .runtime
-            .spawn(watch_channel(self.api.clone(), session, id, sender));
-        self.watch = Some(watch.abort_handle());
+        // Window attachment only: network worker and timeline cache survive X.
+        let mut receiver = self.background.attach_channel(self.api.clone(), session, id);
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = receiver.recv().await {
                 let result = this.update_in(cx, |view, window, cx| {
@@ -1090,8 +1253,11 @@ impl Workspace {
                         self.home.note_dm_message(message, false);
                     }
                 }
-                if matches!(delta, Delta::Create(_)) && !self.history_at_bottom {
-                    self.new_messages_away = self.new_messages_away.saturating_add(1);
+                if let Delta::Create(message) = &delta {
+                    let own = self.session.as_ref().is_some_and(|session| message.author_id == session.user.id);
+                    if !own && !self.history_at_bottom {
+                        self.new_messages_away = self.new_messages_away.saturating_add(1);
+                    }
                 }
                 if let Some(pending) = &mut self.older {
                     if delta.id() < pending.before {
@@ -1228,28 +1394,39 @@ impl Workspace {
             return;
         }
         self.jump_to_unread = false;
-        let index = self
-            .timeline
-            .items()
-            .partition_point(|message| message.id <= last_read);
-        if index < self.timeline.items().len() {
+        let me = self.session.as_ref().map(|session| session.user.id.as_str()).unwrap_or("");
+        let index = self.timeline.items().iter().position(|message|
+            message.id > last_read && message.author_id != me
+        );
+        if let Some(index) = index {
             self.history_at_bottom = false;
             self.list.scroll_to_reveal_item(index);
+            // The target is the first unread message: opening it acknowledges
+            // that message, not messages later in the timeline.
+            let id = self.timeline.items()[index].id;
+            self.mark_read_up_to(id, cx);
             cx.notify();
         }
     }
 
-    /// Only mark messages read after the bottom is visible. Never mark future
-    /// messages by omitting the ID, and never mark old context pages as latest.
     fn mark_current_read(&mut self, cx: &mut Context<Self>) {
-        if !self.history_at_bottom || self.looking_at_history {
-            return;
+        if !self.history_at_bottom || self.looking_at_history { return; }
+        if let Some(last) = self.timeline.items().last() {
+            self.mark_read_up_to(last.id, cx);
         }
-        let (Some(session), Some(channel), Some(last)) = (
-            self.session.clone(),
-            self.channel.as_ref(),
-            self.timeline.items().last(),
-        ) else {
+    }
+
+    fn mark_visible_read(&mut self, visible_end: usize, cx: &mut Context<Self>) {
+        if self.looking_at_history || visible_end == 0 { return; }
+        if let Some(message) = self.timeline.items().get(visible_end.saturating_sub(1)) {
+            self.mark_read_up_to(message.id, cx);
+        }
+    }
+
+    /// Only acknowledge a concrete message ID the user has navigated to.
+    /// Never ask the API to mark the whole channel by omitting messageId.
+    fn mark_read_up_to(&mut self, id: u64, cx: &mut Context<Self>) {
+        let (Some(session), Some(channel)) = (self.session.clone(), self.channel.as_ref()) else {
             return;
         };
         let previous = channel
@@ -1257,7 +1434,6 @@ impl Workspace {
             .as_deref()
             .and_then(|id| id.parse::<u64>().ok())
             .unwrap_or(0);
-        let id = last.id;
         if id <= previous || id <= self.read_request_up_to {
             return;
         }
@@ -1265,6 +1441,7 @@ impl Workspace {
         let revision = self.channel_revision;
         self.read_request_up_to = id;
         let api = self.api.clone();
+        let own_user_id = session.user.id.clone();
         let request = self
             .runtime
             .spawn(async move { api.mark_read(&session, &channel_id, id).await });
@@ -1277,16 +1454,28 @@ impl Workspace {
                 match result {
                     Ok(Ok(())) => {
                         if let Some(channel) = &mut view.channel {
+                            let current = channel.last_read_message_id.as_deref()
+                                .and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
+                            if id <= current { return; }
                             channel.last_read_message_id = Some(id.to_string());
-                            channel.unread_count = 0;
+                            // Do not clear every unread on a partial scroll.
+                            // The server will recompute the exact remaining total.
+                            let remaining = view.timeline.items().iter()
+                                .filter(|message| message.id > id && message.author_id != own_user_id)
+                                .count() as u64;
+                            channel.unread_count = remaining;
                             for item in &mut view.channels {
                                 if item.id == channel.id {
                                     item.last_read_message_id = Some(id.to_string());
-                                    item.unread_count = 0;
+                                    item.unread_count = remaining;
                                 }
                             }
-                            view.home.mark_dm_read(&channel.id, id);
+                            if remaining == 0 { view.home.mark_dm_read(&channel.id, id); }
+                            view.inbox.read_through(&channel.id, id);
                         }
+                        // The authoritative unread count also includes messages
+                        // outside the currently loaded history window.
+                        view.refresh_inbox_badges(cx);
                         cx.notify();
                     }
                     _ => {
@@ -1490,6 +1679,53 @@ impl Workspace {
         }
     }
 
+    /// A new native window only subscribes to terminal send results. The send
+    /// itself is performed and retained by the background account service.
+    fn start_outgoing_listener(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let revision = self.account_revision;
+        let (mut receiver, completed) = self.background.attach_outgoing();
+        for event in completed {
+            self.apply_outgoing_result(event, cx);
+        }
+        cx.spawn_in(window, async move |view, cx| {
+            while let Some(event) = receiver.recv().await {
+                let result = view.update_in(cx, |view, _, cx| {
+                    if view.account_revision != revision {
+                        return false;
+                    }
+                    view.apply_outgoing_result(event, cx);
+                    cx.notify();
+                    true
+                });
+                if !matches!(result, Ok(true)) { break; }
+            }
+        }).detach();
+    }
+
+    fn apply_outgoing_result(&mut self, event: OutgoingResult, cx: &mut Context<Self>) {
+        let nonce = event.nonce().to_owned();
+        match event {
+            OutgoingResult::Sent { channel_id, message, .. } => {
+                self.reconcile_outbox_message(&message, cx);
+                if self.channel.as_ref().is_some_and(|ch| ch.id == channel_id)
+                    && !self.looking_at_history
+                {
+                    self.receive(GatewayEvent::Delta(Delta::Create(message)), cx);
+                }
+            }
+            OutgoingResult::Failed { channel_id, error, .. } => {
+                if let Some(item) = self.outbox.get_mut(&channel_id)
+                    .and_then(|items| items.iter_mut().find(|item| item.nonce == nonce))
+                {
+                    item.sending = false;
+                    item.error = Some(error);
+                    self.schedule_draft_save(cx);
+                }
+            }
+        }
+        self.background.acknowledge_outgoing(&nonce);
+    }
+
     fn start_outgoing_request(
         &mut self,
         session: Session,
@@ -1498,11 +1734,6 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let api = self.api.clone();
-        let account_revision = self.account_revision;
-        let nonce = outgoing.nonce.clone();
-        let channel_for_request = channel_id.clone();
-        // Persist the nonce before making the request. Disk IO runs off the
-        // GPUI thread, and a failed persistence aborts the network request.
         let writer = self.draft_writer.clone();
         let snapshot = writer.snapshot(
             &session.user.id,
@@ -1510,55 +1741,38 @@ impl Workspace {
             self.embed_drafts.clone(),
             self.outbox.clone(),
         );
-        let request = self.runtime.spawn(async move {
-            let snapshot = snapshot?;
-            tokio::task::spawn_blocking(move || writer.commit(snapshot)).await??;
-            api.send(
-                &session,
-                &channel_for_request,
-                &outgoing.content,
-                &outgoing.embeds,
-                outgoing.reply_to,
-                &outgoing.nonce,
-                &outgoing.media,
-            )
-            .await
+        let nonce = outgoing.nonce.clone();
+        let request_channel = channel_id.clone();
+        let request_session = session.clone();
+        let fallback_channel = channel_id.clone();
+        let fallback_nonce = nonce.clone();
+        let accepted = self.background.dispatch_outgoing(&session, channel_id, nonce, async move {
+            // Commit the nonce first: a retry after a crash must never create
+            // a second logical message on the server.
+            let result: anyhow::Result<postline_core::Message> = async {
+                let snapshot = snapshot?;
+                tokio::task::spawn_blocking(move || writer.commit(snapshot)).await??;
+                api.send(
+                    &request_session,
+                    &request_channel,
+                    &outgoing.content,
+                    &outgoing.embeds,
+                    outgoing.reply_to,
+                    &outgoing.nonce,
+                    &outgoing.media,
+                ).await
+            }.await;
+            result.map_err(|err| err.to_string())
         });
-        cx.spawn(async move |this, cx| {
-            let result = request.await;
-            let _ = this.update(cx, |view, cx| {
-                if view.account_revision != account_revision {
-                    return;
-                }
-                match result {
-                    Ok(Ok(message)) => {
-                        view.reconcile_outbox_message(&message, cx);
-                        if view.channel.as_ref().is_some_and(|ch| ch.id == channel_id)
-                            && !view.looking_at_history
-                        {
-                            view.receive(GatewayEvent::Delta(Delta::Create(message)), cx);
-                        }
-                    }
-                    error => {
-                        if let Some(item) = view
-                            .outbox
-                            .get_mut(&channel_id)
-                            .and_then(|items| items.iter_mut().find(|item| item.nonce == nonce))
-                        {
-                            item.sending = false;
-                            item.error = Some(match error {
-                                Ok(Err(error)) => error.to_string(),
-                                Err(error) => error.to_string(),
-                                Ok(Ok(_)) => unreachable!(),
-                            });
-                            view.schedule_draft_save(cx);
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        if !accepted {
+            if let Some(item) = self.outbox.get_mut(&fallback_channel)
+                .and_then(|items| items.iter_mut().find(|item| item.nonce == fallback_nonce))
+            {
+                item.sending = false;
+                item.error = Some(tr("security.your_session_has_ended_sign_in_again").into());
+                self.schedule_draft_save(cx);
+            }
+        }
         cx.notify();
     }
 
@@ -1674,9 +1888,8 @@ impl Workspace {
 impl Drop for Workspace {
     fn drop(&mut self) {
         self.flush_drafts();
-        if let Some(watch) = self.watch.take() {
-            watch.abort();
-        }
+        // Channel worker belongs to BackgroundGateway; the Workspace may
+        // disappear while the account continues to run without a window.
     }
 }
 

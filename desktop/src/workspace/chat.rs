@@ -992,9 +992,12 @@ fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &A
         .and_then(|channel| channel.last_read_message_id.as_deref())
         .and_then(|id| id.parse::<u64>().ok())
         .unwrap_or(0);
-    let is_first_unread = message.id > last_read
-        && (previous.is_some_and(|previous| previous.id <= last_read)
-            || (index == 0 && workspace.before.is_none()));
+    let own_id = workspace.session.as_ref().map(|session| session.user.id.as_str()).unwrap_or("");
+    let is_first_unread = message.id > last_read && message.author_id != own_id
+        && (index > 0 || workspace.before.is_none())
+        && !workspace.timeline.items()[..index].iter().any(|earlier|
+            earlier.id > last_read && earlier.author_id != own_id
+        );
     let name = author_name(workspace, message);
     let selectable = !message.content.is_empty();
     let replied_to = message

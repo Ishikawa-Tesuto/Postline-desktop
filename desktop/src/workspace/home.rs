@@ -380,7 +380,7 @@ impl Workspace {
         }));
     }
 
-    fn refresh_home(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_home(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             return;
         };

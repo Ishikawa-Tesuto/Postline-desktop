@@ -470,7 +470,7 @@ impl Workspace {
         }
     }
 
-    fn load_settings_roles(&mut self, create: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn load_settings_roles(&mut self, create: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !(self.can_manage_server() || self.server_access.manage_roles) {
             return;
         }

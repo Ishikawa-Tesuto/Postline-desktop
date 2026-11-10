@@ -129,6 +129,7 @@ impl Workspace {
         if changed && self.session.is_some() {
             // Existing sockets still reference the previous Api: abort/restart
             // both watchers, then re-fetch the open channel's snapshot.
+            self.background.transport_changed();
             self.start_global_presence(window, cx);
             if let Some(channel) = self.channel.clone() {
                 self.select_channel(channel, window, cx);

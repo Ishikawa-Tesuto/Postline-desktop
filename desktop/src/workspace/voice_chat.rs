@@ -20,7 +20,7 @@ pub(super) struct VoiceChat {
     messages: Timeline,
     input: gpui::Entity<InputState>,
     loading: bool,
-    sending: bool,
+    pub(super) sending: bool,
     error: Option<String>,
     generation: u64,
     watcher: Option<AbortHandle>,
@@ -88,13 +88,30 @@ impl Workspace {
 
     pub(super) fn open_floating_voice_chat(&mut self, room: Channel, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = room.linked_text_channel_id.as_ref().filter(|id| !id.is_empty()).cloned() else { return; };
-        let Some(session) = self.session.clone() else { return; };
+        if self.session.is_none() { return; }
         self.voice_chat.stop();
         self.voice_chat.input.update(cx, |input, cx| input.set_value("", window, cx));
         self.voice_chat.open = true;
         self.voice_chat.channel_id = Some(id.clone());
         self.voice_chat.room_name = room.name;
         self.voice_chat.loading = true;
+        self.start_floating_voice_chat_watcher(id, window, cx);
+        cx.notify();
+    }
+
+    /// Reattach the existing popover's message stream after the native window
+    /// has been recreated. Do not clear the open room or its pending draft.
+    pub(super) fn resume_floating_voice_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.voice_chat.open { return; }
+        let Some(id) = self.voice_chat.channel_id.clone() else { return; };
+        self.start_floating_voice_chat_watcher(id, window, cx);
+    }
+
+    fn start_floating_voice_chat_watcher(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else { return; };
+        if let Some(previous) = self.voice_chat.watcher.take() {
+            previous.abort();
+        }
         let generation = self.voice_chat.generation;
         let account_revision = self.account_revision;
         let (sender, mut receiver) = mpsc::channel(128);
@@ -131,7 +148,6 @@ impl Workspace {
                 if !matches!(result, Ok(true)) { break; }
             }
         }).detach();
-        cx.notify();
     }
 
     pub(super) fn close_floating_voice_chat(&mut self, cx: &mut Context<Self>) {

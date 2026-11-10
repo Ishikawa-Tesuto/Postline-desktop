@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Package the locally built Linux executable (not an AppImage).
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+version="${1:-0.1.0-alpha.1}"
+arch="$(uname -m)"
+name="Postline-${version}-linux-${arch}"
+output="${PWD}/dist"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  binary="${CARGO_TARGET_DIR}/release/postline-desktop"
+else
+  binary="${PWD}/target/release/postline-desktop"
+fi
+cargo build --release --locked -p postline-desktop
+[[ -f "$binary" ]] || { echo "Missing release binary: $binary" >&2; exit 1; }
+mkdir -p "$output/$name"
+install -m 755 "$binary" "$output/$name/postline-desktop"
+install -m 644 desktop/assets/tray.png "$output/$name/postline.png"
+cat > "$output/$name/run-postline.sh" <<'RUN'
+#!/usr/bin/env bash
+set -e
+cd "$(dirname "${BASH_SOURCE[0]}")"
+exec ./postline-desktop "$@"
+RUN
+chmod +x "$output/$name/run-postline.sh"
+cat > "$output/$name/README.txt" <<'README'
+Postline Linux portable alpha
+Run: ./run-postline.sh
+The application uses the system's shared libraries (including GPUI/graphics
+and desktop libraries). This is NOT a universal AppImage or Flatpak.
+Test the binary on the target Linux distributions before distributing.
+README
+# Document external dependencies instead of silently assuming portability.
+ldd "$binary" > "$output/$name/linked-libraries.txt" || true
+rm -f "$output/${name}.tar.gz"
+tar -C "$output" -czf "$output/${name}.tar.gz" "$name"
+sha256sum "$output/${name}.tar.gz" > "$output/${name}.tar.gz.sha256"
+echo "Packaged: $output/${name}.tar.gz"

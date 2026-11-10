@@ -934,7 +934,7 @@ impl Workspace {
                 .child(settings_card(tr("settings.language_list"), tr("settings.language_hint"), cx)
                     .children(crate::locale::Language::ALL.iter().copied().enumerate().map(|(index, language)| {
                         let current = language == options.language;
-                        super::controls::row_button(format!("setting-language-{index}"))
+                        super::controls::row_button(("setting-language", index))
                             .w_full()
                             .justify_between()
                             .selected(current)

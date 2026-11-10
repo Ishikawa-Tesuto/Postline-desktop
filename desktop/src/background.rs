@@ -1,0 +1,663 @@
+//! Long-lived account connection and event state, independent of GPUI windows.
+//!
+//! The UI is an optional subscriber. Account-wide events always update a small
+//! background snapshot, even when no window exists. Reopening Postline receives
+//! this snapshot before it starts processing live events again.
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    future::Future,
+    sync::{Arc, Mutex},
+    time::{Instant, SystemTime, UNIX_EPOCH, Duration},
+};
+
+use postline_core::{
+    watch_channel, watch_presence, Api, GatewayEvent, History, Message,
+    NotificationPreferences, PresenceEvent, Session, Timeline,
+};
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, watch},
+    task::AbortHandle,
+};
+
+use crate::desktop_notifications;
+
+const MAX_PRESENCE_ENTRIES: usize = 2048;
+const MAX_READ_RECEIPTS: usize = 2048;
+const MAX_NOTIFICATION_IDS: usize = 1024;
+const MAX_CHANNEL_MESSAGES: usize = 200;
+const MAX_OUTGOING_RESULTS: usize = 256;
+
+/// Reconstructed state rather than a queue of stale messages. It can be applied
+/// when the UI opens without replaying every event received while windowless.
+#[derive(Clone, Default)]
+pub(crate) struct BackgroundSnapshot {
+    pub(crate) inbox_revision: u64,
+    pub(crate) read_receipts: HashMap<String, u64>,
+    pub(crate) users: HashMap<String, String>,
+    pub(crate) own_mode: Option<String>,
+    pub(crate) notifications: Option<NotificationPreferences>,
+    /// Scope flags per server, compacted while there is no native window.
+    pub(crate) server_changes: HashMap<String, u8>,
+}
+
+impl BackgroundSnapshot {
+    fn record(&mut self, event: &PresenceEvent) {
+        match event {
+            PresenceEvent::Connected | PresenceEvent::InboxUpdate => {
+                self.inbox_revision = self.inbox_revision.wrapping_add(1);
+            }
+            PresenceEvent::ReadState { channel_id, last_read_id } => {
+                if !self.read_receipts.contains_key(channel_id)
+                    && self.read_receipts.len() >= MAX_READ_RECEIPTS
+                {
+                    // The HTTP inbox/channel refresh remains authoritative.
+                    if let Some(key) = self.read_receipts.keys().next().cloned() {
+                        self.read_receipts.remove(&key);
+                    }
+                }
+                self.read_receipts.entry(channel_id.clone())
+                    .and_modify(|old| *old = (*old).max(*last_read_id))
+                    .or_insert(*last_read_id);
+            }
+            PresenceEvent::Update { user_id, status } => {
+                if !self.users.contains_key(user_id) && self.users.len() >= MAX_PRESENCE_ENTRIES {
+                    if let Some(key) = self.users.keys().next().cloned() {
+                        self.users.remove(&key);
+                    }
+                }
+                self.users.insert(user_id.clone(), status.clone());
+            }
+            PresenceEvent::Preference(status) => self.own_mode = Some(status.clone()),
+            PresenceEvent::NotificationSettings(preferences) => {
+                self.update_notifications(preferences.clone());
+            }
+            PresenceEvent::Notification(_) => {
+                // Message notifications can arrive without a separate inbox event.
+                self.inbox_revision = self.inbox_revision.wrapping_add(1);
+            }
+            PresenceEvent::ServerState { server_id, scope } => {
+                const MAX_SERVER_CHANGES: usize = 512;
+                if self.server_changes.len() >= MAX_SERVER_CHANGES && !self.server_changes.contains_key(server_id) {
+                    // Reconnection still obtains an authoritative server list.
+                    if let Some(old) = self.server_changes.keys().next().cloned() {
+                        self.server_changes.remove(&old);
+                    }
+                }
+                let flag = match scope.as_str() {
+                    "server" => 1,
+                    "layout" => 2,
+                    "members" => 4,
+                    "permissions" => 1 | 2 | 4,
+                    "servers" | "removed" => 8,
+                    _ => 0,
+                };
+                *self.server_changes.entry(server_id.clone()).or_default() |= flag;
+            }
+        }
+    }
+
+    fn update_notifications(&mut self, incoming: NotificationPreferences) {
+        if self.notifications.as_ref().is_none_or(|saved| incoming.revision >= saved.revision) {
+            self.notifications = Some(incoming);
+        }
+    }
+}
+
+/// A channel stream belongs to the account, not a GPUI window. Only the
+/// optional UI subscriber is replaced when a native window is recreated.
+struct ChannelStream {
+    id: String,
+    session_id: String,
+    generation: u64,
+    worker: AbortHandle,
+    ui_updates: Option<mpsc::Sender<GatewayEvent>>,
+    cache: ChannelCache,
+}
+
+#[derive(Default)]
+struct ChannelCache {
+    timeline: Timeline,
+    has_snapshot: bool,
+    status: ChannelStatus,
+}
+
+#[derive(Default)]
+enum ChannelStatus {
+    #[default]
+    Connecting,
+    Ready,
+    Retrying(String),
+    Stopped(String),
+    Unavailable,
+    SessionEnded,
+}
+
+impl ChannelCache {
+    fn record(&mut self, event: &GatewayEvent) {
+        match event {
+            GatewayEvent::Snapshot(history) => {
+                self.timeline.replace(history.items.clone());
+                self.has_snapshot = true;
+                self.status = ChannelStatus::Ready;
+            }
+            GatewayEvent::Delta(delta) => {
+                // The socket is still authoritative while all native windows
+                // are closed, including edits and deletions.
+                self.timeline.apply(delta.clone());
+            }
+            GatewayEvent::Retrying(reason) => self.status = ChannelStatus::Retrying(reason.clone()),
+            GatewayEvent::Stopped(reason) => self.status = ChannelStatus::Stopped(reason.clone()),
+            GatewayEvent::ChannelUnavailable => self.status = ChannelStatus::Unavailable,
+            GatewayEvent::SessionEnded => self.status = ChannelStatus::SessionEnded,
+        }
+        // This is a hot-channel cache, not an unbounded history database.
+        if self.timeline.items().len() > MAX_CHANNEL_MESSAGES {
+            let keep_from = self.timeline.items().len() - MAX_CHANNEL_MESSAGES;
+            let recent = self.timeline.items()[keep_from..].to_vec();
+            self.timeline.replace(recent);
+        }
+    }
+
+    fn replay_to(&self, tx: &mpsc::Sender<GatewayEvent>) {
+        if self.has_snapshot {
+            let _ = tx.try_send(GatewayEvent::Snapshot(History {
+                items: self.timeline.items().to_vec(),
+            }));
+        }
+        match &self.status {
+            ChannelStatus::Connecting | ChannelStatus::Ready => {}
+            ChannelStatus::Retrying(reason) => { let _ = tx.try_send(GatewayEvent::Retrying(reason.clone())); }
+            ChannelStatus::Stopped(reason) => { let _ = tx.try_send(GatewayEvent::Stopped(reason.clone())); }
+            ChannelStatus::Unavailable => { let _ = tx.try_send(GatewayEvent::ChannelUnavailable); }
+            ChannelStatus::SessionEnded => { let _ = tx.try_send(GatewayEvent::SessionEnded); }
+        }
+    }
+}
+
+/// Completion of a network send, kept until the UI applies the result.
+/// The network request does not depend on the native window or a GPUI task.
+#[derive(Clone)]
+pub(crate) enum OutgoingResult {
+    Sent { channel_id: String, nonce: String, message: Message },
+    Failed { channel_id: String, nonce: String, error: String },
+}
+
+impl OutgoingResult {
+    pub(crate) fn nonce(&self) -> &str {
+        match self {
+            Self::Sent { nonce, .. } | Self::Failed { nonce, .. } => nonce,
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    api: Option<Api>,
+    session: Option<Session>,
+    ui_updates: Option<mpsc::Sender<PresenceEvent>>,
+    activity: Option<watch::Sender<bool>>,
+    worker: Option<AbortHandle>,
+    channel: Option<ChannelStream>,
+    channel_generation: u64,
+    outgoing_ui: Option<mpsc::Sender<OutgoingResult>>,
+    outgoing_tasks: HashMap<String, AbortHandle>,
+    outgoing_results: HashMap<String, OutgoingResult>,
+    outgoing_order: VecDeque<String>,
+    generation: u64,
+    snapshot: BackgroundSnapshot,
+    notification_seen: HashSet<u64>,
+    notification_order: VecDeque<u64>,
+    last_alert: HashMap<String, Instant>,
+}
+
+impl State {
+    /// Whether a notification should be delivered directly by the background
+    /// service, without a Workspace or any native window.
+    fn background_alert(&mut self, event: &PresenceEvent) -> Option<(String, String)> {
+        let PresenceEvent::Notification(notification) = event else {
+            return None;
+        };
+        let message = &notification.message;
+        let user_id = &self.session.as_ref()?.user.id;
+        if message.author_id == user_id.as_str() || !self.notification_seen.insert(message.id) {
+            return None;
+        }
+        self.notification_order.push_back(message.id);
+        while self.notification_order.len() > MAX_NOTIFICATION_IDS {
+            if let Some(id) = self.notification_order.pop_front() {
+                self.notification_seen.remove(&id);
+            }
+        }
+
+        // When the UI is attached, its existing active-channel suppression and
+        // notification delivery remain the owner of desktop alerts.
+        if self.ui_updates.is_some() || self.snapshot.own_mode.as_deref() == Some("dnd") {
+            return None;
+        }
+        let preferences = self.snapshot.notifications.as_ref()?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)
+            .unwrap_or_default().as_millis() as i64;
+        if !preferences.allows(notification, now) {
+            return None;
+        }
+        if self.last_alert.get(&message.channel_id)
+            .is_some_and(|time| time.elapsed() < Duration::from_secs(2))
+        {
+            return None;
+        }
+        self.last_alert.retain(|_, time| time.elapsed() < Duration::from_secs(60));
+        self.last_alert.insert(message.channel_id.clone(), Instant::now());
+        Some(desktop_notifications::message_text(notification, preferences.global.preview))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct BackgroundGateway {
+    runtime: Handle,
+    state: Arc<Mutex<State>>,
+}
+
+impl BackgroundGateway {
+    pub(crate) fn new(runtime: Handle) -> Self {
+        Self { runtime, state: Arc::new(Mutex::new(State::default())) }
+    }
+
+    pub(crate) fn session(&self) -> Option<Session> {
+        self.state.lock().unwrap().session.clone()
+    }
+
+    pub(crate) fn api(&self) -> Option<Api> {
+        self.state.lock().unwrap().api.clone()
+    }
+
+    /// Called after GPUI destroys the native window. The socket and state stay
+    /// alive; the next attachment never sees messages meant for the old view.
+    pub(crate) fn detach_ui(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.ui_updates = None;
+        state.outgoing_ui = None;
+        if let Some(channel) = state.channel.as_mut() {
+            channel.ui_updates = None;
+        }
+    }
+
+    /// Return the latest channel history to a new native window, then stream
+    /// subsequent messages. No new WebSocket is created for a reattachment.
+    pub(crate) fn attach_channel(
+        &self,
+        api: Api,
+        session: Session,
+        channel_id: String,
+    ) -> mpsc::Receiver<GatewayEvent> {
+        let (tx, rx) = mpsc::channel(256);
+        let mut state = self.state.lock().unwrap();
+        if let Some(channel) = state.channel.as_mut() {
+            if channel.id == channel_id && channel.session_id == session.details.id {
+                channel.cache.replay_to(&tx);
+                channel.ui_updates = Some(tx);
+                return rx;
+            }
+        }
+        if let Some(old) = state.channel.take() {
+            old.worker.abort();
+        }
+        state.channel_generation = state.channel_generation.wrapping_add(1);
+        let generation = state.channel_generation;
+        let (network_tx, mut network_rx) = mpsc::channel(256);
+        let weak_state = Arc::downgrade(&self.state);
+        let stream_id = channel_id.clone();
+        let session_id = session.details.id.clone();
+        let worker = self.runtime.spawn(async move {
+            let stream = watch_channel(api, session, stream_id, network_tx);
+            tokio::pin!(stream);
+            loop {
+                tokio::select! {
+                    _ = &mut stream => break,
+                    event = network_rx.recv() => {
+                        let Some(event) = event else { break; };
+                        let Some(arc) = weak_state.upgrade() else { break; };
+                        let ui = {
+                            let mut state = arc.lock().unwrap();
+                            let Some(channel) = state.channel.as_mut() else { break; };
+                            if channel.generation != generation { break; }
+                            channel.cache.record(&event);
+                            channel.ui_updates.clone()
+                        };
+                        if let Some(ui) = ui {
+                            // The independent cache already owns this event.
+                            // A slow view never blocks the network worker.
+                            let _ = ui.try_send(event);
+                        }
+                    }
+                }
+            }
+        });
+        state.channel = Some(ChannelStream {
+            id: channel_id,
+            session_id,
+            generation,
+            worker: worker.abort_handle(),
+            ui_updates: Some(tx),
+            cache: ChannelCache::default(),
+        });
+        rx
+    }
+
+    pub(crate) fn stop_channel(&self) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(channel) = state.channel.take() {
+            channel.worker.abort();
+        }
+    }
+
+    /// Subscribe a new window to completed sends. The result cache belongs to
+    /// the account: it survives X and is cleared on logout/session switch.
+    pub(crate) fn attach_outgoing(&self) -> (mpsc::Receiver<OutgoingResult>, Vec<OutgoingResult>) {
+        let (tx, rx) = mpsc::channel(512);
+        let mut state = self.state.lock().unwrap();
+        let completed = state.outgoing_order.iter()
+            .filter_map(|nonce| state.outgoing_results.get(nonce).cloned())
+            .collect();
+        state.outgoing_ui = Some(tx);
+        (rx, completed)
+    }
+
+    /// Outgoing network work is launched and owned by the account service.
+    /// A sign-out aborts it; closing a native window does not.
+    pub(crate) fn dispatch_outgoing<F>(
+        &self,
+        session: &Session,
+        channel_id: String,
+        nonce: String,
+        request: F,
+    ) -> bool
+    where
+        F: Future<Output = Result<Message, String>> + Send + 'static,
+    {
+        let mut state = self.state.lock().unwrap();
+        if !state.session.as_ref().is_some_and(|active| {
+            active.user.id == session.user.id && active.details.id == session.details.id
+        }) { return false; }
+        let background = self.clone();
+        let user_id = session.user.id.clone();
+        let session_id = session.details.id.clone();
+        let key = nonce.clone();
+        let worker = self.runtime.spawn(async move {
+            let result = request.await;
+            background.finish_outgoing(&user_id, &session_id, channel_id, nonce, result);
+        });
+        state.outgoing_tasks.insert(key, worker.abort_handle());
+        true
+    }
+
+    fn finish_outgoing(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        channel_id: String,
+        nonce: String,
+        result: Result<Message, String>,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        // An obsolete account's async result must never reach the next login.
+        if !state.session.as_ref().is_some_and(|s| {
+            s.user.id == user_id && s.details.id == session_id
+        }) { return; }
+        state.outgoing_tasks.remove(&nonce);
+        let completed = match result {
+            Ok(message) => OutgoingResult::Sent { channel_id, nonce: nonce.clone(), message },
+            Err(error) => OutgoingResult::Failed { channel_id, nonce: nonce.clone(), error },
+        };
+        if !state.outgoing_results.contains_key(&nonce) {
+            state.outgoing_order.push_back(nonce.clone());
+        }
+        state.outgoing_results.insert(nonce, completed.clone());
+        while state.outgoing_order.len() > MAX_OUTGOING_RESULTS {
+            if let Some(old) = state.outgoing_order.pop_front() {
+                state.outgoing_results.remove(&old);
+            }
+        }
+        if let Some(ui) = &state.outgoing_ui {
+            let _ = ui.try_send(completed);
+        }
+    }
+
+    pub(crate) fn acknowledge_outgoing(&self, nonce: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.outgoing_results.remove(nonce).is_some() {
+            state.outgoing_order.retain(|key| key != nonce);
+        }
+    }
+
+    pub(crate) fn update_notifications(&self, preferences: NotificationPreferences) {
+        self.state.lock().unwrap().snapshot.update_notifications(preferences);
+    }
+
+    pub(crate) fn update_presence_mode(&self, status: String) {
+        self.state.lock().unwrap().snapshot.own_mode = Some(status);
+    }
+
+    /// Attach a new native-window receiver to the existing global connection.
+    /// The snapshot is captured under the same lock as receiver installation,
+    /// so an event cannot fall between snapshot capture and subscription.
+    pub(crate) fn attach(
+        &self,
+        api: Api,
+        session: Session,
+    ) -> (mpsc::Receiver<PresenceEvent>, watch::Sender<bool>, BackgroundSnapshot) {
+        let (ui_tx, ui_rx) = mpsc::channel(128);
+        let mut state = self.state.lock().unwrap();
+        let reusable = state.session.as_ref().is_some_and(|previous| {
+            previous.details.id == session.details.id && previous.user.id == session.user.id
+        }) && state.worker.is_some();
+        state.ui_updates = Some(ui_tx);
+
+        if reusable {
+            let snapshot = state.snapshot.clone();
+            // A connected socket will not send READY a second time. Refresh
+            // authoritative HTTP data (inbox, channels) on reattachment.
+            if let Some(ui) = state.ui_updates.as_ref() {
+                let _ = ui.try_send(PresenceEvent::Connected);
+            }
+            return (ui_rx, state.activity.as_ref().unwrap().clone(), snapshot);
+        }
+
+        if let Some(old) = state.worker.take() { old.abort(); }
+        if let Some(old) = state.channel.take() { old.worker.abort(); }
+        state.generation = state.generation.wrapping_add(1);
+        let generation = state.generation;
+        state.snapshot = BackgroundSnapshot::default();
+        state.outgoing_ui = None;
+        for (_, task) in state.outgoing_tasks.drain() { task.abort(); }
+        state.outgoing_results.clear();
+        state.outgoing_order.clear();
+        state.notification_seen.clear();
+        state.notification_order.clear();
+        state.last_alert.clear();
+        let (activity_tx, activity_rx) = watch::channel(false);
+        let (network_tx, mut network_rx) = mpsc::channel(128);
+        let weak_state = Arc::downgrade(&self.state);
+        state.api = Some(api.clone());
+        state.session = Some(session.clone());
+        state.activity = Some(activity_tx.clone());
+        let worker = self.runtime.spawn(async move {
+            let stream = watch_presence(api, session, network_tx, activity_rx);
+            tokio::pin!(stream);
+            loop {
+                tokio::select! {
+                    _ = &mut stream => break,
+                    event = network_rx.recv() => {
+                        let Some(event) = event else { break; };
+                        let Some(arc) = weak_state.upgrade() else { break; };
+                        let (ui, background_alert) = {
+                            let mut state = arc.lock().unwrap();
+                            if state.generation != generation { break; }
+                            state.snapshot.record(&event);
+                            let alert = state.background_alert(&event);
+                            (state.ui_updates.clone(), alert)
+                        };
+                        if let Some((title, body)) = background_alert {
+                            // The OS notification must not block the socket's
+                            // ping/reconnect and incoming event processing.
+                            tokio::task::spawn_blocking(move || {
+                                if let Err(error) = desktop_notifications::desktop_alert(&title, &body) {
+                                    eprintln!("Postline background notification: {error}");
+                                }
+                            });
+                        }
+                        if let Some(ui) = ui {
+                            // Slow or suspended UI must not block the Gateway.
+                            let _ = ui.try_send(event);
+                        }
+                    }
+                }
+            }
+        });
+        state.worker = Some(worker.abort_handle());
+        (ui_rx, activity_tx, state.snapshot.clone())
+    }
+
+    /// The app will reconnect with the new transport on the next attach.
+    pub(crate) fn transport_changed(&self) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(task) = state.worker.take() { task.abort(); }
+        if let Some(old) = state.channel.take() { old.worker.abort(); }
+        state.generation = state.generation.wrapping_add(1);
+        state.ui_updates = None;
+        state.outgoing_ui = None;
+        state.activity = None;
+        state.api = None;
+        state.snapshot = BackgroundSnapshot::default();
+        // Keep the Session until the Workspace starts the new connection.
+    }
+
+    pub(crate) fn sign_out(&self) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(task) = state.worker.take() { task.abort(); }
+        if let Some(old) = state.channel.take() { old.worker.abort(); }
+        state.generation = state.generation.wrapping_add(1);
+        state.ui_updates = None;
+        state.outgoing_ui = None;
+        state.activity = None;
+        state.api = None;
+        state.session = None;
+        state.snapshot = BackgroundSnapshot::default();
+        for (_, task) in state.outgoing_tasks.drain() { task.abort(); }
+        state.outgoing_results.clear();
+        state.outgoing_order.clear();
+        state.notification_seen.clear();
+        state.notification_order.clear();
+        state.last_alert.clear();
+    }
+}
+
+impl Drop for BackgroundGateway {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.state) == 1 { self.sign_out(); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use postline_core::Delta;
+
+    #[test]
+    fn last_read_never_decreases() {
+        let mut state = BackgroundSnapshot::default();
+        for id in [100, 90, 120] {
+            state.record(&PresenceEvent::ReadState { channel_id: "chat".into(), last_read_id: id });
+        }
+        assert_eq!(state.read_receipts.get("chat"), Some(&120));
+    }
+
+    #[test]
+    fn presence_is_compacted_to_latest_status() {
+        let mut state = BackgroundSnapshot::default();
+        state.record(&PresenceEvent::Update { user_id: "alice".into(), status: "online".into() });
+        state.record(&PresenceEvent::Update { user_id: "alice".into(), status: "idle".into() });
+        assert_eq!(state.users.get("alice").map(String::as_str), Some("idle"));
+    }
+
+    #[test]
+    fn stale_notification_settings_do_not_replace_newer_rules() {
+        let mut snapshot = BackgroundSnapshot::default();
+        let mut newer = NotificationPreferences::default();
+        newer.revision = 7;
+        let mut stale = NotificationPreferences::default();
+        stale.revision = 3;
+        snapshot.update_notifications(newer);
+        snapshot.update_notifications(stale);
+        assert_eq!(snapshot.notifications.unwrap().revision, 7);
+    }
+
+    #[test]
+    fn server_invalidation_is_compacted_while_windowless() {
+        let mut snapshot = BackgroundSnapshot::default();
+        for scope in ["layout", "members", "server"] {
+            snapshot.record(&PresenceEvent::ServerState {
+                server_id: "server-one".into(), scope: scope.into(),
+            });
+        }
+        snapshot.record(&PresenceEvent::ServerState {
+            server_id: "server-two".into(), scope: "removed".into(),
+        });
+        assert_eq!(snapshot.server_changes.get("server-one"), Some(&(1 | 2 | 4)));
+        assert_eq!(snapshot.server_changes.get("server-two"), Some(&8));
+    }
+
+    #[test]
+    fn inbox_events_accumulate_while_windowless() {
+        let mut snapshot = BackgroundSnapshot::default();
+        snapshot.record(&PresenceEvent::Connected);
+        snapshot.record(&PresenceEvent::InboxUpdate);
+        assert_eq!(snapshot.inbox_revision, 2);
+    }
+
+    fn message(id: u64, content: &str) -> postline_core::Message {
+        postline_core::Message {
+            id, channel_id: "channel".into(), author_id: "user".into(),
+            author_avatar_url: None, client_nonce: None,
+            content: content.into(), embeds: Vec::new(), kind: "text".into(),
+            media: Vec::new(), ts: None, edited_at: None, reply_to_id: None,
+        }
+    }
+
+    #[test]
+    fn windowless_channel_cache_applies_deletes_and_edits() {
+        let mut state = ChannelCache::default();
+        state.record(&GatewayEvent::Snapshot(History { items: vec![message(1, "old")] }));
+        state.record(&GatewayEvent::Delta(Delta::Update(message(1, "edited"))));
+        state.record(&GatewayEvent::Delta(Delta::Create(message(2, "new"))));
+        assert_eq!(state.timeline.items()[0].content, "edited");
+        let delete: Delta = serde_json::from_value(serde_json::json!({
+            "t": "MESSAGE_DELETE", "d": { "id": "1", "channelId": "channel" }
+        })).unwrap();
+        state.record(&GatewayEvent::Delta(delete));
+        assert_eq!(state.timeline.items().len(), 1);
+        assert_eq!(state.timeline.items()[0].id, 2);
+    }
+
+    #[test]
+    fn windowless_channel_cache_is_bounded() {
+        let mut state = ChannelCache::default();
+        state.record(&GatewayEvent::Snapshot(History { items: vec![] }));
+        for id in 0..(MAX_CHANNEL_MESSAGES + 23) {
+            state.record(&GatewayEvent::Delta(Delta::Create(message(id as u64, "text"))));
+        }
+        assert_eq!(state.timeline.items().len(), MAX_CHANNEL_MESSAGES);
+        assert_eq!(state.timeline.items().last().unwrap().id, (MAX_CHANNEL_MESSAGES + 22) as u64);
+    }
+
+    #[test]
+    fn snapshot_caps_channel_history() {
+        let mut state = BackgroundSnapshot::default();
+        for i in 0..(MAX_READ_RECEIPTS + 50) {
+            state.record(&PresenceEvent::ReadState {
+                channel_id: format!("channel-{i}"), last_read_id: i as u64,
+            });
+        }
+        assert!(state.read_receipts.len() <= MAX_READ_RECEIPTS);
+    }
+}

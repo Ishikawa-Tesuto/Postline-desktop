@@ -240,6 +240,8 @@ pub enum PresenceEvent {
     Preference(String),
     Notification(Box<crate::MessageNotification>),
     NotificationSettings(crate::NotificationPreferences),
+    /// Server metadata changed; invalidate permission-checked HTTP projections.
+    ServerState { server_id: String, scope: String },
 }
 
 pub async fn watch_presence(
@@ -340,7 +342,26 @@ async fn watch_presence_once(
                 match frame {
                     Some(Ok(Frame::Text(text))) => {
                         if let Ok(message) = serde_json::from_str::<Value>(&text) {
-                            if message["t"] == "INBOX_UPDATE" {
+                            if message["t"] == "SERVER_STATE_CHANGED" {
+                                if let (Some(server_id), Some(scope)) =
+                                    (message["d"]["serverId"].as_str(), message["d"]["scope"].as_str())
+                                {
+                                    if matches!(scope, "server" | "layout" | "members" | "permissions" | "servers" | "removed") {
+                                        if updates.send(PresenceEvent::ServerState {
+                                            server_id: server_id.to_owned(), scope: scope.to_owned(),
+                                        }).await.is_err() { return Ok(()); }
+                                    }
+                                }
+                            } else if message["t"] == "SERVER_MEMBER_REMOVE" {
+                                if let (Some(server_id), Some(affected_id)) =
+                                    (message["d"]["serverId"].as_str(), message["d"]["userId"].as_str())
+                                {
+                                    let scope = if affected_id == session.user.id { "removed" } else { "members" };
+                                    if updates.send(PresenceEvent::ServerState {
+                                        server_id: server_id.to_owned(), scope: scope.to_owned(),
+                                    }).await.is_err() { return Ok(()); }
+                                }
+                            } else if message["t"] == "INBOX_UPDATE" {
                                 let _ = updates.try_send(PresenceEvent::InboxUpdate);
                             } else if message["t"] == "READ_STATE_UPDATE" {
                                 if let (Some(channel_id), Some(last_read_id)) = (message["d"]["channelId"].as_str(), message["d"]["lastReadMessageId"].as_str().and_then(|id| id.parse::<u64>().ok())) {

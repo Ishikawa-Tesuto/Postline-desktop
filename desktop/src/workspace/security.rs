@@ -269,6 +269,42 @@ impl Workspace {
         .detach();
     }
 
+    /// Recreate a Window without re-authenticating or replacing the global
+    /// Gateway session. The background account survives the old Workspace.
+    pub(super) fn resume_or_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.background.session() else {
+            self.restore_login(window, cx);
+            return;
+        };
+        self.login_pending = true;
+        let api = self.background.api().unwrap_or_else(|| self.api.clone());
+        self.api = api.clone();
+        let request = self.runtime.spawn(async move {
+            let servers = api.servers(&session).await;
+            (session, servers)
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = request.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.login_pending = false;
+                match result {
+                    Ok((session, Ok(servers))) => {
+                        view.open_session(session, servers, true, window, cx);
+                    }
+                    Ok((session, Err(error))) => {
+                        // An outage must not turn an existing in-memory account
+                        // into a signed-out login screen just because the UI
+                        // window was closed and reopened.
+                        view.open_session(session, Vec::new(), true, window, cx);
+                        view.notice = Some(format!("Не удалось загрузить серверы: {error}"));
+                        cx.notify();
+                    }
+                    Err(_) => view.restore_login(window, cx),
+                }
+            });
+        }).detach();
+    }
+
     pub(super) fn restore_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.login_pending || self.session.is_some() {
             return;
@@ -513,9 +549,7 @@ impl Workspace {
         self.delete_pending = false;
         self.dismiss_modal_now(window, cx);
         self.server_action_error = None;
-        if let Some(watch) = self.presence_watch.take() {
-            watch.abort();
-        }
+        self.background.sign_out();
         self.presence_activity = None;
         self.presence_menu_open = false;
         self.account_mini_open = false;

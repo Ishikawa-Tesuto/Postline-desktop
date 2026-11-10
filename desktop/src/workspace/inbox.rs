@@ -258,6 +258,20 @@ impl Workspace {
     pub(super) fn apply_inbox_read(&mut self, channel: &str, id: u64, cx: &mut Context<Self>) {
         self.inbox.read_through(channel, id);
         self.home.mark_dm_read(channel, id);
+        for entry in &mut self.channels {
+            if entry.id == channel {
+                let previous = entry.last_read_message_id.as_deref()
+                    .and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
+                if id > previous {
+                    entry.last_read_message_id = Some(id.to_string());
+                    // Exact totals are fetched asynchronously from the server.
+                    if self.timeline.items().last().is_some_and(|message|
+                        self.channel.as_ref().is_some_and(|active| active.id == channel)
+                        && message.id <= id)
+                    { entry.unread_count = 0; }
+                }
+            }
+        }
         if let Some(active) = self.channel.as_mut().filter(|c| c.id == channel) {
             let previous = active
                 .last_read_message_id
@@ -276,7 +290,7 @@ impl Workspace {
         }
         cx.notify();
     }
-    fn refresh_inbox_badges(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_inbox_badges(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             return;
         };
@@ -305,9 +319,28 @@ impl Workspace {
                         if let Ok(channels) = channels {
                             for current in &mut view.channels {
                                 if let Some(fresh) = channels.iter().find(|c| c.id == current.id) {
-                                    current.unread_count = fresh.unread_count;
-                                    current.last_read_message_id =
-                                        fresh.last_read_message_id.clone();
+                                    let current_read = current.last_read_message_id.as_deref()
+                                        .and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
+                                    let fresh_read = fresh.last_read_message_id.as_deref()
+                                        .and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
+                                    // An older HTTP response must never roll back a
+                                    // newer local/Gateway read acknowledgement.
+                                    if fresh_read >= current_read {
+                                        current.unread_count = fresh.unread_count;
+                                        current.last_read_message_id = fresh.last_read_message_id.clone();
+                                    }
+                                }
+                            }
+                            if let Some(active) = &mut view.channel {
+                                if let Some(fresh) = channels.iter().find(|c| c.id == active.id) {
+                                    let current_read = active.last_read_message_id.as_deref()
+                                        .and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
+                                    let fresh_read = fresh.last_read_message_id.as_deref()
+                                        .and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
+                                    if fresh_read >= current_read {
+                                        active.unread_count = fresh.unread_count;
+                                        active.last_read_message_id = fresh.last_read_message_id.clone();
+                                    }
                                 }
                             }
                         }

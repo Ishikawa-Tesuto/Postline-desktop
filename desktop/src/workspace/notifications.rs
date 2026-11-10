@@ -81,6 +81,7 @@ impl Workspace {
                 if view.notifications.revision == revision {
                     match result {
                         Ok(Ok(preferences)) => {
+                            view.background.update_notifications(preferences.clone());
                             view.notifications.preferences = preferences;
                             view.notifications.loaded = true;
                         }
@@ -131,6 +132,7 @@ impl Workspace {
                 match result {
                     Ok(Ok(preferences)) => {
                         if preferences.revision >= view.notifications.preferences.revision {
+                            view.background.update_notifications(preferences.clone());
                             view.notifications.preferences = preferences;
                         }
                         view.notifications.revision += 1;
@@ -221,39 +223,14 @@ impl Workspace {
         self.notifications
             .last_alert
             .insert(event.message.channel_id.clone(), Instant::now());
-        let title = if event.is_dm {
-            event.author_name.clone()
-        } else {
-            format!(
-                "{} · #{}",
-                event.server_name.as_deref().unwrap_or("Postline"),
-                event.channel_name
-            )
-        };
-        let body = if self.notifications.preferences.global.preview {
-            let text = if event.message.content.trim().is_empty() {
-                event
-                    .message
-                    .embeds
-                    .first()
-                    .and_then(|e| e.title.as_deref())
-                    .unwrap_or(tr("notifications.new_attachment"))
-                    .to_owned()
-            } else {
-                event.message.content.chars().take(240).collect()
-            };
-            if event.is_dm {
-                text
-            } else {
-                format!("{}: {text}", event.author_name)
-            }
-        } else {
-            tr("notifications.new_message").into()
-        };
+        let (title, body) = crate::desktop_notifications::message_text(
+            &event,
+            self.notifications.preferences.global.preview,
+        );
         let account = self.account_revision;
         let request = self
             .runtime
-            .spawn_blocking(move || desktop_alert(&title, &body));
+            .spawn_blocking(move || crate::desktop_notifications::desktop_alert(&title, &body));
         cx.spawn(async move |view,cx| {
             let result=request.await;
             let _=view.update(cx,|view,cx| {
@@ -534,53 +511,3 @@ impl Workspace {
 
 }
 
-fn desktop_alert(title: &str, body: &str) -> std::io::Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::process::{Command, Stdio};
-        // notify-send's body accepts markup; display messages as plain text.
-        let body = body
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
-        let mut child = Command::new("notify-send")
-            .args([
-                "--app-name=Postline",
-                "--expire-time=5000",
-                "--",
-                title,
-                &body,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let start = Instant::now();
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::other(tr("notifications.service_failed")))
-                };
-            }
-            if start.elapsed() > Duration::from_secs(5) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    tr("notifications.service_timed_out"),
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (title, body);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            tr("notifications.linux_required"),
-        ))
-    }
-}
