@@ -1,14 +1,15 @@
 mod api;
 mod embeds;
 mod gateway;
+mod proxy;
+pub use proxy::{ProxyMode, ProxySettings};
 pub mod locale;
 mod timeline;
 pub use embeds::{valid_url, Embed, EmbedAuthor, EmbedField, EmbedFooter};
 
 pub use api::{
-    auth_error_code, is_unauthorized, Api, Category, Channel, ChannelDraft, ChannelKind,
-    ChannelOverwrite, Config, DirectMessage, DmFolder, DmPreferences, History, Member, Profile,
-    Registration,
+    auth_error_code, is_unauthorized, AccountInfo, Api, Category, Channel, ChannelDraft, ChannelKind, ChannelOverwrite,
+    Config, DirectMessage, DmFolder, DmPreferences, History, Member, Profile, Registration,
     Relationship, RelationshipType, Role, RolePatch, SearchFilters, SearchHit, SearchPage, Server,
     ServerAccess, ServerPatch, ServerProfile, Session, SessionDetails, User, PAGE_SIZE,
 };

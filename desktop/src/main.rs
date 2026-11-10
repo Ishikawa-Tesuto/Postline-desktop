@@ -15,7 +15,8 @@ use workspace::Workspace;
 
 fn main() -> Result<()> {
     appearance::activate_saved_language();
-    let api = Api::new(Config::from_env()?)?;
+    let proxy_settings = workspace::load_proxy_settings();
+    let api = Api::new(Config::from_env()?.with_proxy(proxy_settings.clone()))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -44,7 +45,7 @@ fn main() -> Result<()> {
                             }
                         })
                         .detach();
-                    let view = cx.new(|cx| Workspace::new(api, handle, window, cx));
+                    let view = cx.new(|cx| Workspace::new(api, proxy_settings, handle, window, cx));
                     cx.new(|cx| Root::new(view, window, cx))
                 },
             );

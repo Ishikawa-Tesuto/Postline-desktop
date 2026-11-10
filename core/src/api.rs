@@ -11,14 +11,16 @@ use serde_json::json;
 use tokio::sync::Mutex;
 use url::{Host, Url};
 
-use crate::Message;
+use crate::{Message, ProxyMode, ProxySettings};
+use crate::proxy::ProxyEndpoint;
 
 pub const PAGE_SIZE: usize = 50;
-const DEFAULT_API: &str = "http://127.0.0.1:8080";
+const DEFAULT_API: &str = "https://postlineapi.tesutoidclub.ru";
 
 pub struct Config {
     api: Url,
     gateway: Url,
+    proxy: ProxySettings,
 }
 
 impl Config {
@@ -41,7 +43,14 @@ impl Config {
         };
         let mut gateway = append(&gateway_base, &["gateway"]);
         gateway.query_pairs_mut().append_pair("subscribe", "none");
-        Ok(Self { api, gateway })
+        Ok(Self { api, gateway, proxy: ProxySettings::default() })
+    }
+}
+
+impl Config {
+    pub fn with_proxy(mut self, proxy: ProxySettings) -> Self {
+        self.proxy = proxy;
+        self
     }
 }
 
@@ -83,6 +92,7 @@ pub struct Api {
     client: Client,
     base: Url,
     pub(crate) gateway: Url,
+    pub(crate) proxy: Option<ProxyEndpoint>,
 }
 
 #[derive(Clone)]
@@ -113,6 +123,23 @@ pub struct SessionDetails {
     pub created_at: i64,
     pub last_used_at: i64,
     pub expires_at: i64,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountInfo {
+    pub id: String,
+    pub username: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub discriminator: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub email_verified: bool,
+    #[serde(default)]
+    pub last_username_change_at: Option<i64>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -652,15 +679,24 @@ pub struct ServerProfile {
 
 impl Api {
     pub fn new(config: Config) -> Result<Self> {
-        let client = Client::builder()
+        let endpoint = config.proxy.endpoint(&config.gateway)?;
+        let builder = Client::builder()
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+            .redirect(reqwest::redirect::Policy::none());
+        // Explicit direct mode must not inherit HTTP(S)_PROXY from the environment.
+        let builder = match config.proxy.mode {
+            ProxyMode::Direct => builder.no_proxy(),
+            ProxyMode::System => builder,
+            ProxyMode::Http | ProxyMode::Socks5 => builder.no_proxy()
+                .proxy(endpoint.as_ref().expect("validated custom proxy").reqwest_proxy()?),
+        };
+        let client = builder.build()?;
         Ok(Self {
             client,
             base: config.api,
             gateway: config.gateway,
+            proxy: endpoint,
         })
     }
 
@@ -747,6 +783,39 @@ impl Api {
                 .json(&json!({ "refreshToken": session.refresh_token() })),
         )
         .await?;
+        Ok(())
+    }
+
+    /// Account credentials and username cooldown; read from the server, never from local cache.
+    pub async fn account_info(&self, session: &Session) -> Result<AccountInfo> {
+        response(self.get(session, &["me"]).await?).await
+    }
+
+    /// The discriminator is intentionally not exposed as a client-editable field.
+    pub async fn update_account_credentials(
+        &self,
+        session: &Session,
+        patch: serde_json::Value,
+    ) -> Result<AccountInfo> {
+        #[derive(Deserialize)]
+        struct Reply { user: AccountInfo }
+        let reply: Reply = response(
+            self.client.patch(append(&self.base, &["me"]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&patch)
+        ).await?;
+        Ok(reply.user)
+    }
+
+    /// Changing the password revokes all sessions, including the current session.
+    pub async fn change_account_password(
+        &self, session: &Session, old: &str, new: &str,
+    ) -> Result<()> {
+        let _: serde_json::Value = response(
+            self.client.patch(append(&self.base, &["me", "password"]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&json!({"oldPassword": old, "newPassword": new}))
+        ).await?;
         Ok(())
     }
 

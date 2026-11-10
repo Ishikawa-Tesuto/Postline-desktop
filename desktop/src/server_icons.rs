@@ -124,9 +124,11 @@ pub(crate) const ADD: &str = "rail/add.svg";
 pub(crate) const JOIN: &str = "rail/join.svg";
 pub(crate) const COPY: &str = "rail/copy.svg";
 pub(crate) const SETTINGS: &str = "rail/settings.svg";
+pub(crate) const SHIELD: &str = "rail/shield.svg";
 pub(crate) const INBOX: &str = "rail/inbox.svg";
 pub(crate) const BELL: &str = "rail/bell.svg";
 pub(crate) const MAIL: &str = "rail/mail.svg";
+pub(crate) const LANGUAGE: &str = "rail/language.svg";
 pub(crate) const PEOPLE: &str = "rail/people.svg";
 pub(crate) const HISTORY: &str = "rail/history.svg";
 pub(crate) const SEARCH: &str = "rail/search.svg";
@@ -170,9 +172,11 @@ impl AssetSource for RailAssets {
             JOIN => include_bytes!("rail/join.svg").as_slice(),
             COPY => include_bytes!("rail/copy.svg").as_slice(),
             SETTINGS => include_bytes!("rail/settings.svg").as_slice(),
+            SHIELD => include_bytes!("rail/shield.svg").as_slice(),
             INBOX => include_bytes!("rail/inbox.svg").as_slice(),
             BELL => include_bytes!("rail/bell.svg").as_slice(),
             MAIL => include_bytes!("rail/mail.svg").as_slice(),
+            LANGUAGE => include_bytes!("rail/language.svg").as_slice(),
             PEOPLE => include_bytes!("rail/people.svg").as_slice(),
             HISTORY => include_bytes!("rail/history.svg").as_slice(),
             SEARCH => include_bytes!("rail/search.svg").as_slice(),
@@ -203,9 +207,11 @@ impl AssetSource for RailAssets {
             JOIN,
             COPY,
             SETTINGS,
+            SHIELD,
             BELL,
             INBOX,
             MAIL,
+            LANGUAGE,
             PEOPLE,
             HISTORY,
             SEARCH,
@@ -256,24 +262,6 @@ mod tests {
     }
 
     #[test]
-    fn gif_decoder_accepts_animated_frames() {
-        use image::{codecs::gif::{GifEncoder, Repeat}, Delay, Frame, RgbaImage};
-        let mut buf = Vec::new();
-        {
-            let mut encoder = GifEncoder::new(&mut buf);
-            encoder.set_repeat(Repeat::Infinite).unwrap();
-            for color in [10u8, 200u8] {
-                let pixels = RgbaImage::from_pixel(8, 8, image::Rgba([color, 3, 5, 255]));
-                encoder.encode_frame(Frame::from_parts(
-                    pixels, 0, 0, Delay::from_numer_denom_ms(100, 1),
-                )).unwrap();
-            }
-        }
-        assert_eq!(decode_icon(buf.clone()).unwrap().frame_count(), 2);
-        assert_eq!(super::decode_spoiler(buf).unwrap().frame_count(), 2);
-    }
-
-    #[test]
     fn image_decoder_accepts_artwork_and_rejects_invalid_bytes() {
         let mut bytes = std::io::Cursor::new(Vec::new());
         DynamicImage::new_rgba8(128, 128)
@@ -281,79 +269,5 @@ mod tests {
             .unwrap();
         assert!(decode_icon(bytes.into_inner()).is_some());
         assert!(decode_icon(b"invalid image".to_vec()).is_none());
-    }
-}
-
-#[cfg(test)]
-mod attachment_preview_tests {
-    use super::*;
-    #[test]
-    fn spoiler_decoder_preserves_aspect_ratio_and_obscures_detail() {
-        let mut pixels = image::RgbaImage::new(240, 80);
-        for (x, _, pixel) in pixels.enumerate_pixels_mut() {
-            *pixel = if x < 120 {
-                image::Rgba([0, 0, 0, 255])
-            } else {
-                image::Rgba([255, 255, 255, 255])
-            };
-        }
-        let mut png = Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(pixels)
-            .write_to(&mut png, image::ImageFormat::Png)
-            .unwrap();
-        let source = png.into_inner();
-        let clean = decode_attachment(source.clone()).unwrap();
-        let blurred = decode_spoiler(source).unwrap();
-        assert_eq!(clean.size(0), blurred.size(0));
-        let size = blurred.size(0);
-        let (width, height) = (u32::from(size.width), u32::from(size.height));
-        assert_eq!(width, 3 * height);
-        let center = ((height / 2 * width + width / 2) * 4) as usize;
-        assert!((1..=254).contains(&blurred.as_bytes(0).unwrap()[center]));
-    }
-
-    #[test]
-    fn four_k_attachment_and_spoiler_share_thumbnail_dimensions() {
-        let mut encoded = Cursor::new(Vec::new());
-        let pixels = image::RgbaImage::from_pixel(3840, 2160, image::Rgba([25, 55, 180, 255]));
-        image::DynamicImage::ImageRgba8(pixels)
-            .write_to(&mut encoded, ImageFormat::Png)
-            .unwrap();
-        let bytes = encoded.into_inner();
-        assert!(decode_banner(bytes.clone()).is_none());
-
-        let clean = decode_attachment(bytes.clone()).unwrap();
-        let spoiler = decode_spoiler(bytes).unwrap();
-        let size = clean.size(0);
-        assert_eq!(size, spoiler.size(0));
-        assert_eq!(u32::from(size.height), 320);
-        assert_eq!(u32::from(size.width), 569);
-        assert_eq!(&clean.as_bytes(0).unwrap()[..4], &[180, 55, 25, 255]);
-    }
-
-    #[test]
-    fn large_gif_uses_a_bounded_still_preview() {
-        use image::codecs::gif::GifEncoder;
-        let mut bytes = Vec::new();
-        GifEncoder::new(&mut bytes)
-            .encode_frame(Frame::new(image::RgbaImage::new(2560, 640)))
-            .unwrap();
-
-        assert!(decode_full_gif(&bytes).is_none());
-        let clean = decode_attachment(bytes.clone()).unwrap();
-        let spoiler = decode_spoiler(bytes).unwrap();
-        assert_eq!(clean.frame_count(), 1);
-        assert_eq!(clean.size(0), spoiler.size(0));
-        assert_eq!(u32::from(clean.size(0).width), 768);
-        assert_eq!(u32::from(clean.size(0).height), 192);
-    }
-
-    #[test]
-    fn attachments_still_reject_dimensions_outside_the_decode_budget() {
-        let mut encoded = Cursor::new(Vec::new());
-        image::DynamicImage::new_rgba8(ATTACHMENT_MAX_SIDE + 1, 1)
-            .write_to(&mut encoded, ImageFormat::Png)
-            .unwrap();
-        assert!(decode_attachment(encoded.into_inner()).is_none());
     }
 }

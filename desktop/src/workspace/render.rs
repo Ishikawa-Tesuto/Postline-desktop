@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     appearance::{Panel, PRODUCT_NAME},
-    server_icons::{action_icon, initial, ADD, JOIN, MAIL, PEOPLE, SETTINGS},
+    server_icons::{action_icon, initial, ADD, JOIN, MAIL, PEOPLE, SETTINGS, SHIELD},
 };
 
 impl Render for Workspace {
@@ -187,6 +187,14 @@ impl Workspace {
             .items_center()
             .justify_center()
             .size_full()
+            .relative()
+            .child(
+                div().absolute().top(px(14.)).right(px(16.))
+                    .child(Button::new("login-proxy-settings").ghost().icon_only()
+                        .child(action_icon(SHIELD).size(px(20.)))
+                        .tooltip(tr("proxy.open_before_login"))
+                        .on_click(cx.listener(|view, _, window, cx| view.open_proxy_dialog(window, cx))))
+            )
             .child(
                 div()
                     .flex()

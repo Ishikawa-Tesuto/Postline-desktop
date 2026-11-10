@@ -350,6 +350,7 @@ impl Workspace {
             saved,
             ..Default::default()
         };
+        self.account_settings = super::account_settings::AccountSettings::new(window, cx);
         self.load_account_avatar(session.user.avatar_url.clone(), cx);
         self.session = Some(session);
         self.load_account_drafts();
@@ -520,12 +521,11 @@ impl Workspace {
         self.account_mini_open = false;
         self.presence_pending = false;
         self.presence_mode = "online".into();
-        self.voice.leave();
-        self.close_floating_voice_chat(cx);
         self.session = None;
         self.embed_drafts.clear();
         self.embed_editor = None;
         self.security = SecurityState::default();
+        self.account_settings = super::account_settings::AccountSettings::new(window, cx);
         self.account_avatar = None;
         self.account_mini_details = None;
         self.account_mini_banner = None;
@@ -625,7 +625,9 @@ impl Workspace {
             tr("settings.sessions_hint"),
             cx,
         )
-        .children(current.map(|session| self.session_row(session, true, cx)));
+        .children(current.map(|session| self.session_row(session, true, cx)))
+        .flex_shrink_0()
+        .max_h(px(180.));
         let other_card = super::modals::settings_card(
             tr("security.other_devices"),
             tr("settings.sessions_hint"),
@@ -640,7 +642,8 @@ impl Workspace {
                 },
             ))
         })
-        .children(others.map(|session| self.session_row(session, false, cx)));
+        .children(others.map(|session| self.session_row(session, false, cx)))
+        .flex_shrink_0();
         div()
             .w_full()
             .flex()

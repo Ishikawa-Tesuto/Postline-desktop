@@ -10,7 +10,7 @@ use tokio::{
     time,
 };
 use tokio_tungstenite::{
-    connect_async,
+    client_async_tls, connect_async,
     tungstenite::{client::IntoClientRequest, http::header, Message as Frame},
     MaybeTlsStream, WebSocketStream,
 };
@@ -109,7 +109,7 @@ async fn watch_once(
     request
         .headers_mut()
         .insert(header::AUTHORIZATION, authorization);
-    let (mut socket, _) = time::timeout(Duration::from_secs(10), connect_async(request))
+    let (mut socket, _) = time::timeout(Duration::from_secs(10), connect_gateway(api, request))
         .await
         .context(tr("errors.connection.gateway_timed_out"))?
         .context(tr("errors.connection.gateway_unavailable"))?;
@@ -275,7 +275,7 @@ async fn watch_presence_once(
         format!("Bearer {}", api.access_token(session).await?).parse::<header::HeaderValue>()?;
     token.set_sensitive(true);
     request.headers_mut().insert(header::AUTHORIZATION, token);
-    let (mut socket, _) = time::timeout(Duration::from_secs(10), connect_async(request))
+    let (mut socket, _) = time::timeout(Duration::from_secs(10), connect_gateway(api, request))
         .await
         .context(tr("errors.connection.presence_timeout"))??;
 
@@ -374,6 +374,22 @@ async fn watch_presence_once(
                     _ => {},
                 }
             }
+        }
+    }
+}
+
+// A WebSocket opened through tokio-tungstenite::connect_async ignores reqwest's
+// proxy policy. Use the *same* proxy that was configured for HTTP requests.
+async fn connect_gateway(
+    api: &Api,
+    request: tokio_tungstenite::tungstenite::http::Request<()>,
+) -> Result<(Socket, tokio_tungstenite::tungstenite::handshake::client::Response)> {
+    match &api.proxy {
+        None => connect_async(request).await.context("Direct gateway connection failed"),
+        Some(proxy) => {
+            let stream = proxy.tunnel(&api.gateway).await?;
+            client_async_tls(request, stream)
+                .await.context("Gateway handshake via proxy failed")
         }
     }
 }

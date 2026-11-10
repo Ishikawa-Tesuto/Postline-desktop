@@ -70,6 +70,7 @@ pub(super) enum ModalContent {
     Layout(LayoutDialog),
     DeleteMessage(u64),
     Settings(SettingsTab),
+    Proxy,
     Profile {
         card: Entity<ProfileCard>,
         own: bool,
@@ -81,16 +82,20 @@ pub(super) enum ModalContent {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsTab {
     Appearance,
+    Language,
     Chat,
+    Network,
     Notifications,
     Account,
     Security,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::Appearance,
+        Self::Language,
         Self::Chat,
+        Self::Network,
         Self::Notifications,
         Self::Account,
         Self::Security,
@@ -99,7 +104,9 @@ impl SettingsTab {
     fn id(self) -> &'static str {
         match self {
             Self::Appearance => "settings-appearance",
+            Self::Language => "settings-language",
             Self::Chat => "settings-chat",
+            Self::Network => "settings-network",
             Self::Notifications => "settings-notifications",
             Self::Account => "settings-account",
             Self::Security => "settings-security",
@@ -109,7 +116,9 @@ impl SettingsTab {
     fn icon(self) -> &'static str {
         match self {
             Self::Appearance => IMAGE,
+            Self::Language => crate::server_icons::LANGUAGE,
             Self::Chat => CHAT,
+            Self::Network => crate::server_icons::SHIELD,
             Self::Notifications => BELL,
             Self::Account => PEOPLE,
             Self::Security => MONITOR,
@@ -119,7 +128,9 @@ impl SettingsTab {
     fn description(self) -> &'static str {
         match self {
             Self::Appearance => tr("settings.appearance_description"),
+            Self::Language => tr("settings.language_description"),
             Self::Chat => tr("settings.chat_description"),
+            Self::Network => tr("proxy.description"),
             Self::Notifications => tr("settings.notifications_description"),
             Self::Account => tr("settings.account_description"),
             Self::Security => tr("settings.security_description"),
@@ -129,7 +140,9 @@ impl SettingsTab {
     fn label(self) -> &'static str {
         match self {
             Self::Appearance => tr("common.appearance"),
+            Self::Language => tr("common.language"),
             Self::Chat => tr("settings.chat"),
+            Self::Network => tr("proxy.network"),
             Self::Notifications => tr("common.notifications"),
             Self::Account => tr("settings.account"),
             Self::Security => tr("settings.security"),
@@ -201,6 +214,9 @@ fn user_settings_nav_button(
                 }
                 if tab == SettingsTab::Security {
                     view.load_security_sessions(true, window, cx);
+                }
+                if tab == SettingsTab::Account {
+                    view.load_account_settings(window, cx);
                 }
                 cx.notify();
             }
@@ -289,7 +305,7 @@ pub(super) fn entity_settings(
     div()
         .flex()
         .gap_3()
-        .when(framed, |shell| shell.size_full().min_h(px(0.)))
+        .when(framed, |shell| shell.size_full().min_h(px(0.)).overflow_hidden())
         .when_some(tabs, |shell, tabs| {
             shell.child(
                 div()
@@ -314,7 +330,7 @@ pub(super) fn entity_settings(
                 .flex_1()
                 .min_w(px(0.0))
                 .when(framed, |pane| {
-                    pane.min_h(px(0.0)).overflow_y_scroll().pr_2().pb_3()
+                    pane.h_full().min_h(px(0.0)).overflow_y_scroll().pr_2().pb_6()
                 })
                 .child(body),
         )
@@ -536,6 +552,7 @@ impl Workspace {
                 .server_settings_body(settings, window.viewport_size().width >= px(790.0), cx)
                 .into_any_element(),
             ModalContent::Settings(tab) => self.settings_body(*tab, cx).into_any_element(),
+            ModalContent::Proxy => self.proxy_body(cx).into_any_element(),
             ModalContent::DeleteMessage(_) => self.delete_message_body(cx).into_any_element(),
             ModalContent::Profile {
                 card,
@@ -563,7 +580,8 @@ impl Workspace {
                 | ModalContent::Search
                 | ModalContent::Settings(_)
                 | ModalContent::EmbedEditor
-                | ModalContent::ThemeWorkshop => true,
+                | ModalContent::ThemeWorkshop
+                | ModalContent::Proxy => true,
                 _ => false,
             };
         // Dimensions stay constant throughout the animation. Resizing the rem
@@ -590,6 +608,7 @@ impl Workspace {
                 ),
                 ModalContent::ServerSettings(_) => (tr("common.server_settings"), 1010.0, 700.0),
                 ModalContent::Settings(_) => (tr("common.settings"), 870.0, 630.0),
+                ModalContent::Proxy => (tr("proxy.network"), 560.0, 560.0),
                 ModalContent::DeleteMessage(_) => (tr("settings.delete_message"), 420.0, 145.0),
                 ModalContent::Profile { own, .. } => (
                     if *own {
@@ -877,7 +896,7 @@ impl Workspace {
                         cx,
                     ))
                     .children(
-                        SettingsTab::ALL[..3]
+                        SettingsTab::ALL[..5]
                             .iter()
                             .copied()
                             .map(|tab| user_settings_nav_button(tab, selected, busy, cx)),
@@ -890,7 +909,7 @@ impl Workspace {
                     .gap_1()
                     .child(settings_nav_heading(tr("settings.category_account"), cx))
                     .children(
-                        SettingsTab::ALL[3..]
+                        SettingsTab::ALL[5..]
                             .iter()
                             .copied()
                             .map(|tab| user_settings_nav_button(tab, selected, busy, cx)),
@@ -911,25 +930,19 @@ impl Workspace {
                 cx,
             ));
         let content = match selected {
+            SettingsTab::Language => content
+                .child(settings_card(tr("settings.language_list"), tr("settings.language_hint"), cx)
+                    .children(crate::locale::Language::ALL.iter().copied().enumerate().map(|(index, language)| {
+                        let current = language == options.language;
+                        super::controls::row_button(format!("setting-language-{index}"))
+                            .w_full()
+                            .justify_between()
+                            .selected(current)
+                            .child(div().text_sm().child(language.label()))
+                            .when(current, |button| button.child(div().text_xs().child("✓")))
+                            .on_click(cx.listener(move |view, _, window, cx| view.change_language(language, window, cx)))
+                    }))),
             SettingsTab::Appearance => content
-                .child(
-                    settings_card(tr("common.language"), tr("settings.language_hint"), cx).child(
-                        super::controls::segmented_control(
-                            "settings-language",
-                            crate::locale::Language::ALL
-                                .iter()
-                                .copied()
-                                .map(|language| (language.label(), options.language == language)),
-                            cx,
-                            |index, button| {
-                                let language = crate::locale::Language::ALL[index];
-                                button.on_click(cx.listener(move |view, _, window, cx| {
-                                    view.change_language(language, window, cx);
-                                }))
-                            },
-                        ),
-                    ),
-                )
                 .child(
                     settings_card(tr("settings.app_theme"), tr("settings.theme_hint"), cx)
                         .child(super::controls::segmented_control(
@@ -993,67 +1006,9 @@ impl Workspace {
                     )),
             ),
             SettingsTab::Notifications => content.child(self.notifications_body(cx)),
+            SettingsTab::Network => content.child(self.proxy_body(cx)),
             SettingsTab::Security => content.child(self.security_body(cx)),
-            SettingsTab::Account => {
-                let Some(session) = &self.session else {
-                    return entity_settings(Some(tabs), content, cx).into_any_element();
-                };
-                let user_id = session.user.id.clone();
-                content
-                    .child(
-                        settings_card(
-                            tr("settings.current_account"),
-                            tr("settings.account_hint"),
-                            cx,
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(session.user.label().to_owned()),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(colors.muted_foreground)
-                                        .child(format!("@{}", session.user.username)),
-                                ),
-                        )
-                        .child(
-                            Button::new("account-profile")
-                                .label(tr("settings.open_profile"))
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.show_global_profile(user_id.clone(), window, cx);
-                                })),
-                        ),
-                    )
-                    .child(
-                        settings_card(
-                            tr("settings.current_session"),
-                            tr("settings.sign_out_hint"),
-                            cx,
-                        )
-                        .children(self.security.logout_error.as_ref().map(|error| {
-                            div()
-                                .text_sm()
-                                .text_color(colors.danger)
-                                .child(error.clone())
-                        }))
-                        .child(
-                            Button::new("account-logout")
-                                .danger()
-                                .label(tr("settings.sign_out"))
-                                .disabled(self.security.logout_pending)
-                                .on_click(
-                                    cx.listener(|view, _, window, cx| view.sign_out(window, cx)),
-                                ),
-                        ),
-                    )
-            }
+            SettingsTab::Account => content.child(self.account_settings_body(cx)),
         };
 
         entity_settings(
@@ -1761,6 +1716,7 @@ impl IntoElement for ModalScene {
 }
 
 fn controls_workshop_entry(_view: &Workspace, cx: &Context<Workspace>) -> impl IntoElement {
+    let theme = Theme::global(cx);
     let name = cx
         .global::<crate::appearance::themes::ThemeLibrary>()
         .active()
@@ -1768,14 +1724,22 @@ fn controls_workshop_entry(_view: &Workspace, cx: &Context<Workspace>) -> impl I
     div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap_3()
+        .p_3()
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(theme.colors.border)
+        .bg(theme.colors.background)
         .child(
-            div()
-                .text_sm()
-                .child(format!("{}: {name}", tr("settings.theme"))),
+            div().flex().items_center().justify_between().gap_2()
+                .child(div().flex().flex_col().gap_1()
+                    .child(div().text_xs().text_color(theme.colors.muted_foreground)
+                        .child(tr("settings.active_theme")))
+                    .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(name)))
         )
         .child(
-            super::controls::labelled_action("open-theme-workshop", tr("settings.theme_workshop"))
+            Button::new("open-theme-workshop")
+                .label(tr("settings.open_theme_workshop"))
                 .on_click(cx.listener(|view, _, window, cx| view.show_theme_workshop(window, cx))),
         )
 }

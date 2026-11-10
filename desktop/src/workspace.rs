@@ -1,5 +1,6 @@
 use crate::locale::tr;
 mod account_popover;
+mod account_settings;
 mod artwork;
 mod attachments;
 mod channel_layout;
@@ -21,6 +22,7 @@ mod notifications;
 mod panels;
 mod people;
 mod profiles;
+mod proxy;
 mod render;
 mod search;
 mod security;
@@ -28,6 +30,9 @@ mod selection;
 mod server_settings;
 mod smooth_scroll;
 mod theme_workshop;
+// During the text-only alpha, compile the lightweight voice implementation.
+// The original workspace/voice.rs is retained for re-enabling LiveKit later.
+#[path = "workspace/voice_paused.rs"]
 mod voice;
 mod voice_chat;
 
@@ -107,6 +112,10 @@ struct PopoverTriggerRects {
     quick_search: Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
 }
 
+pub(crate) fn load_proxy_settings() -> postline_core::ProxySettings {
+    proxy::load()
+}
+
 pub struct Workspace {
     base_surface: Entity<render::WorkspaceSurface>,
     history_surface: Entity<render::WorkspaceSurface>,
@@ -165,6 +174,8 @@ pub struct Workspace {
     invite_result: Option<Result<String, String>>,
     session: Option<Session>,
     security: security::SecurityState,
+    account_settings: account_settings::AccountSettings,
+    proxy: proxy::ProxyState,
     restore_pending: bool,
     restore_retry: bool,
     account_avatar: Option<Arc<RenderImage>>,
@@ -234,7 +245,7 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(api: Api, runtime: Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(api: Api, proxy_settings: postline_core::ProxySettings, runtime: Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let workspace = cx.entity();
         let handle = window.window_handle();
         cx.observe_keystrokes(move |view, event, window, cx| {
@@ -421,6 +432,8 @@ impl Workspace {
             invite_result: None,
             session: None,
             security: security::SecurityState::default(),
+            account_settings: account_settings::AccountSettings::new(window, cx),
+            proxy: proxy::ProxyState::new(proxy_settings, window, cx),
             restore_pending: false,
             restore_retry: false,
             account_avatar: None,
@@ -881,8 +894,6 @@ impl Workspace {
     }
 
     fn clear_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A voice call (and its floating chat) is independent of navigation.
-        // Sign-out explicitly closes both in security::clear_session.
         self.server_revision += 1;
         self.dismiss_context_menu_now(window, cx);
         self.invite_pending = false;
@@ -902,8 +913,6 @@ impl Workspace {
     }
 
     fn clear_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Spoilers are temporary reveals, never persistent across channel navigation.
-        self.attachments.reset_revealed();
         self.capture_composer_draft(cx);
         if let Some(channel) = self.channel.as_ref() {
             self.positions
@@ -972,10 +981,8 @@ impl Workspace {
     }
 
     pub(super) fn open_voice_room(&mut self, channel: Channel, window: &mut Window, cx: &mut Context<Self>) {
-        // Display the linked text channel as the room's internal chat. It uses
-        // the existing composer, attachments, history, read state and gateway.
         if let Some(chat_id) = channel.linked_text_channel_id.as_deref() {
-            if let Some(chat) = self.channels.iter().find(|candidate| candidate.id == chat_id).cloned() {
+            if let Some(chat) = self.channels.iter().find(|item| item.id == chat_id).cloned() {
                 if self.channel.as_ref().map(|current| current.id.as_str()) != Some(chat_id) {
                     self.select_channel(chat, window, cx);
                 }
