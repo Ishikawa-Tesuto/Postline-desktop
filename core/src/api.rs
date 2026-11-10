@@ -132,6 +132,17 @@ impl User {
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AccountBadge {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub icon: String,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Profile {
     #[serde(alias = "userId")]
     pub id: Option<String>,
@@ -139,6 +150,8 @@ pub struct Profile {
     #[serde(alias = "displayName")]
     pub global_name: Option<String>,
     pub discriminator: Option<String>,
+    #[serde(default)]
+    pub badges: Vec<AccountBadge>,
     pub online: Option<bool>,
     pub status: Option<String>,
     pub avatar_url: Option<String>,

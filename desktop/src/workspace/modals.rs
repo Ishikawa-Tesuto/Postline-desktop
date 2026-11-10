@@ -1534,7 +1534,6 @@ impl Render for ProfileCard {
                 .size_full()
                 .rounded(super::people::portrait_radius(px(88.), cx))
                 .object_fit(ObjectFit::Cover)
-                .id("profile-card-avatar-image")
                 .into_any_element(),
             None => div()
                 .size_full()
@@ -1567,7 +1566,6 @@ impl Render for ProfileCard {
                                     .size_full()
                                     .rounded(banner_radius)
                                     .object_fit(ObjectFit::Cover)
-                                    .id("profile-card-banner-image")
                             })),
                     )
                     .child(
@@ -1683,7 +1681,38 @@ impl Render for ProfileCard {
                                 )
                             })
                             .children(username.map(|username| div().child(username))),
-                    ),
+                    )
+                    // Server-issued account badges, visible in both the full and mini profile.
+                    // No special privileges are associated with these visual markers.
+                    .children(profile.into_iter().filter(|p| !p.badges.is_empty()).map(|p| {
+                        div()
+                            .id("profile-badges")
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .pt_1()
+                            .children(p.badges.iter().map(|badge| {
+                                let title = if badge.description.is_empty() {
+                                    badge.name.clone()
+                                } else {
+                                    format!("{} — {}", badge.name, badge.description)
+                                };
+                                div()
+                                    .id(gpui::SharedString::from(format!("profile-badge-{}", badge.id)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(25.))
+                                    .rounded(theme.radius.min(px(8.)))
+                                    .bg(colors.list_active)
+                                    .text_color(colors.foreground)
+                                    .text_sm()
+                                    .child(if badge.icon.is_empty() { "✦".to_owned() } else { badge.icon.clone() })
+                                    .tooltip(move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(title.clone()).build(window, cx)
+                                    })
+                            }))
+                    })),
             )
             .children(match &self.result {
                 None => Some(
