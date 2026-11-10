@@ -354,28 +354,24 @@ impl Workspace {
 
     pub(super) fn start_home_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let executor = cx.background_executor().clone();
-        self.home.refresh = Some(cx.spawn_in(window, async move |view, cx| loop {
-            executor.timer(Duration::from_secs(15)).await;
-            if view
-                .update_in(cx, |view, window, cx| {
-                    if view.update_presence_idle() {
-                        cx.notify();
-                    }
-                    if view.channel.is_none() {
-                        view.load_security_sessions(false, window, cx);
-                    }
+        self.home.refresh = Some(cx.spawn_in(window, async move |view, cx| {
+            let mut ticks: u64 = 0;
+            loop {
+                executor.timer(Duration::from_secs(15)).await;
+                ticks = ticks.wrapping_add(1);
+                if view.update_in(cx, |view, window, cx| {
+                    if view.update_presence_idle() { cx.notify(); }
+                    // Gateway delivers server mutations immediately. Poll only
+                    // as a slow fallback for disconnected or older servers.
                     if view.server.is_none() {
-                        view.refresh_home(cx);
+                        if ticks % 4 == 0 { view.refresh_home(cx); }
                     } else {
-                        view.refresh_server_members(cx);
-                        if !view.channels_pending && !view.layout_dialog_pending() {
+                        if ticks % 4 == 0 { view.refresh_server_members(cx); }
+                        if ticks % 8 == 0 && !view.channels_pending && !view.layout_dialog_pending() {
                             view.reload_layout(None, window, cx);
                         }
                     }
-                })
-                .is_err()
-            {
-                break;
+                }).is_err() { break; }
             }
         }));
     }

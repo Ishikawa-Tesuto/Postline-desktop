@@ -99,10 +99,17 @@ impl Workspace {
         let (Some(session), Some(server)) = (self.session.clone(), self.server.as_ref()) else {
             return;
         };
+        if self.layout_refreshing {
+            // Reconnect + Gateway + periodic safety refresh may overlap.
+            // Coalesce them without losing a mutation that arrived in flight.
+            self.layout_refresh_queued = true;
+            return;
+        }
+        self.layout_refreshing = true;
         self.layout_generation += 1;
         let generation = self.layout_generation;
         let revision = self.server_revision;
-        self.channels_pending = true;
+        self.channels_pending = self.channels.is_empty();
         let id = server.id.clone();
         let api = self.api.clone();
         let request = self.runtime.spawn(async move {
@@ -115,6 +122,8 @@ impl Workspace {
                     return;
                 }
                 view.channels_pending = false;
+                view.layout_refreshing = false;
+                let refresh_queued = std::mem::take(&mut view.layout_refresh_queued);
                 match result {
                     Ok(Ok((channels, categories))) => {
                         if view.search_jump_target.as_ref().is_some_and(|(id, _)| {
@@ -156,6 +165,9 @@ impl Workspace {
                     Err(error) => {
                         view.notice = Some(crate::locale::tf!("channels.channels", error = error))
                     }
+                }
+                if refresh_queued {
+                    view.reload_layout(None, window, cx);
                 }
                 cx.notify();
             });

@@ -94,7 +94,7 @@ impl Inbox {
             .sort_by_key(|item| std::cmp::Reverse(item.hit.message.id));
         self.next = page.next_before_id;
     }
-    fn read_through(&mut self, channel: &str, id: u64) {
+    pub(super) fn read_through(&mut self, channel: &str, id: u64) {
         let read = self.read_positions.entry(channel.into()).or_default();
         *read = (*read).max(id);
         for item in &mut self.items {

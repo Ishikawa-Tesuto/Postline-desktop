@@ -377,15 +377,15 @@ async fn watch_presence_once(
                                 }
                             } else if message["t"] == "PRESENCE_SELF" {
                                 if let Some(status) = message["d"]["status"].as_str() {
-                                    let _ = updates.try_send(PresenceEvent::Preference(status.to_owned()));
+                                    if updates.send(PresenceEvent::Preference(status.to_owned())).await.is_err() { return Ok(()); }
                                 }
                             } else if message["t"] == "PRESENCE_UPDATE" {
                                 if let (Some(user_id), Some(status)) =
                                     (message["d"]["userId"].as_str(), message["d"]["status"].as_str()) {
-                                    let _ = updates.try_send(PresenceEvent::Update {
+                                    if updates.send(PresenceEvent::Update {
                                         user_id: user_id.to_owned(),
                                         status: status.to_owned(),
-                                    });
+                                    }).await.is_err() { return Ok(()); }
                                 }
                             }
                         }

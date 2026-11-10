@@ -1,6 +1,7 @@
 use crate::locale::tr;
 use crate::ui::controls::Button;
 use chrono::{DateTime, Local};
+use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{div, px, AppContext, Context, IntoElement, SharedString, Window};
 use gpui_component::{
@@ -40,7 +41,8 @@ fn auth_error_text(error: &anyhow::Error) -> String {
 #[derive(Default)]
 pub(super) struct SecurityState {
     sessions: Vec<SessionDetails>,
-    loading: bool,
+    last_sessions_fetch: Option<Instant>,
+    pub(super) loading: bool,
     saving: bool,
     saved: bool,
     revoking: Option<String>,
@@ -389,12 +391,15 @@ impl Workspace {
         self.account_settings = super::account_settings::AccountSettings::new(window, cx);
         self.load_account_avatar(session.user.avatar_url.clone(), cx);
         self.session = Some(session);
+        self.own_effective_presence = None;
+        self.server_cache = Default::default();
         self.load_account_drafts();
         self.start_global_presence(window, cx);
         for server in &servers {
             self.load_server_icon(server, cx);
         }
         self.servers = servers;
+        self.prewarm_server_layouts(cx);
         self.show_home(window, cx);
         self.start_home_refresh(window, cx);
         if !saved {
@@ -555,6 +560,7 @@ impl Workspace {
         self.account_mini_open = false;
         self.presence_pending = false;
         self.presence_mode = "online".into();
+        self.own_effective_presence = None;
         self.session = None;
         self.embed_drafts.clear();
         self.embed_editor = None;
@@ -570,6 +576,7 @@ impl Workspace {
         self.servers.clear();
         self.server_icons.clear();
         self.clear_server(window, cx);
+        self.server_cache = Default::default();
     }
 
     pub(super) fn load_security_sessions(
@@ -591,9 +598,11 @@ impl Workspace {
         let Some(session) = self.session.clone() else {
             return;
         };
-        if self.security.loading || self.security.logout_pending {
-            return;
-        }
+        if self.security.loading || self.security.logout_pending { return; }
+        // Re-entering Settings should be instant. Explicit revocations always
+        // bypass the TTL and refresh the authoritative session list.
+        if revoke.is_none() && self.security.last_sessions_fetch
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(30)) { return; }
         self.security.loading = true;
         self.security.revoking = revoke.clone();
         if show_error {
@@ -621,6 +630,7 @@ impl Workspace {
                 match result {
                     Ok(sessions) => {
                         view.security.sessions = sessions;
+                        view.security.last_sessions_fetch = Some(Instant::now());
                         view.security.error = None;
                     }
                     Err(error) if is_unauthorized(&error) => view.invalidate_session(window, cx),

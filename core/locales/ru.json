@@ -16,6 +16,9 @@
     "decimalSeparator": ","
   },
   "messages": {
+    "tray.open": "Открыть Postline",
+    "tray.quit": "Выйти из Postline",
+
     "proxy.network": "Сеть и прокси",
     "proxy.description": "Настройте маршрут подключения Postline к API и WebSocket. Изменения применяются к обоим соединениям.",
     "proxy.open_before_login": "Настройки подключения",

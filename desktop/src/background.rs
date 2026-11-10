@@ -26,6 +26,9 @@ const MAX_PRESENCE_ENTRIES: usize = 2048;
 const MAX_READ_RECEIPTS: usize = 2048;
 const MAX_NOTIFICATION_IDS: usize = 1024;
 const MAX_CHANNEL_MESSAGES: usize = 200;
+// Only recently visited channels need their own live sockets. All others
+// remain authoritative on the server and will refresh on next selection.
+const MAX_LIVE_CHANNELS: usize = 4;
 const MAX_OUTGOING_RESULTS: usize = 256;
 
 /// Reconstructed state rather than a queue of stale messages. It can be applied
@@ -107,8 +110,8 @@ impl BackgroundSnapshot {
 /// A channel stream belongs to the account, not a GPUI window. Only the
 /// optional UI subscriber is replaced when a native window is recreated.
 struct ChannelStream {
-    id: String,
     session_id: String,
+    server_id: Option<String>,
     generation: u64,
     worker: AbortHandle,
     ui_updates: Option<mpsc::Sender<GatewayEvent>>,
@@ -198,7 +201,9 @@ struct State {
     ui_updates: Option<mpsc::Sender<PresenceEvent>>,
     activity: Option<watch::Sender<bool>>,
     worker: Option<AbortHandle>,
-    channel: Option<ChannelStream>,
+    channels: HashMap<String, ChannelStream>,
+    /// Least recently selected channel is at the front.
+    recent_channels: VecDeque<String>,
     channel_generation: u64,
     outgoing_ui: Option<mpsc::Sender<OutgoingResult>>,
     outgoing_tasks: HashMap<String, AbortHandle>,
@@ -212,6 +217,34 @@ struct State {
 }
 
 impl State {
+    fn touch_channel(&mut self, id: &str) {
+        self.recent_channels.retain(|entry| entry != id);
+        self.recent_channels.push_back(id.to_owned());
+    }
+
+    fn forget_channel(&mut self, id: &str) {
+        if let Some(channel) = self.channels.remove(id) {
+            channel.worker.abort();
+        }
+        self.recent_channels.retain(|entry| entry != id);
+    }
+
+    fn clear_channels(&mut self) {
+        for (_, channel) in self.channels.drain() {
+            channel.worker.abort();
+        }
+        self.recent_channels.clear();
+    }
+
+    fn forget_server_channels(&mut self, server_id: &str) {
+        let ids: Vec<String> = self.channels.iter()
+            .filter_map(|(id, channel)| {
+                (channel.server_id.as_deref() == Some(server_id)).then(|| id.clone())
+            })
+            .collect();
+        for id in ids { self.forget_channel(&id); }
+    }
+
     /// Whether a notification should be delivered directly by the background
     /// service, without a Workspace or any native window.
     fn background_alert(&mut self, event: &PresenceEvent) -> Option<(String, String)> {
@@ -277,30 +310,42 @@ impl BackgroundGateway {
         let mut state = self.state.lock().unwrap();
         state.ui_updates = None;
         state.outgoing_ui = None;
-        if let Some(channel) = state.channel.as_mut() {
+        for channel in state.channels.values_mut() {
             channel.ui_updates = None;
         }
     }
 
-    /// Return the latest channel history to a new native window, then stream
-    /// subsequent messages. No new WebSocket is created for a reattachment.
+    /// Attach the selected chat to its existing background stream, or start a
+    /// bounded hot-channel stream. All other live channels keep receiving
+    /// edits/deletes after the user switches chats or closes the native window.
     pub(crate) fn attach_channel(
         &self,
         api: Api,
         session: Session,
         channel_id: String,
+        server_id: Option<String>,
     ) -> mpsc::Receiver<GatewayEvent> {
         let (tx, rx) = mpsc::channel(256);
         let mut state = self.state.lock().unwrap();
-        if let Some(channel) = state.channel.as_mut() {
-            if channel.id == channel_id && channel.session_id == session.details.id {
-                channel.cache.replay_to(&tx);
-                channel.ui_updates = Some(tx);
-                return rx;
-            }
+        // Never allow an obsolete window to spawn a stream in another account.
+        if !state.session.as_ref().is_some_and(|active| {
+            active.details.id == session.details.id && active.user.id == session.user.id
+        }) {
+            return rx;
         }
-        if let Some(old) = state.channel.take() {
-            old.worker.abort();
+        if state.channels.get(&channel_id).is_some_and(|channel| {
+            channel.session_id == session.details.id && !channel.worker.is_finished()
+        }) {
+            state.touch_channel(&channel_id);
+            let channel = state.channels.get_mut(&channel_id).unwrap();
+            channel.cache.replay_to(&tx);
+            channel.ui_updates = Some(tx);
+            return rx;
+        }
+        state.forget_channel(&channel_id);
+        while state.channels.len() >= MAX_LIVE_CHANNELS {
+            let Some(oldest) = state.recent_channels.front().cloned() else { break; };
+            state.forget_channel(&oldest);
         }
         state.channel_generation = state.channel_generation.wrapping_add(1);
         let generation = state.channel_generation;
@@ -309,17 +354,32 @@ impl BackgroundGateway {
         let stream_id = channel_id.clone();
         let session_id = session.details.id.clone();
         let worker = self.runtime.spawn(async move {
-            let stream = watch_channel(api, session, stream_id, network_tx);
+            let stream = watch_channel(api, session, stream_id.clone(), network_tx);
             tokio::pin!(stream);
             loop {
                 tokio::select! {
-                    _ = &mut stream => break,
+                    // A terminal event may already be buffered when the
+                    // watcher finishes. Drain it before ending this worker.
+                    _ = &mut stream => {
+                        while let Ok(event) = network_rx.try_recv() {
+                            let Some(arc) = weak_state.upgrade() else { break; };
+                            let ui = {
+                                let mut state = arc.lock().unwrap();
+                                let Some(channel) = state.channels.get_mut(&stream_id) else { break; };
+                                if channel.generation != generation { break; }
+                                channel.cache.record(&event);
+                                channel.ui_updates.clone()
+                            };
+                            if let Some(ui) = ui { let _ = ui.try_send(event); }
+                        }
+                        break;
+                    }
                     event = network_rx.recv() => {
                         let Some(event) = event else { break; };
                         let Some(arc) = weak_state.upgrade() else { break; };
                         let ui = {
                             let mut state = arc.lock().unwrap();
-                            let Some(channel) = state.channel.as_mut() else { break; };
+                            let Some(channel) = state.channels.get_mut(&stream_id) else { break; };
                             if channel.generation != generation { break; }
                             channel.cache.record(&event);
                             channel.ui_updates.clone()
@@ -333,22 +393,31 @@ impl BackgroundGateway {
                 }
             }
         });
-        state.channel = Some(ChannelStream {
-            id: channel_id,
+        state.channels.insert(channel_id.clone(), ChannelStream {
             session_id,
+            server_id,
             generation,
             worker: worker.abort_handle(),
             ui_updates: Some(tx),
             cache: ChannelCache::default(),
         });
+        state.touch_channel(&channel_id);
         rx
     }
 
-    pub(crate) fn stop_channel(&self) {
+    /// UI navigation detaches only the receiver; the socket continues in the
+    /// bounded background pool for recent channels.
+    pub(crate) fn detach_channel(&self, channel_id: &str) {
         let mut state = self.state.lock().unwrap();
-        if let Some(channel) = state.channel.take() {
-            channel.worker.abort();
+        if let Some(channel) = state.channels.get_mut(channel_id) {
+            channel.ui_updates = None;
         }
+    }
+
+    /// Called when the server revokes a channel subscription. Do not replay a
+    /// cached forbidden or deleted channel when it is selected again.
+    pub(crate) fn forget_channel(&self, channel_id: &str) {
+        self.state.lock().unwrap().forget_channel(channel_id);
     }
 
     /// Subscribe a new window to completed sends. The result cache belongs to
@@ -464,7 +533,7 @@ impl BackgroundGateway {
         }
 
         if let Some(old) = state.worker.take() { old.abort(); }
-        if let Some(old) = state.channel.take() { old.worker.abort(); }
+        state.clear_channels();
         state.generation = state.generation.wrapping_add(1);
         let generation = state.generation;
         state.snapshot = BackgroundSnapshot::default();
@@ -494,6 +563,13 @@ impl BackgroundGateway {
                             let mut state = arc.lock().unwrap();
                             if state.generation != generation { break; }
                             state.snapshot.record(&event);
+                            if let PresenceEvent::ServerState { server_id, scope } = &event {
+                                if scope == "removed" {
+                                    // Server membership was revoked: do not keep
+                                    // its private channel histories in the pool.
+                                    state.forget_server_channels(server_id);
+                                }
+                            }
                             let alert = state.background_alert(&event);
                             (state.ui_updates.clone(), alert)
                         };
@@ -522,7 +598,7 @@ impl BackgroundGateway {
     pub(crate) fn transport_changed(&self) {
         let mut state = self.state.lock().unwrap();
         if let Some(task) = state.worker.take() { task.abort(); }
-        if let Some(old) = state.channel.take() { old.worker.abort(); }
+        state.clear_channels();
         state.generation = state.generation.wrapping_add(1);
         state.ui_updates = None;
         state.outgoing_ui = None;
@@ -535,7 +611,7 @@ impl BackgroundGateway {
     pub(crate) fn sign_out(&self) {
         let mut state = self.state.lock().unwrap();
         if let Some(task) = state.worker.take() { task.abort(); }
-        if let Some(old) = state.channel.take() { old.worker.abort(); }
+        state.clear_channels();
         state.generation = state.generation.wrapping_add(1);
         state.ui_updates = None;
         state.outgoing_ui = None;
@@ -648,6 +724,65 @@ mod tests {
         }
         assert_eq!(state.timeline.items().len(), MAX_CHANNEL_MESSAGES);
         assert_eq!(state.timeline.items().last().unwrap().id, (MAX_CHANNEL_MESSAGES + 22) as u64);
+    }
+
+    #[test]
+    fn recent_channel_order_is_unique_and_most_recent_last() {
+        let mut state = State::default();
+        for id in ["alpha", "beta", "gamma", "alpha", "delta"] {
+            state.touch_channel(id);
+        }
+        assert_eq!(state.recent_channels.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["beta", "gamma", "alpha", "delta"]);
+        state.forget_channel("gamma");
+        assert_eq!(state.recent_channels.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["beta", "alpha", "delta"]);
+        state.clear_channels();
+        assert!(state.recent_channels.is_empty());
+    }
+
+    #[test]
+    fn losing_server_membership_clears_only_its_channels() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut state = State::default();
+        for (id, server_id) in [
+            ("alpha", Some("server-a")),
+            ("beta", Some("server-b")),
+            ("dm", None),
+        ] {
+            let worker = runtime.spawn(std::future::pending::<()>());
+            state.channels.insert(id.into(), ChannelStream {
+                session_id: "session".into(),
+                server_id: server_id.map(str::to_owned),
+                generation: 1,
+                worker: worker.abort_handle(),
+                ui_updates: None,
+                cache: ChannelCache::default(),
+            });
+            state.touch_channel(id);
+        }
+        state.forget_server_channels("server-a");
+        assert!(!state.channels.contains_key("alpha"));
+        assert!(state.channels.contains_key("beta"));
+        assert!(state.channels.contains_key("dm"));
+        assert_eq!(state.recent_channels.len(), 2);
+        state.clear_channels();
+    }
+
+    #[test]
+    fn hot_channel_histories_do_not_bleed_into_each_other() {
+        let mut a = ChannelCache::default();
+        let mut b = ChannelCache::default();
+        let mut first = message(1, "a-original");
+        first.channel_id = "alpha".into();
+        let mut second = message(2, "b-original");
+        second.channel_id = "beta".into();
+        a.record(&GatewayEvent::Snapshot(History { items: vec![first.clone()] }));
+        b.record(&GatewayEvent::Snapshot(History { items: vec![second] }));
+        first.content = "a-edited".into();
+        a.record(&GatewayEvent::Delta(Delta::Update(first)));
+        assert_eq!(a.timeline.items()[0].content, "a-edited");
+        assert_eq!(b.timeline.items()[0].content, "b-original");
     }
 
     #[test]

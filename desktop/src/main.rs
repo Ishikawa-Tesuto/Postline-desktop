@@ -135,7 +135,7 @@ fn main() -> Result<()> {
             workspace::modals::init(cx);
             workspace::chat::init(cx);
 
-            // The shell is kept alive by the tray polling task; it doesn't
+            // The shell is kept alive by the event-driven tray task; it doesn't
             // retain the Workspace entity or a window-specific task.
             let shell = AppShell::new(background, runtime_handle);
             let tray = tray::create();

@@ -16,6 +16,9 @@
     "decimalSeparator": "."
   },
   "messages": {
+    "tray.open": "Open Postline",
+    "tray.quit": "Quit Postline",
+
     "proxy.network": "Network & proxy",
     "proxy.description": "Configure how Postline connects to the API and WebSocket gateway. Both use the same proxy.",
     "proxy.open_before_login": "Connection settings",

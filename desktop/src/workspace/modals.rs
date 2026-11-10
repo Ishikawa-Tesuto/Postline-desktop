@@ -880,6 +880,7 @@ impl Workspace {
     }
 
     fn settings_body(&self, selected: SettingsTab, cx: &mut Context<Self>) -> AnyElement {
+        let started = std::time::Instant::now();
         let colors = Theme::global(cx).colors;
         let busy = self.profile_busy();
         let tabs = div()
@@ -1011,7 +1012,7 @@ impl Workspace {
             SettingsTab::Account => content.child(self.account_settings_body(cx)),
         };
 
-        entity_settings(
+        let result = entity_settings(
             Some(tabs),
             motion::reveal(
                 content.when(save_error, |body| {
@@ -1027,7 +1028,14 @@ impl Workspace {
             ),
             cx,
         )
-        .into_any_element()
+        .into_any_element();
+        if started.elapsed().as_millis() >= 8 {
+            static PERF_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *PERF_ENABLED.get_or_init(|| std::env::var_os("POSTLINE_PERF_DEBUG").is_some()) {
+                eprintln!("[Postline][Perf] Settings UI building: {} ms", started.elapsed().as_millis());
+            }
+        }
+        result
     }
 
     fn profile_body(

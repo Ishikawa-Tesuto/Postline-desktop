@@ -107,8 +107,18 @@ pub(super) enum WorkspaceSurface {
 
 impl Render for WorkspaceSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let started = std::time::Instant::now();
+        let kind = match self {
+            Self::Base(_) => "base",
+            Self::History(_) => "history",
+            Self::Modal(_) => "modal",
+            Self::ModalContent(_) => "modal-content",
+            Self::Inbox(_) => "inbox",
+            Self::InboxContent(_) => "inbox-content",
+            _ => "overlay",
+        };
         let surface = cx.entity().entity_id();
-        match self {
+        let rendered = match self {
             Self::Base(view) => view
                 .update(cx, |view, cx| {
                     if view.session.is_some() {
@@ -173,7 +183,15 @@ impl Render for WorkspaceSurface {
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| div().into_any_element()),
+        };
+        static PERF_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PERF_ENABLED.get_or_init(|| std::env::var_os("POSTLINE_PERF_DEBUG").is_some()) {
+            let duration = started.elapsed();
+            if duration >= std::time::Duration::from_millis(8) {
+                eprintln!("[Postline][Perf] {kind} build: {:.1} ms", duration.as_secs_f64() * 1_000.0);
+            }
         }
+        rendered
     }
 }
 

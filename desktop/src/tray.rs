@@ -3,6 +3,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::App;
+use tokio::sync::mpsc;
+use crate::locale::tr;
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
     Icon, MouseButton, TrayIconBuilder, TrayIconEvent,
@@ -29,8 +31,8 @@ fn try_create() -> anyhow::Result<TraySession> {
     let (width, height) = image.dimensions();
     let icon = Icon::from_rgba(image.into_raw(), width, height)?;
     let menu = Menu::new();
-    let open = MenuItem::new("Открыть Postline", true, None);
-    let quit = MenuItem::new("Выйти из Postline", true, None);
+    let open = MenuItem::new(tr("tray.open"), true, None);
+    let quit = MenuItem::new(tr("tray.quit"), true, None);
     menu.append(&open)?;
     menu.append(&quit)?;
     let icon = TrayIconBuilder::new()
@@ -45,39 +47,64 @@ fn try_create() -> anyhow::Result<TraySession> {
     })
 }
 
+/// Notifications from KSNI/Win32 are delivered only when the user actually
+/// interacts with the tray. No 125ms timer is needed in a windowless app.
+#[derive(Clone, Copy)]
+enum TrayCommand {
+    Open,
+    Quit,
+}
+
 /// The tray's GPUI task stays alive after the visible Window is destroyed.
-/// All UI operations run on GPUI's foreground executor, never on D-Bus/Win32.
+/// Event callbacks are thread-safe and *only* enqueue commands. GPUI operations
+/// run on its foreground executor, never on D-Bus/Win32 threads.
 pub(crate) fn run(cx: &mut App, session: TraySession, open_window: impl Fn(&mut App) + 'static) {
+    let (tx, mut rx) = mpsc::unbounded_channel::<TrayCommand>();
+    let menu_tx = tx.clone();
+    let open_id = session.open_id.clone();
+    let quit_id = session.quit_id.clone();
+    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        let command = if event.id == quit_id {
+            Some(TrayCommand::Quit)
+        } else if event.id == open_id {
+            Some(TrayCommand::Open)
+        } else {
+            None
+        };
+        if let Some(command) = command {
+            let _ = menu_tx.send(command);
+        }
+    }));
+
+    // KSNI reports activation rather than distinct down/up pairs on some
+    // desktops. Accept either form and collapse duplicate events in the UI.
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        if matches!(event,
+            TrayIconEvent::Click { button: MouseButton::Left, .. }
+            | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }
+        ) {
+            let _ = tx.send(TrayCommand::Open);
+        }
+    }));
+
     cx.spawn(async move |cx| {
+        // The icon must outlive every native window.
         let _icon = session.icon;
         let mut last_open = Instant::now() - Duration::from_secs(1);
-        loop {
-            gpui::Timer::after(Duration::from_millis(125)).await;
-            let mut reopen = false;
-            while let Ok(event) = MenuEvent::receiver().try_recv() {
-                if event.id == session.open_id {
-                    reopen = true;
-                } else if event.id == session.quit_id {
+        while let Some(command) = rx.recv().await {
+            match command {
+                TrayCommand::Quit => {
                     let _ = cx.update(|cx| cx.quit());
                     return;
                 }
-            }
-            while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-                if matches!(event,
-                    TrayIconEvent::Click { button: MouseButton::Left, .. }
-                    | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }
-                ) {
-                    reopen = true;
+                TrayCommand::Open if last_open.elapsed() >= Duration::from_millis(300) => {
+                    last_open = Instant::now();
+                    if std::env::var_os("POSTLINE_TRAY_DEBUG").is_some() {
+                        eprintln!("Postline tray: open requested");
+                    }
+                    let _ = cx.update(|cx| open_window(cx));
                 }
-            }
-            // KDE can emit both a tray activation event and a menu event for
-            // one gesture. Debounce duplicates without delaying the first click.
-            if reopen && last_open.elapsed() >= Duration::from_millis(300) {
-                last_open = Instant::now();
-                if std::env::var_os("POSTLINE_TRAY_DEBUG").is_some() {
-                    eprintln!("Postline tray: open requested");
-                }
-                let _ = cx.update(|cx| open_window(cx));
+                TrayCommand::Open => {}
             }
         }
     }).detach();

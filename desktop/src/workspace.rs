@@ -37,7 +37,7 @@ mod voice;
 mod voice_chat;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -66,6 +66,63 @@ const MESSAGE_LIMIT: usize = 2000;
 struct PendingPage {
     before: u64,
     replay: Vec<Delta>,
+}
+
+/// In-memory projection for servers not currently visible. The UI can render
+/// channels and members immediately and revalidate them in the background.
+/// Entries belong to one signed-in account and never hold message history.
+#[derive(Default)]
+struct ServerSnapshot {
+    channels: Vec<Channel>,
+    categories: Vec<Category>,
+    access: ServerAccess,
+    members: Option<Result<Vec<Member>, String>>,
+    authors: HashMap<String, String>,
+    author_colors: HashMap<String, gpui::Hsla>,
+    author_avatars: HashMap<String, Option<String>>,
+    banner: Option<Arc<RenderImage>>,
+    banner_url: Option<String>,
+    last_channel: Option<String>,
+}
+
+const MAX_CACHED_SERVERS: usize = 8;
+
+#[derive(Default)]
+struct ServerViewCache {
+    entries: HashMap<String, ServerSnapshot>,
+    order: VecDeque<String>,
+    // In-flight prefetches must not resurrect data invalidated by Gateway.
+    generation: u64,
+}
+
+impl ServerViewCache {
+    fn put(&mut self, id: String, snapshot: ServerSnapshot) {
+        self.order.retain(|entry| entry != &id);
+        self.order.push_back(id.clone());
+        self.entries.insert(id, snapshot);
+        while self.entries.len() > MAX_CACHED_SERVERS {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn take(&mut self, id: &str) -> Option<ServerSnapshot> {
+        self.order.retain(|entry| entry != id);
+        self.entries.remove(id)
+    }
+
+    fn invalidate(&mut self, id: &str) {
+        self.generation = self.generation.wrapping_add(1);
+        self.take(id);
+    }
+
+    fn retain_servers(&mut self, ids: &[Server]) {
+        self.order.retain(|id| ids.iter().any(|server| server.id == *id));
+        self.entries.retain(|id, _| ids.iter().any(|server| server.id == *id));
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -191,6 +248,7 @@ pub struct Workspace {
     profile_popover: Option<profiles::ProfilePopover>,
     author_avatars: HashMap<String, Option<String>>,
     servers: Vec<Server>,
+    server_cache: ServerViewCache,
     server_icons: HashMap<String, Arc<RenderImage>>,
     icon_slots: Arc<Semaphore>,
     server: Option<Server>,
@@ -232,12 +290,17 @@ pub struct Workspace {
     presence_activity: Option<watch::Sender<bool>>,
     last_ui_activity: Instant,
     presence_mode: String,
+    // Public status reported by the gateway (may differ from this device's
+    // inactivity when the same account is active on another device).
+    own_effective_presence: Option<String>,
     presence_menu_open: bool,
     account_mini_open: bool,
     popover_triggers: PopoverTriggerRects,
     presence_pending: bool,
     login_pending: bool,
     channels_pending: bool,
+    layout_refreshing: bool,
+    layout_refresh_queued: bool,
     send_pending: bool,
     live: bool,
     before: Option<u64>,
@@ -455,6 +518,7 @@ impl Workspace {
             profile_popover: None,
             author_avatars: HashMap::new(),
             servers: Vec::new(),
+            server_cache: ServerViewCache::default(),
             server_icons: HashMap::new(),
             icon_slots: Arc::new(Semaphore::new(4)),
             server: None,
@@ -494,12 +558,15 @@ impl Workspace {
             presence_activity: None,
             last_ui_activity: Instant::now(),
             presence_mode: "online".into(),
+            own_effective_presence: None,
             presence_menu_open: false,
             account_mini_open: false,
             popover_triggers: PopoverTriggerRects::default(),
             presence_pending: false,
             login_pending: false,
             channels_pending: false,
+            layout_refreshing: false,
+            layout_refresh_queued: false,
             send_pending: false,
             live: false,
             before: None,
@@ -545,6 +612,19 @@ impl Workspace {
         self.invite_pending = false;
         self.members_loading = false;
         self.channels_pending = false;
+        self.layout_refreshing = false;
+        self.layout_refresh_queued = false;
+        // Requests bound to the destroyed window cannot complete. Restart
+        // their state synchronization on the replacement native window.
+        self.security.loading = false;
+        self.account_settings.loading = false;
+        if self.session.is_some() {
+            self.start_home_refresh(window, cx);
+            if self.server.is_some() {
+                self.reload_layout(None, window, cx);
+                self.refresh_server_members(cx);
+            }
+        }
         self.send_pending = false;
         self.voice_chat.sending = false;
         self.voice_chat.dragging = None;
@@ -582,6 +662,12 @@ impl Workspace {
     }
 
     fn own_presence_status(&self) -> &str {
+        // The gateway computes presence across *all* devices. Prefer that
+        // authoritative public value in every view, including the account bar.
+        // The local value is only used until the first gateway update arrives.
+        if let Some(status) = self.own_effective_presence.as_deref() {
+            return status;
+        }
         if self.presence_mode == "online"
             && self
                 .presence_activity
@@ -642,7 +728,9 @@ impl Workspace {
             }
         }
         for (target_id, status) in snapshot.users {
-            if target_id != user_id {
+            if target_id == user_id {
+                self.own_effective_presence = Some(status);
+            } else {
                 self.home.update_friend_presence(&target_id, &status);
                 if let Some(Ok(members)) = &mut self.server_members {
                     for member in members {
@@ -702,7 +790,9 @@ impl Workspace {
                             user_id: ref target,
                             status: ref next,
                         } => {
-                            if target != &user_id {
+                            if target == &user_id {
+                                view.own_effective_presence = Some(next.clone());
+                            } else {
                                 view.home.update_friend_presence(target, next);
                                 if let Some(Ok(members)) = &mut view.server_members {
                                     for member in members {
@@ -728,6 +818,9 @@ impl Workspace {
                         PresenceEvent::Preference(ref status) => {
                             if !view.presence_pending {
                                 view.presence_mode = status.clone();
+                                // The next PRESENCE_UPDATE contains the public
+                                // status calculated for all connected devices.
+                                view.own_effective_presence = None;
                             }
                         }
                     }
@@ -749,10 +842,21 @@ impl Workspace {
         window: &mut Window, cx: &mut Context<Self>,
     ) {
         if matches!(scope, "removed" | "servers") {
+            self.server_cache.invalidate(server_id);
             self.refresh_server_list(window, cx);
             return;
         }
         if self.server.as_ref().is_none_or(|server| server.id != server_id) {
+            if matches!(scope, "layout" | "permissions") {
+                self.server_cache.invalidate(server_id);
+            } else if scope == "members" {
+                if let Some(snapshot) = self.server_cache.entries.get_mut(server_id) {
+                    snapshot.members = None;
+                    snapshot.authors.clear();
+                    snapshot.author_colors.clear();
+                    snapshot.author_avatars.clear();
+                }
+            }
             // A non-selected server will be fetched when it is selected.
             // Server name/icon in the rail is refreshed separately.
             if scope == "server" {
@@ -792,6 +896,7 @@ impl Workspace {
                 if view.account_revision != account { return; }
                 let Ok(Ok(servers)) = result else { return; };
                 let previous = std::mem::replace(&mut view.servers, servers);
+                view.server_cache.retain_servers(&view.servers);
                 for server in &view.servers {
                     if !previous.iter().any(|old| old.id == server.id && old.icon == server.icon) {
                         view.server_icons.remove(&server.id);
@@ -802,6 +907,7 @@ impl Workspace {
                 if let Some(active) = active {
                     if !view.servers.iter().any(|server| server.id == active) {
                         view.clear_server(window, cx);
+                        view.server_cache.invalidate(&active);
                     }
                 }
                 cx.notify();
@@ -835,6 +941,7 @@ impl Workspace {
                     Ok(Ok(saved)) => {
                         view.background.update_presence_mode(saved.clone());
                         view.presence_mode = saved;
+                        view.own_effective_presence = None;
                     }
                     Ok(Err(error)) => view.notice = Some(error.to_string()),
                     Err(error) => view.notice = Some(error.to_string()),
@@ -1055,7 +1162,64 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Preserve UI projections before leaving a server. Message timelines are
+    /// deliberately not copied; BackgroundGateway already caches channel data.
+    fn stash_selected_server(&mut self) {
+        let Some(id) = self.server.as_ref().map(|server| server.id.clone()) else { return; };
+        let snapshot = ServerSnapshot {
+            channels: std::mem::take(&mut self.channels),
+            categories: std::mem::take(&mut self.categories),
+            access: self.server_access,
+            members: self.server_members.take(),
+            authors: std::mem::take(&mut self.authors),
+            author_colors: std::mem::take(&mut self.author_colors),
+            author_avatars: std::mem::take(&mut self.author_avatars),
+            banner: self.server_banner.take(),
+            banner_url: self.server.as_ref().and_then(|server| server.banner_url.clone()),
+            last_channel: self.channel.as_ref().map(|channel| channel.id.clone()),
+        };
+        self.server_cache.put(id, snapshot);
+    }
+
+    /// Prefetch just a few channel trees after login. No history, avatars or
+    /// membership requests: sidebar navigation must not flood the server.
+    fn prewarm_server_layouts(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else { return; };
+        let targets: Vec<String> = self.servers.iter().take(3).map(|server| server.id.clone()).collect();
+        if targets.is_empty() { return; }
+        let generation = self.server_cache.generation;
+        let account_revision = self.account_revision;
+        let api = self.api.clone();
+        let request = self.runtime.spawn(async move {
+            let mut loaded = Vec::new();
+            for id in targets {
+                if let Ok((channels, categories)) = tokio::try_join!(
+                    api.channels(&session, &id), api.categories(&session, &id)
+                ) {
+                    loaded.push((id, channels, categories));
+                }
+            }
+            loaded
+        });
+        cx.spawn(async move |view, cx| {
+            let Ok(loaded) = request.await else { return; };
+            let _ = view.update(cx, |view, _| {
+                if view.account_revision != account_revision
+                    || view.server_cache.generation != generation { return; }
+                for (id, channels, categories) in loaded {
+                    if !view.servers.iter().any(|server| server.id == id)
+                        || view.server.as_ref().is_some_and(|server| server.id == id)
+                        || view.server_cache.entries.contains_key(&id) { continue; }
+                    view.server_cache.put(id, ServerSnapshot {
+                        channels, categories, ..Default::default()
+                    });
+                }
+            });
+        }).detach();
+    }
+
     fn clear_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stash_selected_server();
         self.server_revision += 1;
         self.dismiss_context_menu_now(window, cx);
         self.invite_pending = false;
@@ -1071,6 +1235,8 @@ impl Workspace {
         self.server_members = None;
         self.members_loading = false;
         self.channels_pending = false;
+        self.layout_refreshing = false;
+        self.layout_refresh_queued = false;
         self.clear_channel(window, cx);
     }
 
@@ -1087,7 +1253,9 @@ impl Workspace {
         self.jump_pending = false;
         self.history_replay = None;
         self.read_request_up_to = 0;
-        self.background.stop_channel();
+        if let Some(channel) = self.channel.as_ref() {
+            self.background.detach_channel(&channel.id);
+        }
         self.channel_revision += 1;
         self.channel = None;
         self.live = false;
@@ -1119,15 +1287,36 @@ impl Workspace {
     }
 
     fn select_server(&mut self, server: Server, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.is_none() {
-            return;
-        }
+        if self.session.is_none() { return; }
+        // Clicking the selected rail icon must not destroy an active chat.
+        if self.server.as_ref().is_some_and(|active| active.id == server.id) { return; }
         self.clear_server(window, cx);
+        let cached = self.server_cache.take(&server.id);
         self.server = Some(server);
-        self.load_server_banner(cx);
+        if let Some(cached) = cached {
+            self.channels = cached.channels;
+            self.categories = cached.categories;
+            self.server_access = cached.access;
+            self.server_members = cached.members;
+            self.authors = cached.authors;
+            self.author_colors = cached.author_colors;
+            self.author_avatars = cached.author_avatars;
+            // An inactive server may have changed its banner through Gateway.
+            // Never paint a cached image associated with the previous URL.
+            self.server_banner = if cached.banner_url == self.server.as_ref().and_then(|server| server.banner_url.clone()) {
+                cached.banner
+            } else { None };
+            if let Some(channel) = cached.last_channel
+                .and_then(|id| self.channels.iter().find(|channel| channel.id == id && !channel.is_voice()).cloned()) {
+                self.select_channel(channel, window, cx);
+            }
+        }
+        if self.server_banner.is_none() { self.load_server_banner(cx); }
+        // Stale-while-revalidate: cached sidebar first, authoritative REST next.
         self.refresh_server_info(cx);
         self.reload_layout(None, window, cx);
         self.refresh_server_members(cx);
+        cx.notify();
     }
 
     pub(super) fn is_linked_voice_chat(&self, id: &str) -> bool {
@@ -1168,7 +1357,9 @@ impl Workspace {
         let Some(session) = self.session.clone() else { return; };
         let revision = self.channel_revision;
         // Window attachment only: network worker and timeline cache survive X.
-        let mut receiver = self.background.attach_channel(self.api.clone(), session, id);
+        let watched_id = id.clone();
+        let server_id = self.server.as_ref().map(|server| server.id.clone());
+        let mut receiver = self.background.attach_channel(self.api.clone(), session, id, server_id);
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = receiver.recv().await {
                 let result = this.update_in(cx, |view, window, cx| {
@@ -1180,6 +1371,7 @@ impl Workspace {
                         return false;
                     }
                     if matches!(event, GatewayEvent::ChannelUnavailable) {
+                        view.background.forget_channel(&watched_id);
                         if view.server.is_some() {
                             view.clear_channel(window, cx);
                             view.reload_layout(None, window, cx);
@@ -1898,4 +2090,31 @@ fn page_cursor(history: &History) -> Option<u64> {
         return None;
     }
     history.items.iter().map(|message| message.id).min()
+}
+
+#[cfg(test)]
+mod server_cache_tests {
+    use super::{ServerSnapshot, ServerViewCache, MAX_CACHED_SERVERS};
+
+    #[test]
+    fn most_recent_snapshots_survive_eviction() {
+        let mut cache = ServerViewCache::default();
+        for index in 0..MAX_CACHED_SERVERS + 2 {
+            cache.put(index.to_string(), ServerSnapshot::default());
+        }
+        assert_eq!(cache.entries.len(), MAX_CACHED_SERVERS);
+        assert!(!cache.entries.contains_key("0"));
+        assert!(!cache.entries.contains_key("1"));
+        assert!(cache.take(&(MAX_CACHED_SERVERS + 1).to_string()).is_some());
+    }
+
+    #[test]
+    fn invalidation_bumps_generation_and_removes_snapshot() {
+        let mut cache = ServerViewCache::default();
+        cache.put("server".to_owned(), ServerSnapshot::default());
+        let old_generation = cache.generation;
+        cache.invalidate("server");
+        assert!(!cache.entries.contains_key("server"));
+        assert_ne!(cache.generation, old_generation);
+    }
 }

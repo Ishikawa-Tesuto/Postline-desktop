@@ -173,11 +173,18 @@ impl Workspace {
     fn member_at(&self, index: usize) -> Option<(&str, &str, Option<&str>, &str)> {
         if let Some(server) = &self.server {
             let member = self.server_members.as_ref()?.as_ref().ok()?.get(index)?;
+            let status = if self.session.as_ref().is_some_and(|session| {
+                session.user.id == member.user_id
+            }) {
+                self.own_presence_status()
+            } else {
+                member.status.as_deref().unwrap_or("offline")
+            };
             return Some((
                 &member.user_id,
                 member.label(),
                 server.owner_id.as_deref(),
-                member.status.as_deref().unwrap_or("offline"),
+                status,
             ));
         }
         let group = self.active_group()?;
