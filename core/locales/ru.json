@@ -16,6 +16,13 @@
     "decimalSeparator": ","
   },
   "messages": {
+    "accounts.title": "Аккаунты",
+    "accounts.current": "Текущий",
+    "accounts.add": "Добавить аккаунт",
+    "accounts.saved": "Сохранённые аккаунты",
+    "accounts.save_before_switch": "Сначала сохраните текущую сессию в системном хранилище, прежде чем переключаться.",
+    "accounts.switch_failed": "Не удалось переключить аккаунт",
+
     "tray.open": "Открыть Postline",
     "tray.quit": "Выйти из Postline",
 

@@ -342,6 +342,60 @@ impl Workspace {
                             .child(bio)
                     })),
             )
+            .child(
+                div()
+                    .mt_3()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(colors.border)
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child(tr("accounts.title")),
+                    )
+                    .children(self.saved_accounts.iter().map(|entry| {
+                        let user_id = entry.user_id.clone();
+                        let label = format!("{} (@{})", entry.display_name, entry.username);
+                        let selected = user_id == user.id;
+                        Button::new(gpui::SharedString::from(format!("switch-account-{user_id}")))
+                            .ghost()
+                            .w_full()
+                            .justify_start()
+                            .min_h(px(32.))
+                            .selected(selected)
+                            .child(
+                                div().w_full().flex().items_center().justify_between()
+                                    .child(div().truncate().child(label))
+                                    .when(selected, |row| row.child(tr("accounts.current"))),
+                            )
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.switch_account(&user_id, window, cx);
+                            }))
+                    }))
+                    .when(!self.security.saved, |section| {
+                        section.child(
+                            div()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(tr("accounts.save_before_switch")),
+                        )
+                    })
+                    .child(
+                        Button::new("postline-add-account")
+                            .ghost()
+                            .w_full()
+                            .justify_start()
+                            .min_h(px(32.))
+                            .label(tr("accounts.add"))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.add_account(window, cx);
+                            })),
+                    ),
+            )
     }
 
     fn presence_menu(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {

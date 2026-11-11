@@ -1,7 +1,10 @@
+mod accounts;
 mod appearance;
 mod background;
 mod desktop_notifications;
+mod instance;
 mod locale;
+mod navigation;
 mod server_icons;
 mod tray;
 mod ui;
@@ -13,6 +16,7 @@ use appearance::{
     apply_window_theme, install_paper_a3, AppearancePreferences, ThemeChoice, PRODUCT_NAME,
 };
 use background::BackgroundGateway;
+use instance::{InstanceCommand, StartResult};
 use gpui::{
     px, size, App, AppContext, Application, Bounds, Entity, WindowBounds, WindowHandle, WindowOptions,
 };
@@ -71,6 +75,7 @@ impl AppShell {
             ))
         });
         let saved_bounds = self.last_bounds.clone();
+        let workspace_on_close = self.workspace.clone();
         let on_close_background = self.background.clone();
         let handle = cx.open_window(
             WindowOptions {
@@ -79,8 +84,15 @@ impl AppShell {
             },
             move |window, cx| {
                 window.set_window_title(PRODUCT_NAME);
-                window.on_window_should_close(cx, move |window, _| {
+                window.on_window_should_close(cx, move |window, cx| {
                     *saved_bounds.borrow_mut() = Some(window.window_bounds());
+                    // Save the history position before the native window and its
+                    // measured list geometry are destroyed.
+                    if let Some(workspace) = workspace_on_close.borrow().clone() {
+                        let _ = workspace.update(cx, |workspace, _| {
+                            workspace.persist_navigation();
+                        });
+                    }
                     // Detach before the native window disappears, so a message
                     // arriving during teardown is handled by the background.
                     on_close_background.detach_ui();
@@ -124,6 +136,12 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     let runtime_handle = runtime.handle().clone();
+    // Elect one desktop process per OS user before creating any tray or GPUI
+    // window. A second launch only asks the existing process to show itself.
+    let (instance_guard, mut instance_commands) = match instance::start(&runtime_handle)? {
+        StartResult::Primary { guard, commands } => (guard, commands),
+        StartResult::Existing => return Ok(()),
+    };
     let background = BackgroundGateway::new(runtime_handle.clone());
 
     Application::new()
@@ -138,6 +156,21 @@ fn main() -> Result<()> {
             // The shell is kept alive by the event-driven tray task; it doesn't
             // retain the Workspace entity or a window-specific task.
             let shell = AppShell::new(background, runtime_handle);
+            // The lock and IPC receiver belong to the application, not to its
+            // native window. This task survives closing every GPUI window.
+            let ipc_shell = shell.clone();
+            cx.spawn(async move |cx| {
+                let _single_instance_guard = instance_guard;
+                while let Some(command) = instance_commands.recv().await {
+                    match command {
+                        InstanceCommand::Show => {
+                            if let Err(error) = cx.update(|cx| ipc_shell.open(cx)) {
+                                eprintln!("Postline IPC activation failed: {error:?}");
+                            }
+                        }
+                    }
+                }
+            }).detach();
             let tray = tray::create();
             // GPUI 0.2.2 is patched locally to keep its native event loop
             // alive when no windows exist. No fake/invisible windows are used.
@@ -168,10 +201,19 @@ fn main() -> Result<()> {
                 return;
             }
             if let Some(tray) = tray {
-                let shell = shell.clone();
+                let open_shell = shell.clone();
+                let quit_shell = shell.clone();
                 tray::run(cx, tray, move |cx| {
-                    if let Err(error) = shell.open(cx) {
+                    if let Err(error) = open_shell.open(cx) {
                         eprintln!("Postline could not restore its window: {error:#}");
+                    }
+                }, move |cx| {
+                    // Quit from the tray does not necessarily invoke the
+                    // native window-close callback. Save its last navigation.
+                    if let Some(workspace) = quit_shell.workspace.borrow().clone() {
+                        let _ = workspace.update(cx, |workspace, _| {
+                            workspace.persist_navigation();
+                        });
                     }
                 });
             }

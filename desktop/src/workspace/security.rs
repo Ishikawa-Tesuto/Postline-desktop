@@ -1,4 +1,4 @@
-use crate::locale::tr;
+use crate::{accounts, locale::tr, navigation};
 use crate::ui::controls::Button;
 use chrono::{DateTime, Local};
 use std::time::{Duration, Instant};
@@ -44,11 +44,13 @@ pub(super) struct SecurityState {
     last_sessions_fetch: Option<Instant>,
     pub(super) loading: bool,
     saving: bool,
-    saved: bool,
+    pub(super) saved: bool,
     revoking: Option<String>,
     pub(super) error: Option<String>,
     pub(super) logout_pending: bool,
     pub(super) logout_error: Option<String>,
+    // Only set while an un-migrated legacy credential is still in use.
+    legacy_credential: bool,
 }
 
 impl Workspace {
@@ -107,7 +109,7 @@ impl Workspace {
         cx.notify();
 
         let api = self.api.clone();
-        let key = api.credential_key();
+        let store_api = api.clone();
         let request = self.runtime.spawn(async move {
             let registration = api.register(&email, &username, &password).await?;
             if registration.verification_required {
@@ -131,13 +133,18 @@ impl Workspace {
             let result = request.await.map_err(anyhow::Error::from).and_then(|result| result);
             match result {
                 Ok(SignupOutcome::SignedIn(session, servers)) => {
+                    let key = accounts::credential_key(&store_api, &session.user.id);
                     let write = cx.update(|_, cx| {
                         cx.write_credentials(&key, "session", session.refresh_token().as_bytes())
                     });
-                    let saved = match write {
+                    let stored = match write {
                         Ok(task) => task.await.is_ok(),
                         Err(_) => false,
                     };
+                    // Never publish a saved account without a saved credential.
+                    let saved = stored && accounts::remember(&store_api, &session.user)
+                        .map_err(|error| eprintln!("Postline accounts: {error:#}"))
+                        .is_ok();
                     let _ = view.update_in(cx, |view, window, cx| {
                         view.open_session(session, servers, saved, window, cx);
                     });
@@ -229,7 +236,7 @@ impl Workspace {
         cx.notify();
 
         let api = self.api.clone();
-        let key = api.credential_key();
+        let store_api = api.clone();
         let request = self.runtime.spawn(async move {
             let session = api.login(&email, &password).await?;
             drop(password);
@@ -248,13 +255,17 @@ impl Workspace {
                 .and_then(|result| result);
             match result {
                 Ok((session, servers)) => {
+                    let key = accounts::credential_key(&store_api, &session.user.id);
                     let write = cx.update(|_, cx| {
                         cx.write_credentials(&key, "session", session.refresh_token().as_bytes())
                     });
-                    let saved = match write {
+                    let stored = match write {
                         Ok(task) => task.await.is_ok(),
                         Err(_) => false,
                     };
+                    let saved = stored && accounts::remember(&store_api, &session.user)
+                        .map_err(|error| eprintln!("Postline accounts: {error:#}"))
+                        .is_ok();
                     let _ = view.update_in(cx, |view, window, cx| {
                         view.open_session(session, servers, saved, window, cx);
                     });
@@ -271,16 +282,79 @@ impl Workspace {
         .detach();
     }
 
+    /// Switch accounts without server logout or deleting either account's
+    /// refresh token. The background connection belongs to one active user.
+    pub(super) fn switch_account(
+        &mut self,
+        user_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.login_pending || self.security.saving || self.security.logout_pending {
+            return;
+        }
+        if self.session.as_ref().is_some_and(|active| active.user.id == user_id) {
+            self.account_mini_open = false;
+            cx.notify();
+            return;
+        }
+        if self.session.is_some() && !self.security.saved {
+            self.notice = Some(tr("accounts.save_before_switch").into());
+            cx.notify();
+            return;
+        }
+        if let Err(error) = accounts::choose(&self.api, user_id) {
+            self.notice = Some(format!("{}: {error}", tr("accounts.switch_failed")));
+            cx.notify();
+            return;
+        }
+        self.clear_session(window, cx);
+        self.account_add_mode = false;
+        self.saved_accounts = accounts::list(&self.api).unwrap_or_default();
+        self.auth_mode = AuthMode::SignIn;
+        self.restore_login(window, cx);
+    }
+
+    /// Begin a new sign-in without revoking the previously active account.
+    /// If the user closes the window while entering credentials, it must not
+    /// silently auto-restore the previously selected account on reattachment.
+    pub(super) fn add_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.login_pending || self.security.saving || self.security.logout_pending {
+            return;
+        }
+        if self.session.is_some() && !self.security.saved {
+            self.notice = Some(tr("accounts.save_before_switch").into());
+            cx.notify();
+            return;
+        }
+        self.clear_session(window, cx);
+        self.account_add_mode = true;
+        self.saved_accounts = accounts::list(&self.api).unwrap_or_default();
+        self.auth_mode = AuthMode::SignIn;
+        self.login_pending = false;
+        self.restore_pending = false;
+        self.restore_retry = false;
+        self.notice = None;
+        self.auth_info = None;
+        self.email.update(cx, |field, cx| field.set_value("", window, cx));
+        self.password.update(cx, |field, cx| field.set_value("", window, cx));
+        cx.notify();
+    }
+
     /// Recreate a Window without re-authenticating or replacing the global
     /// Gateway session. The background account survives the old Workspace.
     pub(super) fn resume_or_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.background.session() else {
-            self.restore_login(window, cx);
+            if !self.account_add_mode {
+                self.restore_login(window, cx);
+            }
             return;
         };
         self.login_pending = true;
         let api = self.background.api().unwrap_or_else(|| self.api.clone());
         self.api = api.clone();
+        let already_saved = self.security.saved;
+        let legacy_credential = self.security.legacy_credential;
         let request = self.runtime.spawn(async move {
             let servers = api.servers(&session).await;
             (session, servers)
@@ -291,13 +365,15 @@ impl Workspace {
                 view.login_pending = false;
                 match result {
                     Ok((session, Ok(servers))) => {
-                        view.open_session(session, servers, true, window, cx);
+                        view.open_session(session, servers, already_saved, window, cx);
+                        view.security.legacy_credential = legacy_credential;
                     }
                     Ok((session, Err(error))) => {
                         // An outage must not turn an existing in-memory account
                         // into a signed-out login screen just because the UI
                         // window was closed and reopened.
-                        view.open_session(session, Vec::new(), true, window, cx);
+                        view.open_session(session, Vec::new(), already_saved, window, cx);
+                        view.security.legacy_credential = legacy_credential;
                         view.notice = Some(format!("Не удалось загрузить серверы: {error}"));
                         cx.notify();
                     }
@@ -311,22 +387,47 @@ impl Workspace {
         if self.login_pending || self.session.is_some() {
             return;
         }
+        let api = self.api.clone();
+        // A damaged registry is NOT silently overwritten: it may be the only
+        // reference to valid accounts in the keyring.
+        let selected = match accounts::selected(&api) {
+            Ok(record) => record,
+            Err(error) => {
+                self.restore_retry = true;
+                self.notice = Some(format!("Postline account directory: {error:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        let legacy = selected.is_none();
+        let key = selected.as_ref()
+            .map(|record| accounts::credential_key(&api, &record.user_id))
+            .unwrap_or_else(|| api.credential_key());
+        let selected_user_id = selected.as_ref().map(|record| record.user_id.clone());
+        let expected_user_id = selected_user_id.clone();
         self.login_pending = true;
         self.restore_pending = true;
         self.restore_retry = false;
         self.notice = None;
-        let api = self.api.clone();
         let runtime = self.runtime.clone();
-        let key = api.credential_key();
         let read = cx.read_credentials(&key);
         cx.spawn_in(window, async move |view, cx| {
             let result = match read.await {
                 Ok(Some((_, secret))) => match String::from_utf8(secret) {
                     Ok(secret) => runtime
-                        .spawn(async move {
-                            let session = api.restore_session(secret).await?;
-                            let servers = api.servers(&session).await?;
-                            Ok(Some((session, servers)))
+                        .spawn({
+                            let api = api.clone();
+                            async move {
+                                let session = api.restore_session(secret).await?;
+                                if let Some(expected) = expected_user_id.as_deref() {
+                                    anyhow::ensure!(
+                                        session.user.id == expected,
+                                        "Saved credential belongs to another Postline account"
+                                    );
+                                }
+                                let servers = api.servers(&session).await?;
+                                Ok(Some((session, servers)))
+                            }
                         })
                         .await
                         .map_err(anyhow::Error::from)
@@ -339,22 +440,58 @@ impl Workspace {
                 ))),
             };
             let ended = result.as_ref().err().is_some_and(is_unauthorized);
-            if ended {
+            let missing = matches!(&result, Ok(None));
+            if ended || (missing && !legacy) {
                 if let Ok(task) = cx.update(|_, cx| cx.delete_credentials(&key)) {
                     let _ = task.await;
+                }
+                if let Some(user_id) = &selected_user_id {
+                    if let Err(error) = accounts::forget(&api, user_id) {
+                        eprintln!("Postline accounts: cannot forget invalid credential: {error:#}");
+                    }
+                }
+            }
+            let mut migrated = false;
+            if legacy {
+                if let Ok(Some((session, _))) = &result {
+                    // Commit the new key and directory BEFORE deleting the old key.
+                    let scoped_key = accounts::credential_key(&api, &session.user.id);
+                    let wrote = match cx.update(|_, cx| {
+                        cx.write_credentials(&scoped_key, "session", session.refresh_token().as_bytes())
+                    }) {
+                        Ok(task) => task.await.is_ok(),
+                        Err(_) => false,
+                    };
+                    if wrote {
+                        match accounts::remember(&api, &session.user) {
+                            Ok(()) => {
+                                if let Ok(task) = cx.update(|_, cx| cx.delete_credentials(&key)) {
+                                    match task.await {
+                                        Ok(()) => migrated = true,
+                                        Err(error) => eprintln!("Postline accounts: legacy key cleanup failed: {error:?}"),
+                                    }
+                                }
+                            }
+                            Err(error) => eprintln!("Postline accounts: migration deferred: {error:#}"),
+                        }
+                    }
                 }
             }
             let _ = view.update_in(cx, |view, window, cx| {
                 view.login_pending = false;
                 view.restore_pending = false;
+                view.saved_accounts = accounts::list(&view.api).unwrap_or_default();
                 match result {
                     Ok(Some((session, servers))) => {
-                        view.open_session(session, servers, true, window, cx)
+                        view.open_session(session, servers, true, window, cx);
+                        view.security.legacy_credential = legacy && !migrated;
+                    }
+                    Ok(None) if !legacy => {
+                        view.notice = Some(tr("security.your_session_has_ended_sign_in_again").into());
                     }
                     Ok(None) => {}
                     Err(_) if ended => {
-                        view.notice =
-                            Some(tr("security.your_session_has_ended_sign_in_again").into())
+                        view.notice = Some(tr("security.your_session_has_ended_sign_in_again").into());
                     }
                     Err(error) => {
                         view.restore_retry = true;
@@ -390,6 +527,8 @@ impl Workspace {
         };
         self.account_settings = super::account_settings::AccountSettings::new(window, cx);
         self.load_account_avatar(session.user.avatar_url.clone(), cx);
+        self.saved_accounts = accounts::list(&self.api).unwrap_or_default();
+        self.account_add_mode = false;
         self.session = Some(session);
         self.own_effective_presence = None;
         self.server_cache = Default::default();
@@ -399,9 +538,26 @@ impl Workspace {
             self.load_server_icon(server, cx);
         }
         self.servers = servers;
-        self.prewarm_server_layouts(cx);
-        self.show_home(window, cx);
+        // Restore the active server/chat first, rather than always fetching a
+        // Home screen that the user did not leave open.
+        let started = Instant::now();
+        let navigation = match navigation::load(&self.api, &self.session.as_ref().unwrap().user.id) {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("Postline: cannot restore account navigation: {error:#}");
+                None
+            }
+        };
+        if let Some(navigation) = navigation {
+            self.restore_navigation(navigation, window, cx);
+        }
+        let active_server = self.server.as_ref().map(|server| server.id.clone());
+        self.prewarm_server_layouts(active_server.as_deref(), cx);
+        self.refresh_home(window, cx);
         self.start_home_refresh(window, cx);
+        if std::env::var_os("POSTLINE_PERF_DEBUG").is_some() {
+            eprintln!("Postline perf: open_session navigation setup: {:?}", started.elapsed());
+        }
         if !saved {
             self.notice = Some(
                 tr("security.your_session_lasts_until_you_close_the_app_the_keyring_is_unavailable")
@@ -411,27 +567,44 @@ impl Workspace {
     }
 
     fn save_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session.as_ref() else {
-            return;
-        };
+        let Some(session) = self.session.as_ref() else { return; };
         if self.security.saved || self.security.saving || self.security.logout_pending {
             return;
         }
         self.security.saving = true;
-        let key = self.api.credential_key();
+        let api = self.api.clone();
+        let user = session.user.clone();
+        let key = accounts::credential_key(&api, &user.id);
+        let legacy = self.security.legacy_credential;
         let write = cx.write_credentials(&key, "session", session.refresh_token().as_bytes());
         let revision = self.account_revision;
         cx.spawn_in(window, async move |view, cx| {
-            let saved = write.await.is_ok();
-            let _ = view.update_in(cx, |view, window, cx| {
-                if revision != view.account_revision {
-                    if view.session.is_none() && view.login_pending {
-                        view.clear_saved_session(window, cx);
+            let wrote = write.await.is_ok();
+            let current = view.update_in(cx, |view, _, _| revision == view.account_revision)
+                .unwrap_or(false);
+            if !current {
+                // Do not publish this obsolete token in the account directory.
+                // Also do not delete the scoped key here: the user may already
+                // have signed back into this same account in the meantime.
+                return;
+            }
+            let saved = wrote && accounts::remember(&api, &user)
+                .map_err(|error| eprintln!("Postline accounts: {error:#}"))
+                .is_ok();
+            let mut legacy_cleaned = !legacy;
+            if saved && legacy {
+                if let Ok(task) = cx.update(|_, cx| cx.delete_credentials(&api.credential_key())) {
+                    match task.await {
+                        Ok(()) => legacy_cleaned = true,
+                        Err(error) => eprintln!("Postline accounts: legacy key cleanup failed: {error:?}"),
                     }
-                    return;
                 }
+            }
+            let _ = view.update_in(cx, |view, _, cx| {
+                if revision != view.account_revision { return; }
                 view.security.saving = false;
                 view.security.saved = saved;
+                if saved { view.security.legacy_credential = !legacy_cleaned; }
                 if !saved {
                     view.security.error = Some(tr("security.the_keyring_is_unavailable").into());
                 }
@@ -443,42 +616,53 @@ impl Workspace {
     }
 
     pub(super) fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
-            return;
-        };
-        if self.security.logout_pending || self.security.saving {
-            return;
-        }
+        let Some(session) = self.session.clone() else { return; };
+        if self.security.logout_pending || self.security.saving { return; }
         self.security.logout_pending = true;
         self.security.logout_error = None;
         let api = self.api.clone();
-        let key = api.credential_key();
-        let request = self
-            .runtime
-            .spawn(async move { api.logout(&session).await });
+        let user_id = session.user.id.clone();
+        let key = accounts::credential_key(&api, &user_id);
+        let legacy = self.security.legacy_credential;
+        let request = self.runtime.spawn({
+            let api = api.clone();
+            async move { api.logout(&session).await }
+        });
         let revision = self.account_revision;
         cx.spawn_in(window, async move |view, cx| {
             let revoked = matches!(request.await, Ok(Ok(())));
             let deleted = match cx.update(|_, cx| cx.delete_credentials(&key)) {
                 Ok(task) => task.await.is_ok(),
-                Err(_) => return,
+                Err(_) => false,
             };
-            let _ = view.update_in(cx, |view, window, cx| {
-                if revision != view.account_revision {
-                    return;
+            let legacy_deleted = if legacy {
+                match cx.update(|_, cx| cx.delete_credentials(&api.credential_key())) {
+                    Ok(task) => task.await.is_ok(),
+                    Err(_) => false,
                 }
+            } else { true };
+            let success = revoked || (deleted && legacy_deleted);
+            if success {
+                if let Err(error) = accounts::forget(&api, &user_id) {
+                    eprintln!("Postline accounts: could not update directory on logout: {error:#}");
+                }
+            }
+            let _ = view.update_in(cx, |view, window, cx| {
+                if revision != view.account_revision { return; }
                 view.security.logout_pending = false;
-                if revoked || deleted {
+                if success {
                     let notice = (!revoked).then(|| {
                         tr("security.you_signed_out_the_server_did_not_confirm_that_the_session_ended")
-                        .into()
+                            .into()
                     });
                     view.clear_session(window, cx);
+                    if let Err(error) = navigation::forget(&api, &user_id) {
+                        eprintln!("Postline navigation: could not forget signed-out account: {error:#}");
+                    }
                     view.notice = notice;
                 } else {
                     view.security.logout_error = Some(
-                        tr("security.could_not_end_the_session_try_signing_out_again")
-                        .into(),
+                        tr("security.could_not_end_the_session_try_signing_out_again").into(),
                     );
                 }
                 cx.notify();
@@ -489,36 +673,57 @@ impl Workspace {
     }
 
     pub(super) fn invalidate_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.security.logout_pending || self.session.is_none() {
-            return;
-        }
+        if self.security.logout_pending || self.session.is_none() { return; }
+        let user_id = self.session.as_ref().unwrap().user.id.clone();
+        let legacy = self.security.legacy_credential;
         let saving = self.security.saving;
         self.clear_session(window, cx);
         self.notice = Some(tr("security.your_session_has_ended_sign_in_again").into());
         self.login_pending = true;
         if !saving {
-            self.clear_saved_session(window, cx);
+            self.clear_saved_session_for(user_id, legacy, window, cx);
         }
         cx.notify();
     }
 
-    fn clear_saved_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.login_pending = true;
-        let delete = cx.delete_credentials(&self.api.credential_key());
+    fn clear_saved_session_for(
+        &mut self,
+        user_id: String,
+        legacy: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let api = self.api.clone();
+        let key = accounts::credential_key(&api, &user_id);
+        let delete = cx.delete_credentials(&key);
         cx.spawn_in(window, async move |view, cx| {
             let _ = delete.await;
+            if legacy {
+                if let Ok(task) = cx.update(|_, cx| cx.delete_credentials(&api.credential_key())) {
+                    let _ = task.await;
+                }
+            }
+            if let Err(error) = accounts::forget(&api, &user_id) {
+                eprintln!("Postline accounts: {error:#}");
+            }
             let _ = view.update_in(cx, |view, _, cx| {
-                view.login_pending = false;
-                cx.notify();
+                if view.session.is_none() {
+                    view.login_pending = false;
+                    cx.notify();
+                }
             });
-        })
-        .detach();
+        }).detach();
     }
 
     fn clear_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.capture_composer_draft(cx);
+        self.persist_navigation();
         self.flush_drafts();
         self.account_revision += 1;
+        // Voice-room text and its watcher are account-scoped too. A floating
+        // chat must never remain visible after switching identities.
+        self.close_floating_voice_chat(cx);
+        self.voice.leave();
         self.attachments = Default::default();
         self.dismiss_mini_profile_now(window, cx);
         self.dismiss_inbox_now(window, cx);
@@ -554,7 +759,10 @@ impl Workspace {
         self.delete_pending = false;
         self.dismiss_modal_now(window, cx);
         self.server_action_error = None;
+        // Only detach and stop local connections; switching is NOT a server
+        // logout, so the saved refresh token stays valid in the OS keyring.
         self.background.sign_out();
+        self.saved_accounts = accounts::list(&self.api).unwrap_or_default();
         self.presence_activity = None;
         self.presence_menu_open = false;
         self.account_mini_open = false;
@@ -576,6 +784,8 @@ impl Workspace {
         self.servers.clear();
         self.server_icons.clear();
         self.clear_server(window, cx);
+        self.positions.clear();
+        self.pending_dm_restore = None;
         self.server_cache = Default::default();
     }
 

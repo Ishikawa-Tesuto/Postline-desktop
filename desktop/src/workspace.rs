@@ -63,6 +63,42 @@ use crate::{
 
 const MESSAGE_LIMIT: usize = 2000;
 
+/// A message ID survives history refreshes and prepended pages; an item index
+/// does not. Bottom is a separate state so reopening the window keeps following
+/// new messages rather than freezing at the previous last item.
+#[derive(Clone, Copy, Debug)]
+enum HistoryScrollBookmark {
+    Bottom,
+    Message {
+        id: u64,
+        offset_in_item: gpui::Pixels,
+    },
+}
+
+/// Resolve a saved message ID against a (sorted) timeline without allocating.
+/// If the saved message is older than the loaded page, do not jump to item 0;
+/// that would incorrectly look like the user scrolled to the top.
+fn bookmark_message_index(
+    item_count: usize,
+    id: u64,
+    mut id_at: impl FnMut(usize) -> u64,
+) -> Option<usize> {
+    if item_count == 0 || id < id_at(0) || id > id_at(item_count - 1) {
+        return None;
+    }
+    let mut left = 0;
+    let mut right = item_count;
+    while left < right {
+        let middle = left + (right - left) / 2;
+        if id_at(middle) < id {
+            left = middle + 1;
+        } else {
+            right = middle;
+        }
+    }
+    Some(left.min(item_count - 1))
+}
+
 struct PendingPage {
     before: u64,
     replay: Vec<Delta>,
@@ -192,6 +228,8 @@ pub struct Workspace {
     account_popup_sequence: u64,
     folder_popup_surface: Entity<render::WorkspaceSurface>,
     api: Api,
+    saved_accounts: Vec<crate::accounts::AccountRecord>,
+    account_add_mode: bool,
     background: BackgroundGateway,
     runtime: Handle,
     email: Entity<InputState>,
@@ -283,7 +321,8 @@ pub struct Workspace {
     jump_pending: bool,
     history_replay: Option<Vec<Delta>>,
     read_request_up_to: u64,
-    positions: HashMap<String, ListOffset>,
+    positions: HashMap<String, HistoryScrollBookmark>,
+    pending_dm_restore: Option<String>,
     server_revision: u64,
     channel_revision: u64,
     stream_revision: u64,
@@ -453,6 +492,8 @@ impl Workspace {
                     .detach();
                 render::WorkspaceSurface::FolderPopup(workspace.downgrade())
             }),
+            saved_accounts: crate::accounts::list(&api).unwrap_or_default(),
+            account_add_mode: false,
             api,
             background,
             runtime,
@@ -552,6 +593,7 @@ impl Workspace {
             history_replay: None,
             read_request_up_to: 0,
             positions: HashMap::new(),
+            pending_dm_restore: None,
             server_revision: 0,
             channel_revision: 0,
             stream_revision: 0,
@@ -593,14 +635,32 @@ impl Workspace {
             }
         }));
 
+        // A ListState carries measurements from the destroyed native window.
+        // Invalidate those measurements for the new viewport, then restore a
+        // stable message anchor. Keep the bookmark until the background channel
+        // sends its authoritative Snapshot, which will reset the list again.
+        if let Some(channel_id) = self.channel.as_ref().map(|channel| channel.id.clone()) {
+            if !self.positions.contains_key(&channel_id) {
+                self.remember_active_scroll();
+            }
+            let bookmark = self.positions.get(&channel_id).copied();
+            self.list.reset(self.timeline.items().len());
+            if let Some(bookmark) = bookmark {
+                self.restore_history_scroll(bookmark);
+            }
+        }
+
         // This subscribes a new UI receiver to the same background Gateway.
         // BackgroundGateway::attach will NOT restart an existing network session.
+        // Tasks spawned into the destroyed Window cannot finish. Clear their
+        // loading flags before scheduling the replacement HTTP requests.
+        self.home.reset_window_tasks();
         if self.session.is_some() {
             self.start_global_presence(window, cx);
             // Authoritative HTTP snapshots close gaps while no UI receiver
             // existed. A saved Workspace is not assumed to be current.
             self.refresh_inbox_badges(cx);
-            self.refresh_home(cx);
+            self.refresh_home(window, cx);
         }
         if let Some(channel_id) = self.channel.as_ref().map(|c| c.id.clone()) {
             self.start_channel_watcher(channel_id, window, cx);
@@ -624,6 +684,12 @@ impl Workspace {
                 self.reload_layout(None, window, cx);
                 self.refresh_server_members(cx);
             }
+        } else if !self.account_add_mode {
+            // A keyring restore is window-scoped. If X was pressed during a
+            // switch, its completion task was cancelled with the old window.
+            self.login_pending = false;
+            self.restore_pending = false;
+            self.restore_login(window, cx);
         }
         self.send_pending = false;
         self.voice_chat.sending = false;
@@ -1183,9 +1249,14 @@ impl Workspace {
 
     /// Prefetch just a few channel trees after login. No history, avatars or
     /// membership requests: sidebar navigation must not flood the server.
-    fn prewarm_server_layouts(&mut self, cx: &mut Context<Self>) {
+    fn prewarm_server_layouts(&mut self, skip_server: Option<&str>, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else { return; };
-        let targets: Vec<String> = self.servers.iter().take(3).map(|server| server.id.clone()).collect();
+        // Avoid requesting the restored server twice; its selection already
+        // starts an authoritative layout fetch. Limit speculative background
+        // traffic so switching accounts does not compete with the visible UI.
+        let targets: Vec<String> = self.servers.iter()
+            .filter(|server| Some(server.id.as_str()) != skip_server)
+            .take(2).map(|server| server.id.clone()).collect();
         if targets.is_empty() { return; }
         let generation = self.server_cache.generation;
         let account_revision = self.account_revision;
@@ -1240,12 +1311,135 @@ impl Workspace {
         self.clear_channel(window, cx);
     }
 
+    /// Called while the old native window still exists. Record the visible
+    /// message rather than the current row number (which changes on refresh).
+    pub(crate) fn remember_active_scroll(&mut self) {
+        let Some(channel_id) = self.channel.as_ref().map(|channel| channel.id.clone()) else {
+            return;
+        };
+        let messages = self.timeline.items();
+        if messages.is_empty() {
+            return;
+        }
+        let offset = self.list.logical_scroll_top();
+        let bookmark = if (self.history_at_bottom && !self.looking_at_history)
+            || offset.item_ix >= messages.len()
+        {
+            HistoryScrollBookmark::Bottom
+        } else {
+            HistoryScrollBookmark::Message {
+                id: messages[offset.item_ix].id,
+                offset_in_item: offset.offset_in_item,
+            }
+        };
+        self.positions.insert(channel_id, bookmark);
+    }
+
+    fn restore_history_scroll(&mut self, bookmark: HistoryScrollBookmark) {
+        let messages = self.timeline.items();
+        let count = messages.len();
+        let offset = match bookmark {
+            HistoryScrollBookmark::Bottom => None,
+            HistoryScrollBookmark::Message { id, offset_in_item } => {
+                bookmark_message_index(count, id, |index| messages[index].id).map(|index| {
+                    let offset_in_item = if messages[index].id == id {
+                        offset_in_item
+                    } else {
+                        // The bookmarked message was deleted. Start at the
+                        // next message instead of borrowing its row offset.
+                        px(0.)
+                    };
+                    ListOffset { item_ix: index, offset_in_item }
+                })
+            }
+        };
+        if let Some(offset) = offset {
+            self.history_at_bottom = false;
+            self.list.scroll_to(offset);
+        } else {
+            // The original message may have left the bounded background cache.
+            // The safest fallback is the latest page, not an unrelated top row.
+            self.history_at_bottom = true;
+            self.list.scroll_to(ListOffset { item_ix: count, offset_in_item: px(0.) });
+        }
+    }
+
+    /// Persist only navigation metadata, never messages, tokens or draft content.
+    /// This runs on account switches and native window close, not in `render` or
+    /// on each scroll event. A failed disk write leaves the older snapshot intact.
+    pub(crate) fn persist_navigation(&mut self) {
+        let Some(user_id) = self.session.as_ref().map(|session| session.user.id.clone()) else {
+            return;
+        };
+        self.remember_active_scroll();
+        let settings_tab = self.modal.as_ref().and_then(|modal| {
+            match &modal.content {
+                modals::ModalContent::Settings(tab) => Some(*tab),
+                _ => modal.return_to_settings,
+            }
+        }).map(|tab| tab.id().to_owned());
+        let bookmarks = self.positions.iter().map(|(id, position)| {
+            let bookmark = match position {
+                HistoryScrollBookmark::Bottom => crate::navigation::Bookmark::Bottom,
+                HistoryScrollBookmark::Message { id, offset_in_item } => {
+                    crate::navigation::Bookmark::Message {
+                        id: *id,
+                        offset_px: f32::from(*offset_in_item),
+                    }
+                }
+            };
+            (id.clone(), bookmark)
+        }).collect();
+        let state = crate::navigation::Navigation {
+            server_id: self.server.as_ref().map(|server| server.id.clone()),
+            channel_id: self.channel.as_ref().map(|channel| channel.id.clone()),
+            friends: self.home.view == home::HomeView::Friends,
+            settings_tab,
+            bookmarks,
+        };
+        if let Err(error) = crate::navigation::save(&self.api, &user_id, state) {
+            eprintln!("Postline: cannot persist account navigation: {error:#}");
+        }
+    }
+
+    fn restore_navigation(&mut self, state: crate::navigation::Navigation,
+        window: &mut Window, cx: &mut Context<Self>) {
+        self.positions = state.bookmarks.into_iter().map(|(channel, bookmark)| {
+            let position = match bookmark {
+                crate::navigation::Bookmark::Bottom => HistoryScrollBookmark::Bottom,
+                crate::navigation::Bookmark::Message { id, offset_px } => {
+                    HistoryScrollBookmark::Message { id, offset_in_item: px(offset_px) }
+                }
+            };
+            (channel, position)
+        }).collect();
+        self.home.view = if state.friends { home::HomeView::Friends } else { home::HomeView::Chats };
+        if let Some(server) = state.server_id.as_ref().and_then(|id| {
+            self.servers.iter().find(|server| &server.id == id).cloned()
+        }) {
+            self.select_server_preferring(server, state.channel_id, window, cx);
+        } else if !state.friends {
+            // DM data is loaded by refresh_home; resolve its ID against the
+            // authoritative list before attaching the channel's receiver.
+            self.pending_dm_restore = state.channel_id;
+        }
+        if let Some(tab) = state.settings_tab.as_deref()
+            .and_then(modals::SettingsTab::from_nav_id) {
+            self.open_modal(modals::ModalContent::Settings(tab), window, cx);
+            match tab {
+                modals::SettingsTab::Notifications if !self.notifications.loaded => {
+                    self.load_notifications(cx);
+                }
+                modals::SettingsTab::Account => self.load_account_settings(window, cx),
+                modals::SettingsTab::Security => self.load_security_sessions(true, window, cx),
+                _ => {}
+            }
+        }
+    }
+
     fn clear_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.capture_composer_draft(cx);
-        if let Some(channel) = self.channel.as_ref() {
-            self.positions
-                .insert(channel.id.clone(), self.list.logical_scroll_top());
-        }
+        self.remember_active_scroll();
         self.history_at_bottom = true;
         self.new_messages_away = 0;
         self.looking_at_history = false;
@@ -1287,9 +1481,16 @@ impl Workspace {
     }
 
     fn select_server(&mut self, server: Server, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_server_preferring(server, None, window, cx);
+    }
+
+    fn select_server_preferring(&mut self, server: Server, preferred: Option<String>,
+        window: &mut Window, cx: &mut Context<Self>) {
         if self.session.is_none() { return; }
         // Clicking the selected rail icon must not destroy an active chat.
         if self.server.as_ref().is_some_and(|active| active.id == server.id) { return; }
+        let started = Instant::now();
+        self.pending_dm_restore = None;
         self.clear_server(window, cx);
         let cached = self.server_cache.take(&server.id);
         self.server = Some(server);
@@ -1306,7 +1507,7 @@ impl Workspace {
             self.server_banner = if cached.banner_url == self.server.as_ref().and_then(|server| server.banner_url.clone()) {
                 cached.banner
             } else { None };
-            if let Some(channel) = cached.last_channel
+            if let Some(channel) = preferred.as_deref().or(cached.last_channel.as_deref())
                 .and_then(|id| self.channels.iter().find(|channel| channel.id == id && !channel.is_voice()).cloned()) {
                 self.select_channel(channel, window, cx);
             }
@@ -1314,8 +1515,11 @@ impl Workspace {
         if self.server_banner.is_none() { self.load_server_banner(cx); }
         // Stale-while-revalidate: cached sidebar first, authoritative REST next.
         self.refresh_server_info(cx);
-        self.reload_layout(None, window, cx);
+        self.reload_layout(preferred, window, cx);
         self.refresh_server_members(cx);
+        if std::env::var_os("POSTLINE_PERF_DEBUG").is_some() && started.elapsed().as_millis() >= 8 {
+            eprintln!("Postline perf: switch server UI setup: {:?}", started.elapsed());
+        }
         cx.notify();
     }
 
@@ -1423,12 +1627,11 @@ impl Workspace {
                     }
                 }
                 if let Some(channel) = self.channel.as_ref() {
-                    if let Some(offset) = self.positions.remove(&channel.id) {
-                        if offset.item_ix < self.timeline.items().len() {
-                            self.list.scroll_to(offset);
-                            self.history_at_bottom = false;
-                        }
-                    } else if channel.unread_count > 0 {
+                    let channel_id = channel.id.clone();
+                    let unread_count = channel.unread_count;
+                    if let Some(bookmark) = self.positions.remove(&channel_id) {
+                        self.restore_history_scroll(bookmark);
+                    } else if unread_count > 0 {
                         self.jump_to_unread = true;
                         self.go_to_first_unread(cx);
                     }
@@ -2090,6 +2293,33 @@ fn page_cursor(history: &History) -> Option<u64> {
         return None;
     }
     history.items.iter().map(|message| message.id).min()
+}
+
+#[cfg(test)]
+mod history_scroll_tests {
+    use super::bookmark_message_index;
+
+    #[test]
+    fn finds_same_message_after_older_messages_are_prepended() {
+        let original = [10_u64, 20, 30];
+        let expanded = [1_u64, 5, 10, 20, 30];
+        assert_eq!(bookmark_message_index(original.len(), 20, |i| original[i]), Some(1));
+        assert_eq!(bookmark_message_index(expanded.len(), 20, |i| expanded[i]), Some(3));
+    }
+
+    #[test]
+    fn deleted_anchor_uses_next_message() {
+        let ids = [10_u64, 30, 40];
+        assert_eq!(bookmark_message_index(ids.len(), 20, |i| ids[i]), Some(1));
+    }
+
+    #[test]
+    fn missing_old_history_never_restores_at_unrelated_first_row() {
+        let ids = [100_u64, 110, 120];
+        assert_eq!(bookmark_message_index(ids.len(), 20, |i| ids[i]), None);
+        assert_eq!(bookmark_message_index(ids.len(), 130, |i| ids[i]), None);
+        assert_eq!(bookmark_message_index(0, 20, |_| unreachable!()), None);
+    }
 }
 
 #[cfg(test)]

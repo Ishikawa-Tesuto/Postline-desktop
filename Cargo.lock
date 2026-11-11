@@ -4378,6 +4378,7 @@ dependencies = [
  "arboard",
  "chrono",
  "dirs 5.0.1",
+ "getrandom 0.3.4",
  "gpui",
  "gpui-component",
  "image",

@@ -101,7 +101,7 @@ impl SettingsTab {
         Self::Security,
     ];
 
-    fn id(self) -> &'static str {
+    pub(super) fn id(self) -> &'static str {
         match self {
             Self::Appearance => "settings-appearance",
             Self::Language => "settings-language",
@@ -111,6 +111,10 @@ impl SettingsTab {
             Self::Account => "settings-account",
             Self::Security => "settings-security",
         }
+    }
+
+    pub(super) fn from_nav_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tab| tab.id() == id)
     }
 
     fn icon(self) -> &'static str {

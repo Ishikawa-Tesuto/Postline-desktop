@@ -338,6 +338,37 @@ impl Workspace {
                                 .on_click(cx.listener(|view, _, _, cx| view.set_auth_mode(AuthMode::SignIn, cx))),
                         )
                     })
+                    .when(!self.saved_accounts.is_empty(), |panel| {
+                        panel.child(
+                            div()
+                                .mt_2()
+                                .pt_3()
+                                .border_t_1()
+                                .border_color(colors.border)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(colors.muted_foreground)
+                                        .child(tr("accounts.saved")),
+                                )
+                                .children(self.saved_accounts.iter().map(|entry| {
+                                    let user_id = entry.user_id.clone();
+                                    let label = format!("{} (@{})", entry.display_name, entry.username);
+                                    Button::new(SharedString::from(format!("restore-account-{user_id}")))
+                                        .ghost()
+                                        .w_full()
+                                        .justify_start()
+                                        .label(label)
+                                        .disabled(self.login_pending)
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.switch_account(&user_id, window, cx);
+                                        }))
+                                })),
+                        )
+                    })
                     .when(self.auth_mode == AuthMode::SignIn && self.restore_retry, |panel| {
                         panel.child(
                             Button::new("restore-login")

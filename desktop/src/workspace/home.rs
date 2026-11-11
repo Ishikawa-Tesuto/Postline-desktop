@@ -41,7 +41,7 @@ enum Tab {
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum HomeView {
+pub(super) enum HomeView {
     #[default]
     Chats,
     Friends,
@@ -78,7 +78,7 @@ enum FolderAction {
 }
 
 pub(super) struct Home {
-    view: HomeView,
+    pub(super) view: HomeView,
     tab: Tab,
     tag: Entity<InputState>,
     friend_search: Entity<InputState>,
@@ -109,6 +109,13 @@ pub(super) struct Home {
 }
 
 impl Home {
+    /// A window-scoped HTTP callback cannot finish after X destroyed its Window.
+    /// Unstick its busy indicators before requesting fresh data on reattachment.
+    pub(super) fn reset_window_tasks(&mut self) {
+        self.loading = false;
+        self.folder_busy = false;
+    }
+
     pub(super) fn find_dm(&self, channel_id: &str) -> Option<DirectMessage> {
         self.dms.iter().find(|dm| dm.id == channel_id).cloned()
     }
@@ -337,18 +344,20 @@ impl Workspace {
     }
 
     pub(super) fn show_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_dm_restore = None;
         self.clear_server(window, cx);
         self.home.view = HomeView::Chats;
         self.home.folder_menu_open = false;
-        self.refresh_home(cx);
+        self.refresh_home(window, cx);
         cx.notify();
     }
 
     fn show_friends(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_dm_restore = None;
         self.clear_server(window, cx);
         self.home.view = HomeView::Friends;
         self.home.folder_menu_open = false;
-        self.refresh_home(cx);
+        self.refresh_home(window, cx);
         cx.notify();
     }
 
@@ -364,7 +373,7 @@ impl Workspace {
                     // Gateway delivers server mutations immediately. Poll only
                     // as a slow fallback for disconnected or older servers.
                     if view.server.is_none() {
-                        if ticks % 4 == 0 { view.refresh_home(cx); }
+                        if ticks % 4 == 0 { view.refresh_home(window, cx); }
                     } else {
                         if ticks % 4 == 0 { view.refresh_server_members(cx); }
                         if ticks % 8 == 0 && !view.channels_pending && !view.layout_dialog_pending() {
@@ -376,7 +385,7 @@ impl Workspace {
         }));
     }
 
-    pub(super) fn refresh_home(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             return;
         };
@@ -387,6 +396,7 @@ impl Workspace {
         cx.notify();
         let revision = self.account_revision;
         let api = self.api.clone();
+        let request_started = Instant::now();
         let task = self.runtime.spawn(async move {
             tokio::join!(
                 api.friends(&session),
@@ -394,9 +404,13 @@ impl Workspace {
                 api.dm_folders(&session)
             )
         });
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
-            let _ = view.update(cx, |view, cx| {
+            if std::env::var_os("POSTLINE_PERF_DEBUG").is_some()
+                && request_started.elapsed() >= Duration::from_millis(150) {
+                eprintln!("[Postline][Perf] Home data fetch+dispatch: {:?}", request_started.elapsed());
+            }
+            let _ = view.update_in(cx, |view, window, cx| {
                 if revision != view.account_revision {
                     return;
                 }
@@ -431,6 +445,11 @@ impl Workspace {
                             Ok(dms) => {
                                 view.home.replace_dms(dms);
                                 if view.server.is_none() {
+                                    if let Some(saved) = view.pending_dm_restore.take() {
+                                        if let Some(dm) = view.home.find_dm(&saved) {
+                                            view.select_dm(dm, window, cx);
+                                        }
+                                    }
                                     let dm = view
                                         .channel
                                         .as_ref()
@@ -615,7 +634,7 @@ impl Workspace {
                         }
                     }
                 }
-                view.refresh_home(cx);
+                view.refresh_home(window, cx);
                 cx.notify();
             });
         })
@@ -696,7 +715,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn save_folder_edit(&mut self, cx: &mut Context<Self>) {
+    fn save_folder_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.home.folder_busy {
             return;
         }
@@ -713,10 +732,10 @@ impl Workspace {
             FolderEdit::New => FolderAction::Create(name),
             FolderEdit::Rename(id) => FolderAction::Rename(id, name),
         };
-        self.perform_folder_action(action, cx);
+        self.perform_folder_action(action, window, cx);
     }
 
-    fn perform_folder_action(&mut self, action: FolderAction, cx: &mut Context<Self>) {
+    fn perform_folder_action(&mut self, action: FolderAction, window: &mut Window, cx: &mut Context<Self>) {
         if self.home.folder_busy {
             return;
         }
@@ -736,9 +755,9 @@ impl Workspace {
                 FolderAction::Delete(id) => api.delete_dm_folder(&session, &id).await.map(|_| None),
             }
         });
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
-            let _ = view.update(cx, |view, cx| {
+            let _ = view.update_in(cx, |view, window, cx| {
                 if view.account_revision != account {
                     return;
                 }
@@ -750,7 +769,7 @@ impl Workspace {
                         view.home.manage_dm = None;
                         view.home.folder_menu_open = false;
                         // Folder deletion clears membership server-side. Reload both lists.
-                        view.refresh_home(cx);
+                        view.refresh_home(window, cx);
                     }
                     Ok(Err(err)) => view.home.load_error = Some(err.to_string()),
                     Err(err) => view.home.load_error = Some(err.to_string()),
@@ -828,6 +847,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_dm_restore = None;
         self.home.view = HomeView::Chats;
         if self.server.is_some() {
             self.clear_server(window, cx);
@@ -1527,7 +1547,7 @@ impl Workspace {
                                         .child(tr("common.save"))
                                         .disabled(self.home.folder_busy)
                                         .on_click(
-                                            cx.listener(|view, _, _, cx| view.save_folder_edit(cx)),
+                                            cx.listener(|view, _, window, cx| view.save_folder_edit(window, cx)),
                                         ),
                                 )
                                 .child(
@@ -1566,11 +1586,11 @@ impl Workspace {
                                         .h(px(27.0))
                                         .child(tr("common.delete_2"))
                                         .disabled(self.home.folder_busy)
-                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                        .on_click(cx.listener(move |view, _, window, cx| {
                                             view.home.chat_filter = ChatFilter::All;
                                             view.perform_folder_action(
                                                 FolderAction::Delete(id.clone()),
-                                                cx,
+                                                window, cx,
                                             );
                                         })),
                                 )
@@ -1729,7 +1749,7 @@ impl Workspace {
                                 .ghost()
                                 .label(tr("common.retry"))
                                 .disabled(unavailable)
-                                .on_click(cx.listener(|view, _, _, cx| view.refresh_home(cx))),
+                                .on_click(cx.listener(|view, _, window, cx| view.refresh_home(window, cx))),
                         ),
                     )
                 })
