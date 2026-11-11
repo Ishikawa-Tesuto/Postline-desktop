@@ -146,6 +146,21 @@ impl Workspace {
                         if let Some(session) = &mut view.session {
                             session.user.username = info.username.clone();
                         }
+                        // Keep the compact multi-account menu in sync with
+                        // edits to the username and the server-assigned tag.
+                        if let Some(session) = &view.session {
+                            if view.security.saved {
+                                if let Err(error) = crate::accounts::remember(&view.api, &session.user) {
+                                    eprintln!("Postline accounts: cannot update account label: {error:#}");
+                                }
+                                if let Err(error) = crate::accounts::remember_discriminator(
+                                    &view.api, &session.user.id, &info.discriminator,
+                                ) {
+                                    eprintln!("Postline accounts: cannot update account tag: {error:#}");
+                                }
+                                view.saved_accounts = crate::accounts::list(&view.api).unwrap_or_default();
+                            }
+                        }
                         view.account_settings.update(info, window, cx);
                         view.account_settings.email_password.update(cx, |entry, cx| entry.set_value("", window, cx));
                         view.account_settings.status = Some(tr("settings.account_saved").into());

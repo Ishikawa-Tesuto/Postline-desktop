@@ -17,6 +17,8 @@ pub(crate) struct AccountRecord {
     pub username: String,
     pub display_name: String,
     pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub discriminator: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -25,6 +27,15 @@ struct Registry {
     version: u32,
     accounts: Vec<AccountRecord>,
     selected: Option<(String, String)>,
+}
+
+impl AccountRecord {
+    pub(crate) fn tag(&self) -> String {
+        match self.discriminator.as_deref().filter(|part| !part.is_empty()) {
+            Some(tag) => format!("{}#{tag}", self.username),
+            None => self.username.clone(),
+        }
+    }
 }
 
 impl Registry {
@@ -39,12 +50,16 @@ impl Registry {
 
     fn remember(&mut self, api: &Api, user: &User) {
         let key = api.credential_key();
+        let discriminator = self.accounts.iter()
+            .find(|entry| entry.api == key && entry.user_id == user.id)
+            .and_then(|entry| entry.discriminator.clone());
         let record = AccountRecord {
             api: key.clone(),
             user_id: user.id.clone(),
             username: user.username.clone(),
             display_name: user.label().to_owned(),
             avatar_url: user.avatar_url.clone(),
+            discriminator,
         };
         self.accounts.retain(|existing| existing.api != key || existing.user_id != user.id);
         self.accounts.push(record);
@@ -64,6 +79,15 @@ impl Registry {
         );
         self.selected = Some((key, user_id.to_owned()));
         Ok(())
+    }
+
+    fn update_discriminator(&mut self, api: &Api, user_id: &str, discriminator: &str) {
+        let key = api.credential_key();
+        if let Some(record) = self.accounts.iter_mut()
+            .find(|entry| entry.api == key && entry.user_id == user_id)
+        {
+            record.discriminator = (!discriminator.is_empty()).then(|| discriminator.to_owned());
+        }
     }
 
     fn forget(&mut self, api: &Api, user_id: &str) {
@@ -153,6 +177,10 @@ pub(crate) fn remember(api: &Api, user: &User) -> Result<()> {
     edit(|registry| registry.remember(api, user))
 }
 
+pub(crate) fn remember_discriminator(api: &Api, user_id: &str, tag: &str) -> Result<()> {
+    edit(|registry| registry.update_discriminator(api, user_id, tag))
+}
+
 pub(crate) fn forget(api: &Api, user_id: &str) -> Result<()> {
     edit(|registry| registry.forget(api, user_id))
 }
@@ -209,6 +237,28 @@ mod tests {
         assert_eq!(data.accounts.len(), 2);
         assert!(data.choose(&api, "not-saved").is_err());
         assert_eq!(data.selected_for(&api).unwrap().user_id, "first");
+    }
+
+    #[test]
+    fn tag_uses_actual_discriminator_when_available() {
+        let api = api();
+        let mut data = Registry::default();
+        data.remember(&api, &user("a"));
+        assert_eq!(data.accounts[0].tag(), "usera");
+        data.update_discriminator(&api, "a", "55dd");
+        assert_eq!(data.accounts[0].tag(), "usera#55dd");
+        data.remember(&api, &user("a"));
+        assert_eq!(data.accounts[0].tag(), "usera#55dd");
+    }
+
+    #[test]
+    fn old_account_entries_still_deserialize_without_tags() {
+        let entry: AccountRecord = serde_json::from_value(serde_json::json!({
+            "api": "example", "user_id": "a", "username": "Tesuto",
+            "display_name": "Tesuto", "avatar_url": null
+        })).unwrap();
+        assert_eq!(entry.discriminator, None);
+        assert_eq!(entry.tag(), "Tesuto");
     }
 
     #[test]

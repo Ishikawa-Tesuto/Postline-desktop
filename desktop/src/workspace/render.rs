@@ -902,6 +902,7 @@ impl Workspace {
     /// Toggle the single account popover. Switching channels or servers does
     /// not alter its global identity; server profile is an explicit action.
     fn toggle_account_mini(&mut self, cx: &mut Context<Self>) {
+        self.accounts_menu_open = false;
         self.account_mini_open = !self.account_mini_open;
         self.presence_menu_open = false;
         if !self.account_mini_open || self.account_mini_loading {

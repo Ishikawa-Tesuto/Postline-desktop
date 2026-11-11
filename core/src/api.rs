@@ -166,6 +166,10 @@ pub struct AccountBadge {
     pub description: String,
     #[serde(default)]
     pub icon: String,
+    #[serde(default)]
+    pub background_color: Option<String>,
+    #[serde(default)]
+    pub icon_color: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -913,20 +917,37 @@ impl Api {
         Ok(serde_json::from_value::<Item<ServerProfile>>(result)?.item)
     }
 
+    // Measure token lookup / refresh separately from HTTP (including the
+    // access-token mutex, which can serialize three concurrent Home calls).
+    async fn home_get(
+        &self,
+        session: &Session,
+        path: &[&str],
+        label: &'static str,
+    ) -> Result<RequestBuilder> {
+        let started = Instant::now();
+        let request = self.get(session, path).await;
+        if std::env::var_os("POSTLINE_PERF_DEBUG").is_some() {
+            eprintln!("[Postline][Perf] Home auth {label}: {:?}", started.elapsed());
+        }
+        request
+    }
+
     pub async fn friends(&self, session: &Session) -> Result<Vec<Relationship>> {
         let data: Items<Relationship> =
-            response(self.get(session, &["me", "friends"]).await?).await?;
+            response_home(self.home_get(session, &["me", "friends"], "friends").await?, "friends").await?;
         Ok(data.items)
     }
 
     pub async fn direct_messages(&self, session: &Session) -> Result<Vec<DirectMessage>> {
-        let data: Items<DirectMessage> = response(self.get(session, &["me", "dms"]).await?).await?;
+        let data: Items<DirectMessage> =
+            response_home(self.home_get(session, &["me", "dms"], "dms").await?, "dms").await?;
         Ok(data.items)
     }
 
     pub async fn dm_folders(&self, session: &Session) -> Result<Vec<DmFolder>> {
         let data: Items<DmFolder> =
-            response(self.get(session, &["me", "dm-folders"]).await?).await?;
+            response_home(self.home_get(session, &["me", "dm-folders"], "folders").await?, "folders").await?;
         Ok(data.items)
     }
 
@@ -1741,11 +1762,41 @@ impl Api {
 }
 
 async fn response<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
+    response_traced(request, None).await
+}
+
+// Only the three Home list endpoints are traced. Do not log URLs, headers,
+// bearer tokens, response bodies or account identifiers.
+async fn response_home<T: DeserializeOwned>(
+    request: RequestBuilder,
+    endpoint: &'static str,
+) -> Result<T> {
+    response_traced(request, Some(endpoint)).await
+}
+
+async fn response_traced<T: DeserializeOwned>(
+    request: RequestBuilder,
+    endpoint: Option<&'static str>,
+) -> Result<T> {
+    let tracing = endpoint.is_some() && std::env::var_os("POSTLINE_PERF_DEBUG").is_some();
+    let started = Instant::now();
     let reply = request
         .send()
         .await
         .context(tr("errors.api.server_unavailable"))?;
+    // send() completes when response headers arrive, not after downloading JSON.
+    let headers_elapsed = started.elapsed();
     let status = reply.status();
+    // Sent by the Postline server after the PostgreSQL query. The header is
+    // optional to keep older server deployments compatible with this client.
+    let server_timing = if tracing {
+        reply.headers()
+            .get("server-timing")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    } else {
+        None
+    };
     if !status.is_success() {
         let payload = reply.json::<serde_json::Value>().await.unwrap_or_default();
         let code = payload.get("error").and_then(|value| {
@@ -1753,16 +1804,31 @@ async fn response<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
                 .as_str()
                 .or_else(|| value.get("code").and_then(|code| code.as_str()))
         });
+        if tracing {
+            eprintln!(
+                "[Postline][Perf] Home HTTP {}: status={}, headers={:?}, body+decode={:?}, server_timing={:?}",
+                endpoint.unwrap_or("?"), status.as_u16(), headers_elapsed,
+                started.elapsed().saturating_sub(headers_elapsed), server_timing
+            );
+        }
         return Err(ApiError {
             status,
             code: code.map(str::to_owned),
         }
         .into());
     }
-    reply
+    let parsed = reply
         .json()
         .await
-        .context(tr("errors.api.unexpected_server_response"))
+        .context(tr("errors.api.unexpected_server_response"));
+    if tracing {
+        eprintln!(
+            "[Postline][Perf] Home HTTP {}: status={}, headers={:?}, body+decode={:?}, server_timing={:?}",
+            endpoint.unwrap_or("?"), status.as_u16(), headers_elapsed,
+            started.elapsed().saturating_sub(headers_elapsed), server_timing
+        );
+    }
+    parsed
 }
 
 impl Api {

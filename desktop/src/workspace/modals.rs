@@ -71,6 +71,7 @@ pub(super) enum ModalContent {
     DeleteMessage(u64),
     Settings(SettingsTab),
     Proxy,
+    ManageAccounts,
     Profile {
         card: Entity<ProfileCard>,
         own: bool,
@@ -557,6 +558,7 @@ impl Workspace {
                 .into_any_element(),
             ModalContent::Settings(tab) => self.settings_body(*tab, cx).into_any_element(),
             ModalContent::Proxy => self.proxy_body(cx).into_any_element(),
+            ModalContent::ManageAccounts => self.manage_accounts_body(cx).into_any_element(),
             ModalContent::DeleteMessage(_) => self.delete_message_body(cx).into_any_element(),
             ModalContent::Profile {
                 card,
@@ -585,7 +587,8 @@ impl Workspace {
                 | ModalContent::Settings(_)
                 | ModalContent::EmbedEditor
                 | ModalContent::ThemeWorkshop
-                | ModalContent::Proxy => true,
+                | ModalContent::Proxy
+                | ModalContent::ManageAccounts => true,
                 _ => false,
             };
         // Dimensions stay constant throughout the animation. Resizing the rem
@@ -613,6 +616,7 @@ impl Workspace {
                 ModalContent::ServerSettings(_) => (tr("common.server_settings"), 1010.0, 700.0),
                 ModalContent::Settings(_) => (tr("common.settings"), 870.0, 630.0),
                 ModalContent::Proxy => (tr("proxy.network"), 560.0, 560.0),
+                ModalContent::ManageAccounts => (tr("accounts.manage"), 610.0, 510.0),
                 ModalContent::DeleteMessage(_) => (tr("settings.delete_message"), 420.0, 145.0),
                 ModalContent::Profile { own, .. } => (
                     if *own {
@@ -1664,15 +1668,18 @@ impl Render for ProfileCard {
                                 } else {
                                     format!("{} — {}", badge.name, badge.description)
                                 };
+                                let (background, foreground) = super::people::badge_colors(badge);
                                 div()
                                     .id(gpui::SharedString::from(format!("profile-badge-{}", badge.id)))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .size(px(25.))
-                                    .rounded(theme.radius.min(px(8.)))
-                                    .bg(colors.list_active)
-                                    .text_color(colors.foreground)
+                                    .rounded(theme.radius)
+                                    .overflow_hidden()
+                                    .bg(background)
+                                    .text_color(foreground)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_sm()
                                     .child(if badge.icon.is_empty() { "✦".to_owned() } else { badge.icon.clone() })
                                     .tooltip(move |window, cx| {

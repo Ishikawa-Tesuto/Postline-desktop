@@ -84,6 +84,28 @@ pub(super) fn portrait_radius(size: Pixels, cx: &App) -> Pixels {
     }
 }
 
+/// Independent badge background and glyph colors. The server may override
+/// each one; built-in badges retain distinct high-contrast fallbacks.
+pub(super) fn badge_colors(badge: &postline_core::AccountBadge) -> (gpui::Hsla, gpui::Hsla) {
+    let (fallback_bg, fallback_icon) = match badge.id.as_str() {
+        "founder" => (0x563915, 0xffdfa0),
+        "developer" => (0x332b62, 0xdcd0ff),
+        "tester" => (0x572543, 0xffd0ec),
+        _ => (0x353044, 0xf5e9ff),
+    };
+    let background = badge
+        .background_color
+        .as_deref()
+        .and_then(super::render::parse_role_color)
+        .unwrap_or_else(|| gpui::rgb(fallback_bg).into());
+    let icon = badge
+        .icon_color
+        .as_deref()
+        .and_then(super::render::parse_role_color)
+        .unwrap_or_else(|| gpui::rgb(fallback_icon).into());
+    (background, icon)
+}
+
 pub(super) fn rounded_portraits(cx: &App) -> bool {
     let document = cx
         .global::<crate::appearance::themes::ThemeLibrary>()

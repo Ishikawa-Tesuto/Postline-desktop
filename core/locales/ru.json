@@ -16,9 +16,15 @@
     "decimalSeparator": ","
   },
   "messages": {
+    "account_popup.badges": "Значки",
+    "account_popup.switch_accounts": "Переключить аккаунт",
+    "account_popup.copy_user_id": "Копировать ID пользователя",
     "accounts.title": "Аккаунты",
     "accounts.current": "Текущий",
     "accounts.add": "Добавить аккаунт",
+    "accounts.manage": "Управление аккаунтами",
+    "accounts.manage_hint": "Сохранённые аккаунты. Переключение не завершает сессию другого аккаунта.",
+    "accounts.switch": "Переключиться",
     "accounts.saved": "Сохранённые аккаунты",
     "accounts.save_before_switch": "Сначала сохраните текущую сессию в системном хранилище, прежде чем переключаться.",
     "accounts.switch_failed": "Не удалось переключить аккаунт",

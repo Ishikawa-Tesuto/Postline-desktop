@@ -155,8 +155,10 @@ impl Workspace {
                 .child(div().w_full().min_w(px(0.)).flex_shrink_0().child(Field::new(&assets.fields[1]).label(tr("themes.disabled_field")).disabled(true)))
                 .child(div().w_full().min_w(px(0.)).flex_shrink_0().child(Field::new(&assets.fields[2]).label(tr("themes.validation")).error(tr("themes.example_validation_message")))))
             .child(div().w_full().min_w(px(0.)).flex_shrink_0().flex().flex_col().items_start().gap_4()
-                .child(div().w_full().min_w(px(0.)).flex_shrink_0().flex().flex_col().gap_2()
-                    .child(ui::Button::new("bench-menu-toggle").label(tr("themes.try_the_menu")).selected(bench.menu_open).on_click(cx.listener(|view,_,window,cx|{
+                .child(div().w_full().min_w(px(0.)).flex_shrink_0().flex().flex_col().items_start().gap_2()
+                    .child(ui::Button::new("bench-menu-toggle")
+                        .ghost().border_1().border_color(colors.border).px_3()
+                        .label(tr("themes.try_the_menu")).selected(bench.menu_open).on_click(cx.listener(|view,_,window,cx|{
                         view.theme_workshop.bench.menu_open=!view.theme_workshop.bench.menu_open;
                         if view.theme_workshop.bench.menu_open {if let Some(assets)=&view.theme_workshop.bench.assets {assets.menu.focus_handle(cx).focus(window);}}
                         cx.notify();

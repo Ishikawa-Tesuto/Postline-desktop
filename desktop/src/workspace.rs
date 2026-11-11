@@ -203,6 +203,10 @@ enum AuthMode {
 #[derive(Default)]
 struct PopoverTriggerRects {
     account: Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
+    accounts_button: Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
+    accounts_menu: Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
+    mini_presence: Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
+    mini_presence_menu: Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
     presence: Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
     quick_search: Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
 }
@@ -336,6 +340,7 @@ pub struct Workspace {
     own_effective_presence: Option<String>,
     presence_menu_open: bool,
     account_mini_open: bool,
+    accounts_menu_open: bool,
     popover_triggers: PopoverTriggerRects,
     presence_pending: bool,
     login_pending: bool,
@@ -606,6 +611,7 @@ impl Workspace {
             own_effective_presence: None,
             presence_menu_open: false,
             account_mini_open: false,
+            accounts_menu_open: false,
             popover_triggers: PopoverTriggerRects::default(),
             presence_pending: false,
             login_pending: false,
@@ -992,7 +998,7 @@ impl Workspace {
             return;
         }
         self.presence_menu_open = false;
-        self.account_mini_open = false;
+        // The user's own mini-profile stays mounted when changing status.
         self.presence_pending = true;
         let revision = self.account_revision;
         let api = self.api.clone();

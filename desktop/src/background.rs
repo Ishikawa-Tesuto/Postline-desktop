@@ -214,6 +214,8 @@ struct State {
     notification_seen: HashSet<u64>,
     notification_order: VecDeque<u64>,
     last_alert: HashMap<String, Instant>,
+    // Only the selected account is allowed to show desktop notifications.
+    notifications_enabled: bool,
 }
 
 impl State {
@@ -265,7 +267,7 @@ impl State {
 
         // When the UI is attached, its existing active-channel suppression and
         // notification delivery remain the owner of desktop alerts.
-        if self.ui_updates.is_some() || self.snapshot.own_mode.as_deref() == Some("dnd") {
+        if !self.notifications_enabled || self.ui_updates.is_some() || self.snapshot.own_mode.as_deref() == Some("dnd") {
             return None;
         }
         let preferences = self.snapshot.notifications.as_ref()?;
@@ -285,29 +287,143 @@ impl State {
     }
 }
 
+// Every account owns its own State, watchers and bounded channel caches.
+// Routing to the selected account never moves the underlying State: an
+// in-flight Gateway task keeps writing to its original account's Arc.
+#[derive(Default)]
+struct AccountRuntime {
+    selected: Option<String>,
+    current: Arc<Mutex<State>>,
+    parked: HashMap<String, Arc<Mutex<State>>>,
+    restoring: HashSet<String>,
+}
+
+fn account_key(api: &Api, user_id: &str) -> String {
+    crate::accounts::credential_key(api, user_id)
+}
+
 #[derive(Clone)]
 pub(crate) struct BackgroundGateway {
     runtime: Handle,
-    state: Arc<Mutex<State>>,
+    accounts: Arc<Mutex<AccountRuntime>>,
 }
 
 impl BackgroundGateway {
     pub(crate) fn new(runtime: Handle) -> Self {
-        Self { runtime, state: Arc::new(Mutex::new(State::default())) }
+        Self { runtime, accounts: Arc::new(Mutex::new(AccountRuntime::default())) }
+    }
+
+    fn current_state(&self) -> Arc<Mutex<State>> {
+        self.accounts.lock().unwrap().current.clone()
+    }
+
+    fn detach_view_from(state: &mut State) {
+        state.ui_updates = None;
+        state.outgoing_ui = None;
+        for channel in state.channels.values_mut() { channel.ui_updates = None; }
+    }
+
+    /// Retain the old session and its Gateway when switching identities.
+    /// This is not logout; refresh credentials are untouched.
+    pub(crate) fn park_account(&self) {
+        let mut accounts = self.accounts.lock().unwrap();
+        if let Some(key) = accounts.selected.take() {
+            let old = accounts.current.clone();
+            {
+                let mut state = old.lock().unwrap();
+                Self::detach_view_from(&mut state);
+                state.notifications_enabled = false;
+                if let Some(activity) = &state.activity { activity.send_replace(true); }
+            }
+            accounts.parked.insert(key, old);
+        }
+        accounts.current = Arc::new(Mutex::new(State::default()));
+    }
+
+    /// Move one account's state to the visible UI without restarting its
+    /// socket. The remaining accounts continue updating in the background.
+    fn select_account(&self, api: &Api, session: &Session) {
+        let key = account_key(api, &session.user.id);
+        let mut accounts = self.accounts.lock().unwrap();
+        if accounts.selected.as_deref() == Some(key.as_str()) { return; }
+        if let Some(previous_key) = accounts.selected.take() {
+            let previous = accounts.current.clone();
+            {
+                let mut state = previous.lock().unwrap();
+                Self::detach_view_from(&mut state);
+                state.notifications_enabled = false;
+                if let Some(activity) = &state.activity { activity.send_replace(true); }
+            }
+            accounts.parked.insert(previous_key, previous);
+        }
+        let next_state = accounts.parked.remove(&key)
+            .unwrap_or_else(|| Arc::new(Mutex::new(State::default())));
+        accounts.current = next_state;
+        accounts.selected = Some(key);
+        {
+            let mut state = accounts.current.lock().unwrap();
+            state.notifications_enabled = true;
+            if let Some(activity) = &state.activity { activity.send_replace(false); }
+        }
+    }
+
+    pub(crate) fn start_restore(&self, api: &Api, user_id: &str) -> bool {
+        let key = account_key(api, user_id);
+        let mut accounts = self.accounts.lock().unwrap();
+        if accounts.selected.as_deref() == Some(key.as_str())
+            || accounts.parked.contains_key(&key)
+        {
+            return false;
+        }
+        accounts.restoring.insert(key)
+    }
+
+    pub(crate) fn finish_restore(&self, api: &Api, user_id: &str) {
+        self.accounts.lock().unwrap().restoring.remove(&account_key(api, user_id));
+    }
+
+    /// Restore a second account without ever binding it to the visible view.
+    /// Its presence Gateway remains live but cannot produce system alerts.
+    pub(crate) fn connect_inactive(&self, api: Api, session: Session) {
+        let key = account_key(&api, &session.user.id);
+        let mut accounts = self.accounts.lock().unwrap();
+        if accounts.selected.as_deref() == Some(key.as_str()) || accounts.parked.contains_key(&key) {
+            return;
+        }
+        let state_arc = Arc::new(Mutex::new(State::default()));
+        let (activity_tx, activity_rx) = watch::channel(true);
+        {
+            let mut state = state_arc.lock().unwrap();
+            state.api = Some(api.clone());
+            state.session = Some(session.clone());
+            state.activity = Some(activity_tx);
+            state.generation = 1;
+            let generation = state.generation;
+            state.worker = Some(self.spawn_presence_worker(
+                state_arc.clone(), api, session, generation, activity_rx,
+            ));
+        }
+        accounts.parked.insert(key, state_arc);
+    }
+
+    #[cfg(test)]
+    fn parked_accounts(&self) -> usize {
+        self.accounts.lock().unwrap().parked.len()
     }
 
     pub(crate) fn session(&self) -> Option<Session> {
-        self.state.lock().unwrap().session.clone()
+        self.current_state().lock().unwrap().session.clone()
     }
 
     pub(crate) fn api(&self) -> Option<Api> {
-        self.state.lock().unwrap().api.clone()
+        self.current_state().lock().unwrap().api.clone()
     }
 
     /// Called after GPUI destroys the native window. The socket and state stay
     /// alive; the next attachment never sees messages meant for the old view.
     pub(crate) fn detach_ui(&self) {
-        let mut state = self.state.lock().unwrap();
+        let current = self.current_state();
+        let mut state = current.lock().unwrap();
         state.ui_updates = None;
         state.outgoing_ui = None;
         for channel in state.channels.values_mut() {
@@ -326,7 +442,8 @@ impl BackgroundGateway {
         server_id: Option<String>,
     ) -> mpsc::Receiver<GatewayEvent> {
         let (tx, rx) = mpsc::channel(256);
-        let mut state = self.state.lock().unwrap();
+        let current = self.current_state();
+        let mut state = current.lock().unwrap();
         // Never allow an obsolete window to spawn a stream in another account.
         if !state.session.as_ref().is_some_and(|active| {
             active.details.id == session.details.id && active.user.id == session.user.id
@@ -350,7 +467,7 @@ impl BackgroundGateway {
         state.channel_generation = state.channel_generation.wrapping_add(1);
         let generation = state.channel_generation;
         let (network_tx, mut network_rx) = mpsc::channel(256);
-        let weak_state = Arc::downgrade(&self.state);
+        let weak_state = Arc::downgrade(&current);
         let stream_id = channel_id.clone();
         let session_id = session.details.id.clone();
         let worker = self.runtime.spawn(async move {
@@ -408,7 +525,8 @@ impl BackgroundGateway {
     /// UI navigation detaches only the receiver; the socket continues in the
     /// bounded background pool for recent channels.
     pub(crate) fn detach_channel(&self, channel_id: &str) {
-        let mut state = self.state.lock().unwrap();
+        let current = self.current_state();
+        let mut state = current.lock().unwrap();
         if let Some(channel) = state.channels.get_mut(channel_id) {
             channel.ui_updates = None;
         }
@@ -417,14 +535,15 @@ impl BackgroundGateway {
     /// Called when the server revokes a channel subscription. Do not replay a
     /// cached forbidden or deleted channel when it is selected again.
     pub(crate) fn forget_channel(&self, channel_id: &str) {
-        self.state.lock().unwrap().forget_channel(channel_id);
+        self.current_state().lock().unwrap().forget_channel(channel_id);
     }
 
     /// Subscribe a new window to completed sends. The result cache belongs to
     /// the account: it survives X and is cleared on logout/session switch.
     pub(crate) fn attach_outgoing(&self) -> (mpsc::Receiver<OutgoingResult>, Vec<OutgoingResult>) {
         let (tx, rx) = mpsc::channel(512);
-        let mut state = self.state.lock().unwrap();
+        let current = self.current_state();
+        let mut state = current.lock().unwrap();
         let completed = state.outgoing_order.iter()
             .filter_map(|nonce| state.outgoing_results.get(nonce).cloned())
             .collect();
@@ -444,7 +563,8 @@ impl BackgroundGateway {
     where
         F: Future<Output = Result<Message, String>> + Send + 'static,
     {
-        let mut state = self.state.lock().unwrap();
+        let current = self.current_state();
+        let mut state = current.lock().unwrap();
         if !state.session.as_ref().is_some_and(|active| {
             active.user.id == session.user.id && active.details.id == session.details.id
         }) { return false; }
@@ -468,7 +588,8 @@ impl BackgroundGateway {
         nonce: String,
         result: Result<Message, String>,
     ) {
-        let mut state = self.state.lock().unwrap();
+        let current = self.current_state();
+        let mut state = current.lock().unwrap();
         // An obsolete account's async result must never reach the next login.
         if !state.session.as_ref().is_some_and(|s| {
             s.user.id == user_id && s.details.id == session_id
@@ -493,18 +614,19 @@ impl BackgroundGateway {
     }
 
     pub(crate) fn acknowledge_outgoing(&self, nonce: &str) {
-        let mut state = self.state.lock().unwrap();
+        let current = self.current_state();
+        let mut state = current.lock().unwrap();
         if state.outgoing_results.remove(nonce).is_some() {
             state.outgoing_order.retain(|key| key != nonce);
         }
     }
 
     pub(crate) fn update_notifications(&self, preferences: NotificationPreferences) {
-        self.state.lock().unwrap().snapshot.update_notifications(preferences);
+        self.current_state().lock().unwrap().snapshot.update_notifications(preferences);
     }
 
     pub(crate) fn update_presence_mode(&self, status: String) {
-        self.state.lock().unwrap().snapshot.own_mode = Some(status);
+        self.current_state().lock().unwrap().snapshot.own_mode = Some(status);
     }
 
     /// Attach a new native-window receiver to the existing global connection.
@@ -515,11 +637,13 @@ impl BackgroundGateway {
         api: Api,
         session: Session,
     ) -> (mpsc::Receiver<PresenceEvent>, watch::Sender<bool>, BackgroundSnapshot) {
+        self.select_account(&api, &session);
         let (ui_tx, ui_rx) = mpsc::channel(128);
-        let mut state = self.state.lock().unwrap();
+        let current = self.current_state();
+        let mut state = current.lock().unwrap();
         let reusable = state.session.as_ref().is_some_and(|previous| {
             previous.details.id == session.details.id && previous.user.id == session.user.id
-        }) && state.worker.is_some();
+        }) && state.worker.as_ref().is_some_and(|worker| !worker.is_finished());
         state.ui_updates = Some(ui_tx);
 
         if reusable {
@@ -545,11 +669,25 @@ impl BackgroundGateway {
         state.notification_order.clear();
         state.last_alert.clear();
         let (activity_tx, activity_rx) = watch::channel(false);
-        let (network_tx, mut network_rx) = mpsc::channel(128);
-        let weak_state = Arc::downgrade(&self.state);
         state.api = Some(api.clone());
         state.session = Some(session.clone());
         state.activity = Some(activity_tx.clone());
+        state.worker = Some(self.spawn_presence_worker(
+            current.clone(), api, session, generation, activity_rx,
+        ));
+        (ui_rx, activity_tx, state.snapshot.clone())
+    }
+
+    fn spawn_presence_worker(
+        &self,
+        state_arc: Arc<Mutex<State>>,
+        api: Api,
+        session: Session,
+        generation: u64,
+        activity_rx: watch::Receiver<bool>,
+    ) -> AbortHandle {
+        let (network_tx, mut network_rx) = mpsc::channel(128);
+        let weak_state = Arc::downgrade(&state_arc);
         let worker = self.runtime.spawn(async move {
             let stream = watch_presence(api, session, network_tx, activity_rx);
             tokio::pin!(stream);
@@ -590,13 +728,21 @@ impl BackgroundGateway {
                 }
             }
         });
-        state.worker = Some(worker.abort_handle());
-        (ui_rx, activity_tx, state.snapshot.clone())
+        worker.abort_handle()
     }
 
     /// The app will reconnect with the new transport on the next attach.
     pub(crate) fn transport_changed(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut accounts = self.accounts.lock().unwrap();
+        for (_, state) in accounts.parked.drain() {
+            let mut state = state.lock().unwrap();
+            if let Some(worker) = state.worker.take() { worker.abort(); }
+            state.clear_channels();
+        }
+        accounts.restoring.clear();
+        drop(accounts);
+        let current = self.current_state();
+        let mut state = current.lock().unwrap();
         if let Some(task) = state.worker.take() { task.abort(); }
         state.clear_channels();
         state.generation = state.generation.wrapping_add(1);
@@ -609,7 +755,8 @@ impl BackgroundGateway {
     }
 
     pub(crate) fn sign_out(&self) {
-        let mut state = self.state.lock().unwrap();
+        let current = self.current_state();
+        let mut state = current.lock().unwrap();
         if let Some(task) = state.worker.take() { task.abort(); }
         state.clear_channels();
         state.generation = state.generation.wrapping_add(1);
@@ -625,12 +772,32 @@ impl BackgroundGateway {
         state.notification_seen.clear();
         state.notification_order.clear();
         state.last_alert.clear();
+        drop(state);
+        let mut accounts = self.accounts.lock().unwrap();
+        accounts.selected = None;
+        accounts.current = Arc::new(Mutex::new(State::default()));
+    }
+
+    /// A full process shutdown terminates every account's background socket.
+    fn shutdown_all(&self) {
+        let mut accounts = self.accounts.lock().unwrap();
+        let mut states = vec![accounts.current.clone()];
+        states.extend(accounts.parked.drain().map(|(_, state)| state));
+        accounts.restoring.clear();
+        accounts.selected = None;
+        drop(accounts);
+        for state in states {
+            let mut state = state.lock().unwrap();
+            if let Some(worker) = state.worker.take() { worker.abort(); }
+            state.clear_channels();
+            for (_, task) in state.outgoing_tasks.drain() { task.abort(); }
+        }
     }
 }
 
 impl Drop for BackgroundGateway {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.state) == 1 { self.sign_out(); }
+        if Arc::strong_count(&self.accounts) == 1 { self.shutdown_all(); }
     }
 }
 
@@ -638,6 +805,45 @@ impl Drop for BackgroundGateway {
 mod tests {
     use super::*;
     use postline_core::Delta;
+
+    #[test]
+    fn account_parking_keeps_snapshot_and_disables_alerts() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let background = BackgroundGateway::new(runtime.handle().clone());
+        let state = background.current_state();
+        {
+            let mut state = state.lock().unwrap();
+            state.notifications_enabled = true;
+            state.snapshot.record(&PresenceEvent::Update {
+                user_id: "alice".into(), status: "online".into(),
+            });
+        }
+        background.accounts.lock().unwrap().selected = Some("account-alice".into());
+        background.park_account();
+        assert_eq!(background.parked_accounts(), 1);
+        let old = background.accounts.lock().unwrap()
+            .parked.get("account-alice").unwrap().clone();
+        assert!(!old.lock().unwrap().notifications_enabled);
+        assert_eq!(old.lock().unwrap().snapshot.users.get("alice").map(String::as_str), Some("online"));
+        assert!(background.current_state().lock().unwrap().snapshot.users.is_empty());
+    }
+
+    #[test]
+    fn account_runtime_separates_each_accounts_snapshot() {
+        let mut runtime = AccountRuntime::default();
+        let alice = runtime.current.clone();
+        alice.lock().unwrap().snapshot.record(&PresenceEvent::Update {
+            user_id: "someone".into(), status: "online".into(),
+        });
+        runtime.selected = Some("alice".into());
+        runtime.parked.insert("bob".into(), Arc::new(Mutex::new(State::default())));
+        let bob = runtime.parked.get("bob").unwrap().clone();
+        bob.lock().unwrap().snapshot.record(&PresenceEvent::Update {
+            user_id: "someone".into(), status: "idle".into(),
+        });
+        assert_eq!(alice.lock().unwrap().snapshot.users["someone"], "online");
+        assert_eq!(bob.lock().unwrap().snapshot.users["someone"], "idle");
+    }
 
     #[test]
     fn last_read_never_decreases() {

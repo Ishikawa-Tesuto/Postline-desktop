@@ -131,6 +131,7 @@ impl Workspace {
             // both watchers, then re-fetch the open channel's snapshot.
             self.background.transport_changed();
             self.start_global_presence(window, cx);
+            self.restore_inactive_accounts(cx);
             if let Some(channel) = self.channel.clone() {
                 self.select_channel(channel, window, cx);
             }

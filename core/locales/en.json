@@ -16,9 +16,15 @@
     "decimalSeparator": "."
   },
   "messages": {
+    "account_popup.badges": "Badges",
+    "account_popup.switch_accounts": "Switch accounts",
+    "account_popup.copy_user_id": "Copy user ID",
     "accounts.title": "Accounts",
     "accounts.current": "Current",
     "accounts.add": "Add account",
+    "accounts.manage": "Manage accounts",
+    "accounts.manage_hint": "Saved accounts. Switching does not sign out your other account.",
+    "accounts.switch": "Switch",
     "accounts.saved": "Saved accounts",
     "accounts.save_before_switch": "Save your current session to the system credential store before switching.",
     "accounts.switch_failed": "Could not switch accounts",

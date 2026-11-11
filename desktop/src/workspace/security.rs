@@ -328,7 +328,7 @@ impl Workspace {
             return;
         }
         let preserved = self.snapshot_home_for_switch();
-        self.clear_session(window, cx);
+        self.park_session_for_switch(window, cx);
         self.remember_inactive_home(preserved);
         self.account_add_mode = false;
         self.saved_accounts = accounts::list(&self.api).unwrap_or_default();
@@ -349,7 +349,7 @@ impl Workspace {
             return;
         }
         let preserved = self.snapshot_home_for_switch();
-        self.clear_session(window, cx);
+        self.park_session_for_switch(window, cx);
         self.remember_inactive_home(preserved);
         self.account_add_mode = true;
         self.saved_accounts = accounts::list(&self.api).unwrap_or_default();
@@ -553,6 +553,40 @@ impl Workspace {
         self.saved_accounts = accounts::list(&self.api).unwrap_or_default();
         self.account_add_mode = false;
         self.session = Some(session);
+        // The full account tag is returned by /me/account, not by the login
+        // User record. Resolve it asynchronously; never invent #0000.
+        if saved {
+            if let Some(active) = self.session.as_ref().filter(|active| {
+                self.saved_accounts.iter().find(|record| record.user_id == active.user.id)
+                    .is_none_or(|record| record.discriminator.is_none())
+            }) {
+                let tag_session = active.clone();
+                let user_id = tag_session.user.id.clone();
+                let tag_api = self.api.clone();
+                let read_api = tag_api.clone();
+                let revision = self.account_revision;
+                let request = self.runtime.spawn(async move {
+                    read_api.account_info(&tag_session).await
+                });
+                cx.spawn(async move |view, cx| {
+                    if let Ok(Ok(info)) = request.await {
+                        if let Err(error) = accounts::remember_discriminator(
+                            &tag_api, &user_id, &info.discriminator,
+                        ) {
+                            eprintln!("Postline accounts: cannot save account tag: {error:#}");
+                        }
+                        let _ = view.update(cx, |view, cx| {
+                            if view.account_revision == revision && view.session.as_ref()
+                                .is_some_and(|session| session.user.id == user_id)
+                            {
+                                view.saved_accounts = accounts::list(&view.api).unwrap_or_default();
+                                cx.notify();
+                            }
+                        });
+                    }
+                }).detach();
+            }
+        }
         // Display the previous Home immediately when switching back to this
         // saved account. Always revalidate below: its Gateway was disconnected.
         if let Some(active) = self.session.as_ref() {
@@ -567,6 +601,7 @@ impl Workspace {
         self.server_cache = Default::default();
         self.load_account_drafts();
         self.start_global_presence(window, cx);
+        self.restore_inactive_accounts(cx);
         for server in &servers {
             self.load_server_icon(server, cx);
         }
@@ -603,6 +638,66 @@ impl Workspace {
                 tr("security.your_session_lasts_until_you_close_the_app_the_keyring_is_unavailable")
                 .into(),
             );
+        }
+    }
+
+    /// Connect all saved identities without ever opening another Window or
+    /// changing the selected Workspace. The keyring task runs in GPUI, while
+    /// session refresh and Gateway network I/O run on the Tokio runtime.
+    pub(super) fn restore_inactive_accounts(&mut self, cx: &mut Context<Self>) {
+        let Some(current) = self.session.as_ref() else { return; };
+        for account in &self.saved_accounts {
+            if account.user_id == current.user.id ||
+                !self.background.start_restore(&self.api, &account.user_id)
+            {
+                continue;
+            }
+            let account_id = account.user_id.clone();
+            let key = accounts::credential_key(&self.api, &account_id);
+            let read = cx.read_credentials(&key);
+            let api = self.api.clone();
+            let background = self.background.clone();
+            let runtime = self.runtime.clone();
+            cx.spawn(async move |view, cx| {
+                let restored = match read.await {
+                    Ok(Some((_, secret))) => match String::from_utf8(secret) {
+                        Ok(token) => runtime.spawn({
+                            let api = api.clone();
+                            async move {
+                                let session = api.restore_session(token).await?;
+                                // The /me/account endpoint owns the immutable
+                                // discriminator; the login User does not.
+                                let info = api.account_info(&session).await.ok();
+                                Ok::<_, anyhow::Error>((session, info))
+                            }
+                        }).await.ok().and_then(Result::ok),
+                        Err(_) => None,
+                    },
+                    _ => None,
+                };
+                background.finish_restore(&api, &account_id);
+                if let Some((session, info)) = restored {
+                    // Another window may have removed the account while the
+                    // credential request was running. Never revive it.
+                    if session.user.id == account_id && accounts::list(&api)
+                        .ok().is_some_and(|entries| entries.iter()
+                            .any(|entry| entry.user_id == account_id))
+                    {
+                        if let Some(info) = info {
+                            if let Err(error) = accounts::remember_discriminator(
+                                &api, &account_id, &info.discriminator,
+                            ) {
+                                eprintln!("Postline accounts: cannot save background tag: {error:#}");
+                            }
+                            let _ = view.update(cx, |view, cx| {
+                                view.saved_accounts = accounts::list(&view.api).unwrap_or_default();
+                                cx.notify();
+                            });
+                        }
+                        background.connect_inactive(api, session);
+                    }
+                }
+            }).detach();
         }
     }
 
@@ -756,6 +851,14 @@ impl Workspace {
     }
 
     fn clear_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_session_internal(false, window, cx);
+    }
+
+    fn park_session_for_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_session_internal(true, window, cx);
+    }
+
+    fn clear_session_internal(&mut self, preserve_background: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session) = self.session.as_ref() {
             let key = accounts::credential_key(&self.api, &session.user.id);
             self.cached_account_homes.retain(|(id, _)| id != &key);
@@ -805,7 +908,11 @@ impl Workspace {
         self.server_action_error = None;
         // Only detach and stop local connections; switching is NOT a server
         // logout, so the saved refresh token stays valid in the OS keyring.
-        self.background.sign_out();
+        if preserve_background {
+            self.background.park_account();
+        } else {
+            self.background.sign_out();
+        }
         self.saved_accounts = accounts::list(&self.api).unwrap_or_default();
         self.presence_activity = None;
         self.presence_menu_open = false;
