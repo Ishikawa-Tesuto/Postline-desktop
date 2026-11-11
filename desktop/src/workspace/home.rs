@@ -31,6 +31,12 @@ use crate::{
     server_icons::{action_icon, CHAT, CHECK, CLOSE, PEOPLE, SEARCH},
 };
 
+const HOME_FRESH_FOR: Duration = Duration::from_secs(30);
+
+fn home_snapshot_is_fresh(last: Option<Instant>, now: Instant) -> bool {
+    last.is_some_and(|instant| now.saturating_duration_since(instant) < HOME_FRESH_FOR)
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Online,
@@ -77,6 +83,16 @@ enum FolderAction {
     Delete(String),
 }
 
+/// In-memory only: the visible Home lists of an inactive, saved account.
+/// No session tokens or passwords. Revalidated immediately on activation.
+#[derive(Clone)]
+pub(super) struct HomeSnapshot {
+    friends: Vec<Relationship>,
+    dms: Vec<DirectMessage>,
+    folders: Vec<DmFolder>,
+    last_refresh: Option<Instant>,
+}
+
 pub(super) struct Home {
     pub(super) view: HomeView,
     tab: Tab,
@@ -102,6 +118,12 @@ pub(super) struct Home {
     folder_busy: bool,
     confirm_folder_delete: Option<String>,
     loading: bool,
+    // One batch consists of three independent HTTP requests. A slow friends
+    // endpoint must not hold back the DM list or folder navigation.
+    refresh_epoch: u64,
+    refresh_pending: u8,
+    refresh_queued: bool,
+    last_refresh: Option<Instant>,
     busy: bool,
     feedback: Option<Result<String, String>>,
     load_error: Option<String>,
@@ -109,9 +131,41 @@ pub(super) struct Home {
 }
 
 impl Home {
+    pub(super) fn snapshot(&self) -> Option<HomeSnapshot> {
+        if self.last_refresh.is_none()
+            && self.friends.is_empty()
+            && self.dms.is_empty()
+            && self.folders.is_empty()
+        {
+            return None;
+        }
+        Some(HomeSnapshot {
+            friends: self.friends.clone(),
+            dms: self.dms.clone(),
+            folders: self.folders.clone(),
+            last_refresh: self.last_refresh,
+        })
+    }
+
+    pub(super) fn restore_snapshot(&mut self, snapshot: HomeSnapshot) {
+        self.friends = snapshot.friends;
+        self.dms = snapshot.dms;
+        self.folders = snapshot.folders;
+        self.last_refresh = snapshot.last_refresh;
+        // A restored snapshot never inherits in-flight work or errors.
+        self.loading = false;
+        self.refresh_pending = 0;
+        self.refresh_queued = false;
+        self.load_error = None;
+        self.sort_dms();
+    }
+
     /// A window-scoped HTTP callback cannot finish after X destroyed its Window.
     /// Unstick its busy indicators before requesting fresh data on reattachment.
     pub(super) fn reset_window_tasks(&mut self) {
+        self.refresh_epoch = self.refresh_epoch.wrapping_add(1);
+        self.refresh_pending = 0;
+        self.refresh_queued = false;
         self.loading = false;
         self.folder_busy = false;
     }
@@ -224,6 +278,10 @@ impl Home {
             folder_busy: false,
             confirm_folder_delete: None,
             loading: false,
+            refresh_epoch: 0,
+            refresh_pending: 0,
+            refresh_queued: false,
+            last_refresh: None,
             busy: false,
             feedback: None,
             load_error: None,
@@ -348,7 +406,7 @@ impl Workspace {
         self.clear_server(window, cx);
         self.home.view = HomeView::Chats;
         self.home.folder_menu_open = false;
-        self.refresh_home(window, cx);
+        self.refresh_home_if_stale(window, cx);
         cx.notify();
     }
 
@@ -357,7 +415,7 @@ impl Workspace {
         self.clear_server(window, cx);
         self.home.view = HomeView::Friends;
         self.home.folder_menu_open = false;
-        self.refresh_home(window, cx);
+        self.refresh_home_if_stale(window, cx);
         cx.notify();
     }
 
@@ -385,96 +443,193 @@ impl Workspace {
         }));
     }
 
+    // A cache is a UX shortcut, not an authority for unread counts. Reuse it
+    // for brief navigation hops only; cross-account activation always fetches.
+    /// Navigating back to Home should paint the already loaded data, not
+    /// re-fetch three endpoints on every click. Gateway events keep the live
+    /// lists current; the timer remains a fallback for missed updates.
+    fn refresh_home_if_stale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.home.loading { return; }
+        if self.home.load_error.is_none()
+            && home_snapshot_is_fresh(self.home.last_refresh, Instant::now())
+        {
+            return;
+        }
+        self.refresh_home(window, cx);
+    }
+
+    fn finish_home_refresh_part(&mut self) -> bool {
+        self.home.refresh_pending = self.home.refresh_pending.saturating_sub(1);
+        if self.home.refresh_pending == 0 {
+            self.home.loading = false;
+            self.home.last_refresh = Some(Instant::now());
+            return std::mem::take(&mut self.home.refresh_queued);
+        }
+        false
+    }
+
+    /// Run each Home endpoint independently. Previously tokio::join! waited
+    /// for the slowest request before updating *any* of the three lists.
+    /// Partial failures leave the other lists usable.
     pub(super) fn refresh_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             return;
         };
-        if self.home.loading || self.home.busy {
+        if self.home.loading {
+            // An explicit post-mutation refresh must not be lost to a pending
+            // request started before the mutation. Coalesce to one rerun.
+            self.home.refresh_queued = true;
             return;
         }
+        if self.home.busy { return; }
         self.home.loading = true;
-        cx.notify();
+        self.home.refresh_queued = false;
+        self.home.refresh_pending = 3;
+        self.home.refresh_epoch = self.home.refresh_epoch.wrapping_add(1);
+        self.home.load_error = None;
+        let epoch = self.home.refresh_epoch;
         let revision = self.account_revision;
+        cx.notify();
+
+        // Friends: update as soon as this endpoint finishes, regardless of DMs.
         let api = self.api.clone();
-        let request_started = Instant::now();
+        let friend_session = session.clone();
         let task = self.runtime.spawn(async move {
-            tokio::join!(
-                api.friends(&session),
-                api.direct_messages(&session),
-                api.dm_folders(&session)
-            )
+            let started = Instant::now();
+            let result = api.friends(&friend_session).await;
+            (result, started.elapsed(), Instant::now())
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
-            if std::env::var_os("POSTLINE_PERF_DEBUG").is_some()
-                && request_started.elapsed() >= Duration::from_millis(150) {
-                eprintln!("[Postline][Perf] Home data fetch+dispatch: {:?}", request_started.elapsed());
-            }
+            let handoff = Instant::now();
             let _ = view.update_in(cx, |view, window, cx| {
-                if revision != view.account_revision {
+                if revision != view.account_revision || epoch != view.home.refresh_epoch {
                     return;
                 }
-                view.home.loading = false;
-                view.home.load_error = None;
+                let apply = Instant::now();
+                let mut timings = None;
                 match result {
-                    Ok((friends, dms, folders)) => {
-                        match folders {
-                            Ok(folders) => {
-                                if let ChatFilter::Folder(id) = &view.home.chat_filter {
-                                    if !folders.iter().any(|folder| &folder.id == id) {
-                                        view.home.chat_filter = ChatFilter::All;
-                                    }
-                                }
-                                view.home.folders = folders;
-                            }
-                            Err(error) => {
-                                view.home.load_error =
-                                    Some(crate::locale::tf!("home.folders_2", error = error));
-                            }
-                        }
-                        match friends {
-                            Ok(friends) => {
-                                view.home.friends = friends;
-                            }
-                            Err(error) => {
-                                view.home.load_error =
-                                    Some(crate::locale::tf!("home.friends_2", error = error))
-                            }
-                        }
-                        match dms {
-                            Ok(dms) => {
-                                view.home.replace_dms(dms);
-                                if view.server.is_none() {
-                                    if let Some(saved) = view.pending_dm_restore.take() {
-                                        if let Some(dm) = view.home.find_dm(&saved) {
-                                            view.select_dm(dm, window, cx);
-                                        }
-                                    }
-                                    let dm = view
-                                        .channel
-                                        .as_ref()
-                                        .and_then(|channel| {
-                                            view.home.dms.iter().find(|dm| dm.id == channel.id)
-                                        })
-                                        .cloned();
-                                    if let Some(dm) = dm {
-                                        view.sync_conversation_people(&dm);
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                view.home.load_error.get_or_insert_with(|| {
-                                    crate::locale::tf!("home.conversations", error = error)
-                                });
-                            }
-                        }
+                    Ok((Ok(friends), request, finished)) => {
+                        timings = Some((request, handoff.duration_since(finished)));
+                        view.home.friends = friends;
+                    }
+                    Ok((Err(error), request, finished)) => {
+                        timings = Some((request, handoff.duration_since(finished)));
+                        view.home.load_error =
+                            Some(crate::locale::tf!("home.friends_2", error = error));
                     }
                     Err(error) => view.home.load_error = Some(error.to_string()),
                 }
+                let rerun = view.finish_home_refresh_part();
+                if rerun { view.refresh_home(window, cx); }
+                if std::env::var_os("POSTLINE_PERF_DEBUG").is_some() {
+                    if let Some((network, handoff_delay)) = timings {
+                        eprintln!("[Postline][Perf] Home friends: request={network:?}, handoff={handoff_delay:?}, apply={:?}", apply.elapsed());
+                    }
+                }
                 cx.notify();
             });
-        })
-        .detach();
+        }).detach();
+
+        // DMs are latency-critical: display the conversations as soon as they
+        // arrive, and resolve pending account-navigation restoration here.
+        let api = self.api.clone();
+        let dm_session = session.clone();
+        let task = self.runtime.spawn(async move {
+            let started = Instant::now();
+            let result = api.direct_messages(&dm_session).await;
+            (result, started.elapsed(), Instant::now())
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let handoff = Instant::now();
+            let _ = view.update_in(cx, |view, window, cx| {
+                if revision != view.account_revision || epoch != view.home.refresh_epoch {
+                    return;
+                }
+                let apply = Instant::now();
+                let mut timings = None;
+                match result {
+                    Ok((Ok(dms), request, finished)) => {
+                        timings = Some((request, handoff.duration_since(finished)));
+                        view.home.replace_dms(dms);
+                        if view.server.is_none() {
+                            if let Some(saved) = view.pending_dm_restore.take() {
+                                if let Some(dm) = view.home.find_dm(&saved) {
+                                    view.select_dm(dm, window, cx);
+                                }
+                            }
+                            let dm = view.channel.as_ref().and_then(|channel| {
+                                view.home.dms.iter().find(|dm| dm.id == channel.id)
+                            }).cloned();
+                            if let Some(dm) = dm {
+                                view.sync_conversation_people(&dm);
+                            }
+                        }
+                    }
+                    Ok((Err(error), request, finished)) => {
+                        timings = Some((request, handoff.duration_since(finished)));
+                        view.home.load_error.get_or_insert_with(|| {
+                            crate::locale::tf!("home.conversations", error = error)
+                        });
+                    }
+                    Err(error) => view.home.load_error = Some(error.to_string()),
+                }
+                let rerun = view.finish_home_refresh_part();
+                if rerun { view.refresh_home(window, cx); }
+                if std::env::var_os("POSTLINE_PERF_DEBUG").is_some() {
+                    if let Some((network, handoff_delay)) = timings {
+                        eprintln!("[Postline][Perf] Home dms: request={network:?}, handoff={handoff_delay:?}, apply={:?}", apply.elapsed());
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+
+        // Folders can arrive independently as well. Validate the selected
+        // filter only against a successfully fetched server folder list.
+        let api = self.api.clone();
+        let task = self.runtime.spawn(async move {
+            let started = Instant::now();
+            let result = api.dm_folders(&session).await;
+            (result, started.elapsed(), Instant::now())
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let handoff = Instant::now();
+            let _ = view.update_in(cx, |view, window, cx| {
+                if revision != view.account_revision || epoch != view.home.refresh_epoch {
+                    return;
+                }
+                let apply = Instant::now();
+                let mut timings = None;
+                match result {
+                    Ok((Ok(folders), request, finished)) => {
+                        timings = Some((request, handoff.duration_since(finished)));
+                        if let ChatFilter::Folder(id) = &view.home.chat_filter {
+                            if !folders.iter().any(|folder| &folder.id == id) {
+                                view.home.chat_filter = ChatFilter::All;
+                            }
+                        }
+                        view.home.folders = folders;
+                    }
+                    Ok((Err(error), request, finished)) => {
+                        timings = Some((request, handoff.duration_since(finished)));
+                        view.home.load_error =
+                            Some(crate::locale::tf!("home.folders_2", error = error));
+                    }
+                    Err(error) => view.home.load_error = Some(error.to_string()),
+                }
+                let rerun = view.finish_home_refresh_part();
+                if rerun { view.refresh_home(window, cx); }
+                if std::env::var_os("POSTLINE_PERF_DEBUG").is_some() {
+                    if let Some((network, handoff_delay)) = timings {
+                        eprintln!("[Postline][Perf] Home folders: request={network:?}, handoff={handoff_delay:?}, apply={:?}", apply.elapsed());
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn add_friend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2350,5 +2505,23 @@ impl Workspace {
                 progress,
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod home_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn cache_has_bounded_freshness() {
+        let now = Instant::now();
+        assert!(!home_snapshot_is_fresh(None, now));
+        assert!(home_snapshot_is_fresh(Some(now), now));
+        assert!(home_snapshot_is_fresh(
+            Some(now - Duration::from_secs(29)), now
+        ));
+        assert!(!home_snapshot_is_fresh(
+            Some(now - Duration::from_secs(31)), now
+        ));
     }
 }

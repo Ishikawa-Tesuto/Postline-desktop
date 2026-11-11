@@ -249,6 +249,8 @@ pub struct Workspace {
     embed_drafts: HashMap<String, Vec<postline_core::Embed>>,
     embed_editor: Option<embeds::EmbedEditor>,
     home: home::Home,
+    // Bounded Home projections of *inactive* accounts. Never persisted to disk.
+    cached_account_homes: VecDeque<(String, home::HomeSnapshot)>,
     search: search::SearchState,
     search_jump_target: Option<(String, u64)>,
     chat_focus: gpui::FocusHandle,
@@ -522,6 +524,7 @@ impl Workspace {
             embed_drafts: HashMap::new(),
             embed_editor: None,
             home: home::Home::new(window, cx),
+            cached_account_homes: VecDeque::new(),
             search,
             search_jump_target: None,
             chat_focus: cx.focus_handle(),

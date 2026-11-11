@@ -282,6 +282,25 @@ impl Workspace {
         .detach();
     }
 
+    /// Cache the Home projection for a later account switch without retaining
+    /// the old Gateway, credentials or other account-scoped state.
+    fn snapshot_home_for_switch(&self) -> Option<(String, super::home::HomeSnapshot)> {
+        let session = self.session.as_ref()?;
+        let snapshot = self.home.snapshot()?;
+        Some((accounts::credential_key(&self.api, &session.user.id), snapshot))
+    }
+
+    fn remember_inactive_home(&mut self, entry: Option<(String, super::home::HomeSnapshot)>) {
+        const MAX_INACTIVE_ACCOUNTS: usize = 3;
+        if let Some((key, snapshot)) = entry {
+            self.cached_account_homes.retain(|(id, _)| id != &key);
+            self.cached_account_homes.push_back((key, snapshot));
+            while self.cached_account_homes.len() > MAX_INACTIVE_ACCOUNTS {
+                self.cached_account_homes.pop_front();
+            }
+        }
+    }
+
     /// Switch accounts without server logout or deleting either account's
     /// refresh token. The background connection belongs to one active user.
     pub(super) fn switch_account(
@@ -308,7 +327,9 @@ impl Workspace {
             cx.notify();
             return;
         }
+        let preserved = self.snapshot_home_for_switch();
         self.clear_session(window, cx);
+        self.remember_inactive_home(preserved);
         self.account_add_mode = false;
         self.saved_accounts = accounts::list(&self.api).unwrap_or_default();
         self.auth_mode = AuthMode::SignIn;
@@ -327,7 +348,9 @@ impl Workspace {
             cx.notify();
             return;
         }
+        let preserved = self.snapshot_home_for_switch();
         self.clear_session(window, cx);
+        self.remember_inactive_home(preserved);
         self.account_add_mode = true;
         self.saved_accounts = accounts::list(&self.api).unwrap_or_default();
         self.auth_mode = AuthMode::SignIn;
@@ -530,6 +553,16 @@ impl Workspace {
         self.saved_accounts = accounts::list(&self.api).unwrap_or_default();
         self.account_add_mode = false;
         self.session = Some(session);
+        // Display the previous Home immediately when switching back to this
+        // saved account. Always revalidate below: its Gateway was disconnected.
+        if let Some(active) = self.session.as_ref() {
+            let key = accounts::credential_key(&self.api, &active.user.id);
+            if let Some(index) = self.cached_account_homes.iter().position(|(id, _)| id == &key) {
+                if let Some((_, snapshot)) = self.cached_account_homes.remove(index) {
+                    self.home.restore_snapshot(snapshot);
+                }
+            }
+        }
         self.own_effective_presence = None;
         self.server_cache = Default::default();
         self.load_account_drafts();
@@ -550,6 +583,13 @@ impl Workspace {
         };
         if let Some(navigation) = navigation {
             self.restore_navigation(navigation, window, cx);
+        }
+        // A cached DM can be restored before the HTTP reconciliation finishes.
+        if self.server.is_none() {
+            if let Some(dm) = self.pending_dm_restore.as_ref()
+                .and_then(|id| self.home.find_dm(id)) {
+                self.select_dm(dm, window, cx);
+            }
         }
         let active_server = self.server.as_ref().map(|server| server.id.clone());
         self.prewarm_server_layouts(active_server.as_deref(), cx);
@@ -716,6 +756,10 @@ impl Workspace {
     }
 
     fn clear_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(session) = self.session.as_ref() {
+            let key = accounts::credential_key(&self.api, &session.user.id);
+            self.cached_account_homes.retain(|(id, _)| id != &key);
+        }
         self.capture_composer_draft(cx);
         self.persist_navigation();
         self.flush_drafts();
