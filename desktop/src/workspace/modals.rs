@@ -63,6 +63,7 @@ pub(super) struct OpenModal {
 
 pub(super) enum ModalContent {
     ServerAction,
+    RulesChannel,
     Search,
     EmbedEditor,
     ThemeWorkshop,
@@ -433,6 +434,13 @@ impl Workspace {
         {
             return;
         }
+        if let Some(ModalContent::ServerSettings(settings)) =
+            self.modal.as_mut().map(|modal| &mut modal.content) {
+            if settings.block_close_for_unsaved_rules(cx) {
+                cx.notify();
+                return;
+            }
+        }
         let Some(modal) = &mut self.modal else { return };
         if modal.motion.closing() {
             return;
@@ -490,6 +498,11 @@ impl Workspace {
             self.artwork_error = None;
             self.server_action = None;
             self.server_action_error = None;
+            self.server_action_preview = None;
+            self.server_action_preview_icon = None;
+            self.server_action_rules = None;
+            self.server_action_rules_accepted = false;
+            self.server_action_rules_loading = false;
             self.delete_error = None;
             if modal.focus.contains_focused(window, cx) || modal.focus.is_focused(window) {
                 if let Some(previous) = modal.restore_focus {
@@ -551,6 +564,7 @@ impl Workspace {
                 .embed_editor_body(window.viewport_size().width >= px(760.0), cx)
                 .into_any_element(),
             ModalContent::ServerAction => self.server_action_body(cx).into_any_element(),
+            ModalContent::RulesChannel => self.rules_channel_body(cx).into_any_element(),
             ModalContent::Search => self.search_body(cx).into_any_element(),
             ModalContent::Layout(dialog) => self.layout_editor_body(dialog, cx).into_any_element(),
             ModalContent::ServerSettings(settings) => self
@@ -602,7 +616,11 @@ impl Workspace {
                 ModalContent::Search => (tr("common.advanced_search"), 940.0, 690.0),
                 ModalContent::ServerAction => {
                     let action = self.server_action?;
-                    (action.title(), 420.0, 245.0)
+                    if matches!(action, super::ServerAction::Join) {
+                        (action.title(), 560.0, 470.0)
+                    } else {
+                        (action.title(), 420.0, 245.0)
+                    }
                 }
                 ModalContent::Layout(dialog) => (
                     dialog.action.title(),
@@ -614,6 +632,7 @@ impl Workspace {
                     dialog.window_height(),
                 ),
                 ModalContent::ServerSettings(_) => (tr("common.server_settings"), 1010.0, 700.0),
+                ModalContent::RulesChannel => (tr("rules.title"), 750.0, 650.0),
                 ModalContent::Settings(_) => (tr("common.settings"), 870.0, 630.0),
                 ModalContent::Proxy => (tr("proxy.network"), 560.0, 560.0),
                 ModalContent::ManageAccounts => (tr("accounts.manage"), 610.0, 510.0),
@@ -835,50 +854,111 @@ impl Workspace {
     }
 
     fn server_action_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let danger = Theme::global(cx).danger;
+        let colors = Theme::global(cx).colors;
         let pending = self.server_action_pending;
-        let label = self
-            .server_action
-            .map(|action| action.confirmation())
-            .unwrap_or(tr("settings.confirm"));
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(Input::new(&self.server_entry).disabled(pending))
-            .children(
-                self.server_action_error
-                    .iter()
-                    .cloned()
-                    .map(|error| div().text_sm().text_color(danger).child(error)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("server-cancel")
-                            .label(tr("common.cancel"))
-                            .disabled(pending)
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.close_modal(window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("server-confirm")
-                            .primary()
-                            .label(if pending {
-                                tr("settings.working")
-                            } else {
-                                label
-                            })
-                            .disabled(pending)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.submit_server_action(window, cx)
-                            })),
-                    ),
-            )
+        let join = matches!(self.server_action, Some(super::ServerAction::Join));
+        let preview = if join { self.server_action_preview.as_ref() } else { None };
+        let label = if join && preview.is_none() {
+            tr("invitations.preview")
+        } else {
+            self.server_action.map(|action| action.confirmation()).unwrap_or(tr("settings.confirm"))
+        };
+        let mut body = div().flex().flex_col().gap_3();
+        if let Some(invite) = preview {
+            body = body.child(
+                div().flex().flex_col().gap_2().p_3()
+                    .border_1().border_color(colors.border)
+                    .rounded(Theme::global(cx).radius)
+                    .child(div().flex().items_center().gap_3()
+                        .child(div().size(px(46.0))
+                            .rounded(Theme::global(cx).radius)
+                            .overflow_hidden().bg(colors.sidebar)
+                            .flex().items_center().justify_center()
+                            .child(self.server_action_preview_icon.clone().map_or_else(
+                                || div().text_lg().child(initial(&invite.server_name)).into_any_element(),
+                                |icon| img(icon).size_full().object_fit(ObjectFit::Cover).into_any_element()
+                            )))
+                        .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(invite.server_name.clone())))
+                    .child(div().text_sm().text_color(colors.muted_foreground)
+                        .child(if invite.kind == "official" {
+                            tr("invitations.official").to_owned()
+                        } else { tr("invitations.ordinary").to_owned() }))
+                    .when(invite.requirements.rules.required, |panel| panel.child(
+                        div().text_sm().child(tr("invitations.requires_rules"))))
+                    .when(invite.requirements.approval_required, |panel| panel.child(
+                        div().text_sm().child(tr("invitations.requires_approval"))))
+                    .when(invite.requirements.questionnaire.required, |panel| panel.child(
+                        div().text_sm().child(tr("invitations.requires_questionnaire"))))
+                    .when(invite.account_state.already_member, |panel| panel.child(
+                        div().text_sm().child(tr("invitations.already_member"))))
+                    .when_some(invite.destination_channel.as_ref(), |panel, channel| panel.child(
+                        div().text_sm().child(format!("# {}", channel.name))))
+            );
+            if invite.requirements.rules.required {
+                body = body.child(self.invite_rules_body(cx));
+            }
+            body = body.child(div().text_sm().font_weight(gpui::FontWeight::MEDIUM)
+                .child(tr("invitations.account")));
+            let selected_id = self.session.as_ref().map(|s| s.user.id.as_str());
+            body = body.child(
+                div().flex().flex_col().gap_1()
+                    .when_some(self.session.as_ref(), |list, session| list.child(
+                        super::controls::navigation_row("invite-current-account", session.user.label().to_owned())
+                            .selected(true).disabled(true)
+                    ))
+                    .children(self.saved_accounts.iter().enumerate()
+                        .filter(|(_, account)| selected_id != Some(account.user_id.as_str()))
+                        .map(|(index, account)| {
+                            let id = account.user_id.clone();
+                            let label = match account.discriminator.as_deref() {
+                                Some(tag) => format!("{} · {}#{}", account.display_name, account.username, tag),
+                                None => format!("{} · {}", account.display_name, account.username),
+                            };
+                            super::controls::navigation_row(("invite-account", index), label)
+                                .disabled(pending)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.select_invite_account(&id, window, cx)
+                                }))
+                        }))
+            );
+        } else {
+            body = body.child(Input::new(&self.server_entry).disabled(pending));
+        }
+        body = body.children(self.server_action_error.iter().cloned().map(|error|
+            div().text_sm().text_color(colors.danger).child(error)
+        ));
+        body.child(
+            div().flex().justify_end().gap_2()
+                .when(preview.is_some(), |actions| actions.child(
+                    Button::new("server-invite-edit")
+                        .label(tr("invitations.change_link"))
+                        .disabled(pending)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.server_action_preview = None;
+                            view.server_action_preview_icon = None;
+                            view.server_action_rules = None;
+                            view.server_action_rules_loading = false;
+                            view.server_action_rules_accepted = false;
+                            view.server_action_error = None;
+                            cx.notify();
+                        }))
+                ))
+                .child(Button::new("server-cancel").label(tr("common.cancel"))
+                    .disabled(pending).on_click(cx.listener(|view, _, window, cx| view.close_modal(window, cx))))
+                .child(Button::new("server-confirm").primary()
+                    .label(if pending { tr("settings.working") } else { label })
+                    .disabled(pending || preview.is_some_and(|p|
+                        p.requirements.questionnaire.required || p.requirements.approval_required ||
+                        (p.requirements.rules.required &&
+                         (!self.server_action_rules_accepted || self.server_action_rules.is_none()))))
+                    .on_click(cx.listener(|view, _, window, cx| view.submit_server_action(window, cx))))
+        )
+        .when(preview.is_some_and(|p| p.requirements.questionnaire.required
+            || p.requirements.approval_required), |body| {
+                body.child(div().text_sm().text_color(colors.muted_foreground)
+                    .child(tr("invitations.onboarding_pending")))
+        })
     }
 
     pub(super) fn show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {

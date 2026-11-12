@@ -20,6 +20,8 @@ pub(in crate::workspace) struct MiniProfile {
     card: Entity<ProfileCard>,
     scope: ProfileScope,
     position: Point<Pixels>,
+    corner: gpui::Corner,
+    max_width: Option<Pixels>,
     focus: FocusHandle,
     previous: Option<FocusHandle>,
     motion: Motion,
@@ -37,17 +39,40 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_mini_profile_anchored(user, position, gpui::Corner::TopLeft, None, window, cx);
+    }
+
+    pub(in crate::workspace) fn show_mini_profile_anchored(
+        &mut self,
+        user: String,
+        position: Point<Pixels>,
+        corner: gpui::Corner,
+        max_width: Option<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.modal.is_some() {
             return;
         }
         let Some(session) = self.session.clone() else {
             return;
         };
+        // A mouse-down outside the profile happens before the member row's
+        // click event. When animations are off the card may already be gone,
+        // so suppress reopening it from that same click.
+        if self.last_mini_outside_close.take().is_some_and(|(closed_user, when)| {
+            closed_user == user && when.elapsed() < std::time::Duration::from_millis(250)
+        }) {
+            return;
+        }
         if self
             .mini_profile
             .as_ref()
-            .is_some_and(|mini| mini.user == user && !mini.motion.closing())
+            .is_some_and(|mini| mini.user == user)
         {
+            // Mouse-down outside can begin the close animation before the
+            // click event reaches a member row. Never reopen the same user
+            // while their previous mini-profile is still closing.
             self.close_mini_profile(window, cx);
             return;
         }
@@ -107,6 +132,8 @@ impl Workspace {
             card: card.clone(),
             scope,
             position,
+            corner,
+            max_width,
             focus,
             previous,
             sequence,
@@ -250,7 +277,9 @@ impl Workspace {
             .filter(|bio| !bio.trim().is_empty())
             .map(str::to_owned);
         let viewport = window.viewport_size();
-        let width = px(PROFILE_WIDTH).min(viewport.width - px(16.));
+        let width = px(PROFILE_WIDTH)
+            .min(viewport.width - px(16.))
+            .min(mini.max_width.unwrap_or(viewport.width));
         let style = Style::get(Kind::Popover, cx);
         let own = self
             .session
@@ -268,9 +297,12 @@ impl Workspace {
             .flex_col()
             .overflow_hidden()
             .opacity(progress)
-            .on_mouse_down_out(
-                cx.listener(|view, _, window, cx| view.close_mini_profile(window, cx)),
-            )
+            .on_mouse_down_out(cx.listener(|view, _, window, cx| {
+                if let Some(mini) = view.mini_profile.as_ref() {
+                    view.last_mini_outside_close = Some((mini.user.clone(), std::time::Instant::now()));
+                }
+                view.close_mini_profile(window, cx);
+            }))
             .on_action(cx.listener(|view, _: &DismissMiniProfile, window, cx| {
                 view.close_mini_profile(window, cx);
                 cx.stop_propagation();
@@ -364,6 +396,6 @@ impl Workspace {
             .when(mini.motion.closing(), |body| {
                 body.child(div().absolute().inset_0().occlude())
             });
-        Some(style.place(body, mini.position, gpui::Corner::TopLeft, progress))
+        Some(style.place(body, mini.position, mini.corner, progress))
     }
 }

@@ -16,6 +16,7 @@ cargo build --release --locked -p postline-desktop
 mkdir -p "$output/$name"
 install -m 755 "$binary" "$output/$name/postline-desktop"
 install -m 644 desktop/assets/tray.png "$output/$name/postline.png"
+install -m 755 tools/install-linux-deep-links.sh "$output/$name/install-deep-links.sh"
 cat > "$output/$name/run-postline.sh" <<'RUN'
 #!/usr/bin/env bash
 set -e
@@ -29,6 +30,12 @@ Run: ./run-postline.sh
 The application uses the system's shared libraries (including GPUI/graphics
 and desktop libraries). This is NOT a universal AppImage or Flatpak.
 Test the binary on the target Linux distributions before distributing.
+To enable native links (postline://invite/<slug>) for this Linux user:
+  ./install-deep-links.sh
+This writes a user-local .desktop file and sets x-scheme-handler/postline.
+If you move this folder afterward, rerun ./install-deep-links.sh.
+To unregister: ./install-deep-links.sh --uninstall
+HTTPS /invite/<slug> links require a separately hosted redirect/landing page.
 README
 # Document external dependencies instead of silently assuming portability.
 ldd "$binary" > "$output/$name/linked-libraries.txt" || true

@@ -1,0 +1,48 @@
+name: Windows portable alpha
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    name: Windows x64 / MSVC
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out Postline client
+        uses: actions/checkout@v4
+
+      - name: Set up stable Rust for Windows MSVC
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check Windows code
+        shell: pwsh
+        run: cargo check --workspace --locked --target x86_64-pc-windows-msvc
+
+      - name: Run core tests on Windows
+        shell: pwsh
+        run: cargo test --locked -p postline-core --target x86_64-pc-windows-msvc
+
+      - name: Build and package portable client
+        shell: pwsh
+        run: ./tools/package-windows.ps1 -Version "0.1.0-alpha.${{ github.run_number }}"
+
+      - name: Upload portable ZIP and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: Postline-Windows-x64-${{ github.run_number }}
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 30

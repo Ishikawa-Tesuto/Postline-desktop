@@ -10,7 +10,7 @@ mod tray;
 mod ui;
 mod workspace;
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use std::{cell::RefCell, rc::Rc};
 use appearance::{
     apply_window_theme, install_paper_a3, AppearancePreferences, ThemeChoice, PRODUCT_NAME,
@@ -128,9 +128,54 @@ impl AppShell {
         cx.activate(true);
         Ok(())
     }
+    /// Open the existing join preview, even if the window was in the tray.
+    fn show_invite(&self, identifier: String, cx: &mut App) -> Result<()> {
+        self.open(cx)?;
+        let window = self.window.borrow().clone()
+            .ok_or_else(|| anyhow::anyhow!("Main window unavailable"))?;
+        let workspace = self.workspace.borrow().clone()
+            .ok_or_else(|| anyhow::anyhow!("Workspace unavailable"))?;
+        window.update(cx, |_root, window, cx| {
+            workspace.update(cx, |view, cx| {
+                view.open_external_invite(identifier, window, cx);
+            });
+        }).map_err(|error| anyhow::anyhow!("Could not open invitation: {error:?}"))?;
+        Ok(())
+    }
+}
+
+/// External desktop protocol entrypoint. Never execute any URL as a command;
+/// only a canonical Postline invite URI can reach the running session.
+fn requested_invite() -> Result<Option<String>> {
+    let mut args = std::env::args_os().skip(1);
+    let Some(link) = args.next() else { return Ok(None) };
+    ensure!(args.next().is_none(), "Postline accepts only one invitation link");
+    let link = link.into_string()
+        .map_err(|_| anyhow::anyhow!("Invitation must be UTF-8"))?;
+    Ok(Some(parse_invite_argument(&link)?))
+}
+
+fn parse_invite_argument(link: &str) -> Result<String> {
+    ensure!(link.starts_with("postline://"), "Expected postline://invite/<identifier>");
+    postline_core::invite_identifier(link)
+}
+
+#[cfg(test)]
+mod native_invite_03c_tests {
+    use super::*;
+
+    #[test]
+    fn allows_only_invitation_uri_scheme_and_route() {
+        assert_eq!(parse_invite_argument("postline://invite/Community").unwrap(), "Community");
+        assert!(parse_invite_argument("https://example.test/invite/Community").is_err());
+        assert!(parse_invite_argument("postline://settings/delete").is_err());
+        assert!(parse_invite_argument("postline://invite/Community?token=secret").is_err());
+        assert!(parse_invite_argument("postline://invite/Community/other").is_err());
+    }
 }
 
 fn main() -> Result<()> {
+    let launch_invite = requested_invite()?;
     appearance::activate_saved_language();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -138,7 +183,8 @@ fn main() -> Result<()> {
     let runtime_handle = runtime.handle().clone();
     // Elect one desktop process per OS user before creating any tray or GPUI
     // window. A second launch only asks the existing process to show itself.
-    let (instance_guard, mut instance_commands) = match instance::start(&runtime_handle)? {
+    let (instance_guard, mut instance_commands) =
+        match instance::start(&runtime_handle, launch_invite.as_deref())? {
         StartResult::Primary { guard, commands } => (guard, commands),
         StartResult::Existing => return Ok(()),
     };
@@ -168,6 +214,11 @@ fn main() -> Result<()> {
                                 eprintln!("Postline IPC activation failed: {error:?}");
                             }
                         }
+                        InstanceCommand::OpenInvite(identifier) => {
+                            if let Err(error) = cx.update(|cx| ipc_shell.show_invite(identifier, cx)) {
+                                eprintln!("Postline IPC invitation failed: {error:?}");
+                            }
+                        }
                     }
                 }
             }).detach();
@@ -195,7 +246,11 @@ fn main() -> Result<()> {
             })
             .detach();
 
-            if let Err(error) = shell.open(cx) {
+            let initial_result = match launch_invite.as_ref() {
+                Some(identifier) => shell.show_invite(identifier.clone(), cx),
+                None => shell.open(cx),
+            };
+            if let Err(error) = initial_result {
                 eprintln!("Postline could not open its main window: {error:#}");
                 cx.quit();
                 return;

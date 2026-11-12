@@ -15,7 +15,7 @@ use postline_core::{Member, Role, RolePatch};
 use super::ServerSettings;
 use crate::workspace::{modals::ModalContent, render::parse_role_color, Workspace};
 
-fn permissions() -> [(&'static str, &'static str, &'static str); 12] {
+fn permissions() -> [(&'static str, &'static str, &'static str); 16] {
     [
         (
             "createEmbeds",
@@ -61,6 +61,26 @@ fn permissions() -> [(&'static str, &'static str, &'static str); 12] {
             "manageInvites",
             tr("roles.manage_invites"),
             tr("roles.view_and_revoke_invites"),
+        ),
+        (
+            "manageOnboarding",
+            tr("roles.manage_onboarding"),
+            tr("roles.manage_onboarding_description"),
+        ),
+        (
+            "manageRules",
+            tr("roles.manage_rules"),
+            tr("roles.manage_rules_description"),
+        ),
+        (
+            "reviewApplications",
+            tr("roles.review_applications"),
+            tr("roles.review_applications_description"),
+        ),
+        (
+            "overrideApplicationCooldown",
+            tr("roles.override_application_cooldown"),
+            tr("roles.override_application_cooldown_description"),
         ),
         (
             "manageMessages",

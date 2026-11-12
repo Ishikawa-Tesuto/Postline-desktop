@@ -1,0 +1,23 @@
+:root { color-scheme: light dark; font-family: Inter, system-ui, -apple-system, sans-serif; }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 32px 20px; background: #f7f7f6; color: #1b1b1c; }
+main { max-width: 760px; margin: clamp(28px, 9vh, 110px) auto; }
+.brand { font-size: 13px; font-weight: 800; letter-spacing: .13em; }
+.brand span { color: #68686a; font-weight: 500; }
+.rule { height: 1px; background: #bcbcbc; margin: 30px 0; }
+.kicker { margin: 0 0 14px; font-size: 13px; color: #66666a; }
+h1 { margin: 0; font-size: clamp(29px, 5vw, 48px); line-height: 1.12; font-weight: 650; }
+p { line-height: 1.65; }
+#description { max-width: 570px; font-size: 16px; }
+.address { font-family: ui-monospace, monospace; font-size: 14px; overflow-wrap: anywhere; }
+.actions { display: flex; flex-wrap: wrap; gap: 12px; margin: 25px 0; }
+.action { border: 1px solid currentColor; background: transparent; color: inherit; padding: 13px 18px; text-decoration: none; font-size: 14px; font-family: inherit; cursor: pointer; border-radius: 0; }
+.action.primary { color: #fff; background: #242426; border-color: #242426; }
+.action:focus-visible { outline: 2px solid #7774c5; outline-offset: 3px; }
+.hint, .footnote { font-size: 13px; color: #68686a; }
+@media (prefers-color-scheme: dark) {
+  body { background: #171719; color: #efefee; }
+  .brand span, .kicker, .hint, .footnote { color: #aaa9aa; }
+  .rule { background: #4a4a4c; }
+  .action.primary { background: #e8e8e8; color: #171719; border-color: #e8e8e8; }
+}

@@ -1086,7 +1086,7 @@ impl Workspace {
                 Ok(code) => panel.child(
                     div()
                         .text_xs()
-                        .child(crate::locale::tf!("app.code_copied", code = code)),
+                        .child(crate::locale::tf!("invitations.link_copied", link = code)),
                 ),
                 Err(error) => panel.child(notice(error.clone(), colors.danger)),
             }
@@ -1232,7 +1232,7 @@ pub(super) fn channel_title(channel: &Channel) -> gpui::Div {
         .as_deref()
         .map(str::trim)
         .filter(|icon| !icon.is_empty())
-        .unwrap_or(if channel.is_voice() { "🔊" } else { "#" });
+        .unwrap_or(if channel.is_rules() { "§" } else if channel.is_voice() { "🔊" } else { "#" });
     div()
         .flex()
         .items_center()

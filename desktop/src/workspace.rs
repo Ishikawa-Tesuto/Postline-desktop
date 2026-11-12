@@ -24,6 +24,7 @@ mod people;
 mod profiles;
 mod proxy;
 mod render;
+mod rules_channel;
 mod search;
 mod security;
 mod selection;
@@ -49,7 +50,7 @@ use gpui::{
 use gpui_component::input::InputState;
 use postline_core::{
     Api, Category, Channel, Delta, GatewayEvent, History, Member,
-    PresenceEvent, Server, ServerAccess, Session, Timeline, TimelineChange, PAGE_SIZE,
+    PresenceEvent, Server, ServerAccess, Session, Timeline, TimelineChange, InvitePreview, InviteRules, ServerRules, PAGE_SIZE,
 };
 use tokio::{
     runtime::Handle,
@@ -226,6 +227,7 @@ pub struct Workspace {
     profile_menu_surface: Entity<render::WorkspaceSurface>,
     mini_profile_surface: Entity<render::WorkspaceSurface>,
     mini_profile: Option<profiles::MiniProfile>,
+    last_mini_outside_close: Option<(String, Instant)>,
     mini_profile_sequence: u64,
     account_popup_surface: Entity<render::WorkspaceSurface>,
     account_popup: Option<account_popover::AccountPopup>,
@@ -234,6 +236,10 @@ pub struct Workspace {
     api: Api,
     saved_accounts: Vec<crate::accounts::AccountRecord>,
     account_add_mode: bool,
+    // Confirmation and keyring deletion for removing an inactive saved identity.
+    account_remove_confirm: Option<String>,
+    account_remove_pending: Option<String>,
+    account_remove_error: Option<String>,
     background: BackgroundGateway,
     runtime: Handle,
     email: Entity<InputState>,
@@ -273,6 +279,19 @@ pub struct Workspace {
     server_action: Option<ServerAction>,
     server_action_pending: bool,
     server_action_error: Option<String>,
+    server_action_preview: Option<InvitePreview>,
+    server_action_preview_icon: Option<Arc<RenderImage>>,
+    server_action_rules: Option<InviteRules>,
+    server_action_rules_loading: bool,
+    server_action_rules_accepted: bool,
+    rules_channel_content: Option<ServerRules>,
+    rules_channel_loading: bool,
+    rules_channel_error: Option<String>,
+    rules_channel_server_id: Option<String>,
+    pending_invite_after_switch: Option<(String, String)>,
+    /// A native URI received while signed out, restoring a session or busy.
+    /// Never auto-join; open the normal preview after sign-in.
+    pending_external_invite: Option<String>,
     account_revision: u64,
     invite_pending: bool,
     invite_result: Option<Result<String, String>>,
@@ -482,6 +501,7 @@ impl Workspace {
             mini_profile_surface: cx
                 .new(|_| render::WorkspaceSurface::MiniProfile(workspace.downgrade())),
             mini_profile: None,
+            last_mini_outside_close: None,
             mini_profile_sequence: 0,
             account_popup_surface: cx.new(|cx| {
                 cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
@@ -501,6 +521,9 @@ impl Workspace {
             }),
             saved_accounts: crate::accounts::list(&api).unwrap_or_default(),
             account_add_mode: false,
+            account_remove_confirm: None,
+            account_remove_pending: None,
+            account_remove_error: None,
             api,
             background,
             runtime,
@@ -548,6 +571,17 @@ impl Workspace {
             server_action: None,
             server_action_pending: false,
             server_action_error: None,
+            server_action_preview: None,
+            server_action_preview_icon: None,
+            server_action_rules: None,
+            server_action_rules_loading: false,
+            server_action_rules_accepted: false,
+            rules_channel_content: None,
+            rules_channel_loading: false,
+            rules_channel_error: None,
+            rules_channel_server_id: None,
+            pending_invite_after_switch: None,
+            pending_external_invite: None,
             account_revision: 0,
             invite_pending: false,
             invite_result: None,
@@ -1128,53 +1162,198 @@ impl Workspace {
             cx.new(|cx| InputState::new(window, cx).placeholder(action.placeholder()));
         self.server_action = Some(action);
         self.server_action_error = None;
+        self.server_action_preview = None;
+        self.server_action_preview_icon = None;
+        self.server_action_rules = None;
+        self.server_action_rules_loading = false;
+        self.server_action_rules_accepted = false;
+        let input = self.server_entry.clone();
+        cx.subscribe(&input, |view, _, event: &gpui_component::input::InputEvent, cx| {
+            if matches!(event, gpui_component::input::InputEvent::Change) {
+                view.server_action_preview = None;
+                view.server_action_preview_icon = None;
+                view.server_action_rules = None;
+                view.server_action_rules_loading = false;
+                view.server_action_rules_accepted = false;
+                view.server_action_error = None;
+                cx.notify();
+            }
+        }).detach();
         self.open_modal(modals::ModalContent::ServerAction, window, cx);
         self.server_entry
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
 
+    /// Handle a validated native invitation without opening a second session.
+    /// When the account isn't ready, keep only the short public invite slug.
+    pub(crate) fn open_external_invite(&mut self, identifier: String,
+        window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_none() {
+            self.pending_external_invite = Some(identifier);
+            self.notice = Some(tr("invitations.sign_in_to_open_link").to_owned());
+            cx.notify();
+            return;
+        }
+        if self.server_action_pending {
+            self.pending_external_invite = Some(identifier);
+            return;
+        }
+        self.pending_external_invite = None;
+        self.open_server_action(ServerAction::Join, window, cx);
+        self.server_entry.update(cx, |input, cx| {
+            input.set_value(identifier, window, cx);
+        });
+        self.load_invite_preview(window, cx);
+    }
+
+    fn load_invite_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else { return };
+        if self.server_action_pending || !matches!(self.server_action, Some(ServerAction::Join)) { return; }
+        let input = self.server_entry.read(cx).value().trim().to_owned();
+        let identifier = match postline_core::invite_identifier(&input) {
+            Ok(id) => id,
+            Err(error) => { self.server_action_error = Some(error.to_string()); cx.notify(); return; }
+        };
+        self.server_action_pending = true;
+        self.server_action_error = None;
+        self.server_action_preview_icon = None;
+        self.server_action_rules = None;
+        self.server_action_rules_accepted = false;
+        self.server_action_rules_loading = false;
+        let revision = self.account_revision;
+        let sequence = self.modal.as_ref().map(|modal| modal.sequence);
+        let api = self.api.clone();
+        let request = self.runtime.spawn(async move { api.preview_invite(&session, &identifier).await });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = request.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.account_revision != revision || sequence != view.modal.as_ref().map(|m| m.sequence)
+                    || !matches!(view.server_action, Some(ServerAction::Join)) { return; }
+                view.server_action_pending = false;
+                match result {
+                    Ok(Ok(preview)) => {
+                        let icon = preview.server_icon.clone();
+                        let server_id = preview.server_id.clone();
+                        let rules_required = preview.requirements.rules.required;
+                        view.server_action_preview = Some(preview);
+                        view.server_action_error = None;
+                        if rules_required {
+                            view.load_invite_rules(window, cx);
+                        }
+                        if let Some(icon) = icon.filter(|source| !source.is_empty()) {
+                            let task = view.request_icon(icon);
+                            cx.spawn(async move |view, cx| {
+                                if let Ok(Some(image)) = task.await {
+                                    let _ = view.update(cx, |view, cx| {
+                                        if view.account_revision == revision
+                                            && view.modal.as_ref().map(|m| m.sequence) == sequence
+                                            && view.server_action_preview.as_ref().is_some_and(|p| p.server_id == server_id)
+                                        {
+                                            view.server_action_preview_icon = Some(image);
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            }).detach();
+                        }
+                    }
+                    Ok(Err(error)) => view.server_action_error = Some(error.to_string()),
+                    Err(error) => view.server_action_error = Some(error.to_string()),
+                }
+                if let Some(identifier) = view.pending_external_invite.take() {
+                    view.open_external_invite(identifier, window, cx);
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn select_invite_account(&mut self, user_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.server_action_pending || self.session.as_ref().is_some_and(|s| s.user.id == user_id) {
+            return;
+        }
+        if !self.security.saved {
+            self.server_action_error = Some(tr("accounts.save_before_switch").to_owned());
+            cx.notify();
+            return;
+        }
+        let input = self.server_entry.read(cx).value().trim().to_owned();
+        let Ok(identifier) = postline_core::invite_identifier(&input) else { return };
+        self.pending_invite_after_switch = Some((user_id.to_owned(), identifier));
+        self.switch_account(user_id, window, cx);
+    }
+
     fn submit_server_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(session), Some(action)) = (self.session.clone(), self.server_action) else {
             return;
         };
-        if self.server_action_pending {
+        if self.server_action_pending { return; }
+        if matches!(action, ServerAction::Join) && self.server_action_preview.is_none() {
+            self.load_invite_preview(window, cx);
             return;
         }
-
         let input = self.server_entry.read(cx).value().trim().to_owned();
         if input.is_empty() {
-            self.server_action_error = Some(crate::locale::tf!(
-                "app.enter",
-                field = action.placeholder()
-            ));
+            self.server_action_error = Some(crate::locale::tf!("app.enter", field = action.placeholder()));
             window.refresh();
             cx.notify();
             return;
         }
-
+        let preview_channel = self.server_action_preview.as_ref().and_then(|preview|
+            preview.destination_channel.as_ref().map(|c| c.id.clone())
+                .or_else(|| preview.channel_id.clone()));
+        let requires_rules = self.server_action_preview.as_ref().is_some_and(|p| p.requirements.rules.required);
+        if self.server_action_preview.as_ref().is_some_and(|preview|
+            preview.requirements.questionnaire.required || preview.requirements.approval_required)
+        {
+            self.server_action_error = Some(tr("invitations.onboarding_pending").to_owned());
+            cx.notify();
+            return;
+        }
+        let accepted_revision = if requires_rules && self.server_action_rules_accepted {
+            self.server_action_rules.as_ref().map(|rules| rules.revision)
+        } else if requires_rules { None } else { Some(0) };
+        let Some(accepted_revision) = accepted_revision else {
+            self.server_action_error = Some(tr("rules.acknowledge_required").to_owned());
+            cx.notify();
+            return;
+        };
         self.server_action_pending = true;
         self.server_action_error = None;
         let revision = self.account_revision;
+        let sequence = self.modal.as_ref().map(|modal| modal.sequence);
         let api = self.api.clone();
         let request = self.runtime.spawn(async move {
             match action {
-                ServerAction::Create => api.create_server(&session, &input).await,
-                ServerAction::Join => api.join_server(&session, &input).await,
+                ServerAction::Create => api.create_server(&session, &input).await.map(|server| (server, None)),
+                ServerAction::Join => {
+                    let server = if requires_rules {
+                        api.accept_invite_rules(&session, &input, accepted_revision).await?
+                    } else {
+                        api.join_resolved_invite(&session, &input).await?
+                    };
+                    // For official invitations the destination is private until
+                    // membership exists. Reload the preview *after* joining.
+                    let destination = api.preview_invite(&session, &input).await.ok()
+                        .and_then(|preview| preview.destination_channel.map(|c| c.id)
+                            .or(preview.channel_id));
+                    Ok((server, destination))
+                },
             }
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = request.await;
             let _ = this.update_in(cx, |view, window, cx| {
-                if revision != view.account_revision {
+                if revision != view.account_revision || sequence != view.modal.as_ref().map(|m| m.sequence) {
                     return;
                 }
                 view.server_action_pending = false;
                 match result {
-                    Ok(Ok(server)) => {
-                        if let Some(existing) =
-                            view.servers.iter_mut().find(|item| item.id == server.id)
-                        {
+                    Ok(Ok((server, actual_destination))) => {
+                        let preferred_channel = actual_destination.or(preview_channel.clone());
+                        if let Some(existing) = view.servers.iter_mut().find(|item| item.id == server.id) {
                             *existing = server.clone();
                         } else {
                             view.servers.push(server.clone());
@@ -1182,19 +1361,38 @@ impl Workspace {
                         view.close_modal(window, cx);
                         view.server_icons.remove(&server.id);
                         view.load_server_icon(&server, cx);
-                        view.select_server(server, window, cx);
+                        if view.server.as_ref().is_some_and(|s| s.id == server.id) {
+                            if let Some(channel) = preferred_channel.as_deref()
+                                .and_then(|id| view.channels.iter().find(|c| c.id == id && !c.is_voice()).cloned())
+                            {
+                                view.select_channel(channel, window, cx);
+                            }
+                        } else {
+                            view.select_server_preferring(server, preferred_channel, window, cx);
+                        }
                     }
-                    Ok(Err(error)) => view.server_action_error = Some(error.to_string()),
-                    Err(error) => {
-                        view.server_action_error =
-                            Some(crate::locale::tf!("app.action_interrupted", error = error))
+                    Ok(Err(error)) => {
+                        if postline_core::auth_error_code(&error) == Some("RULES_CHANGED") {
+                            view.server_action_rules = None;
+                            view.server_action_rules_accepted = false;
+                            view.server_action_error = Some(tr("rules.changed").to_owned());
+                            view.load_invite_rules(window, cx);
+                        } else {
+                            view.server_action_error = Some(error.to_string());
+                        }
                     }
+                    Err(error) => view.server_action_error =
+                        Some(crate::locale::tf!("app.action_interrupted", error = error)),
+                }
+                // A link may have arrived while an earlier join was still in
+                // flight. Show it now, using the usual preview/consent flow.
+                if let Some(identifier) = view.pending_external_invite.take() {
+                    view.open_external_invite(identifier, window, cx);
                 }
                 window.refresh();
                 cx.notify();
             });
-        })
-        .detach();
+        }).detach();
         window.refresh();
         cx.notify();
     }
@@ -1224,8 +1422,10 @@ impl Workspace {
                 view.invite_pending = false;
                 view.invite_result = Some(match result {
                     Ok(Ok(code)) => {
-                        cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
-                        Ok(code)
+                        // Portable native URI, handled by the installed Postline desktop protocol.
+                        let link = format!("postline://invite/{code}");
+                        cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+                        Ok(link)
                     }
                     Ok(Err(error)) => Err(error.to_string()),
                     Err(error) => Err(crate::locale::tf!("app.invite_interrupted", error = error)),
@@ -1517,7 +1717,7 @@ impl Workspace {
                 cached.banner
             } else { None };
             if let Some(channel) = preferred.as_deref().or(cached.last_channel.as_deref())
-                .and_then(|id| self.channels.iter().find(|channel| channel.id == id && !channel.is_voice()).cloned()) {
+                .and_then(|id| self.channels.iter().find(|channel| channel.id == id && !channel.is_voice() && !channel.is_rules()).cloned()) {
                 self.select_channel(channel, window, cx);
             }
         }
@@ -1554,6 +1754,10 @@ impl Workspace {
     }
 
     fn select_channel(&mut self, channel: Channel, window: &mut Window, cx: &mut Context<Self>) {
+        if channel.is_rules() {
+            self.open_rules_channel(window, cx);
+            return;
+        }
         if self.session.is_none() {
             return;
         }

@@ -362,6 +362,69 @@ pub struct ServerAccess {
     pub manage_invites: bool,
     pub manage_channels: bool,
     pub manage_roles: bool,
+    pub manage_onboarding: bool,
+    pub manage_rules: bool,
+    pub review_applications: bool,
+    pub override_application_cooldown: bool,
+}
+
+/// Safe, non-enforcing settings available in Server Onboarding Patch 02A.
+/// The API does not yet permit enabling mandatory rules, questionnaires,
+/// or approval; those flags are read-only until their admission flows exist.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnboardingSettings {
+    pub require_rules: bool,
+    pub require_approval: bool,
+    pub questionnaire_enabled: bool,
+    pub system_channel_id: Option<String>,
+    pub join_events: bool,
+    pub leave_events: bool,
+    pub group_join_events: bool,
+    pub reapply_delay_ms: u64,
+    pub revision: u64,
+    pub updated_at: Option<i64>,
+}
+
+/// Optimistic PATCH: includes only changed fields and the loaded revision.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnboardingSettingsPatch {
+    pub expected_revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_channel_id: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub join_events: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leave_events: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_join_events: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reapply_delay_ms: Option<u64>,
+}
+
+impl OnboardingSettingsPatch {
+    pub fn between(original: &OnboardingSettings, edited: &OnboardingSettings) -> Self {
+        Self {
+            expected_revision: original.revision,
+            system_channel_id: (original.system_channel_id != edited.system_channel_id)
+                .then(|| edited.system_channel_id.clone()),
+            join_events: (original.join_events != edited.join_events).then_some(edited.join_events),
+            leave_events: (original.leave_events != edited.leave_events).then_some(edited.leave_events),
+            group_join_events: (original.group_join_events != edited.group_join_events)
+                .then_some(edited.group_join_events),
+            reapply_delay_ms: (original.reapply_delay_ms != edited.reapply_delay_ms)
+                .then_some(edited.reapply_delay_ms),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.system_channel_id.is_none()
+            && self.join_events.is_none()
+            && self.leave_events.is_none()
+            && self.group_join_events.is_none()
+            && self.reapply_delay_ms.is_none()
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -402,6 +465,14 @@ pub struct Channel {
 }
 
 impl Channel {
+    pub fn is_text(&self) -> bool {
+        self.kind == "text"
+    }
+
+    pub fn is_rules(&self) -> bool {
+        self.kind == "rules"
+    }
+
     pub fn is_voice(&self) -> bool {
         self.kind == "voice" && self.room.as_ref().is_some_and(|room| !room.is_empty())
     }
@@ -564,6 +635,183 @@ struct Item<T> {
 struct Invite {
     code: String,
 }
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialInvite {
+    pub server_id: String,
+    pub slug: String,
+    pub channel_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteDestination {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct InviteRequirements {
+    pub rules: InviteRequirement,
+    pub questionnaire: InviteRequirement,
+    pub approval_required: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct InviteRequirement {
+    pub required: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct InviteAccountState {
+    pub already_member: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvitePreview {
+    pub server_id: String,
+    pub server_name: String,
+    pub server_icon: Option<String>,
+    pub kind: String,
+    pub code: Option<String>,
+    pub slug: Option<String>,
+    pub channel_id: Option<String>,
+    pub destination_channel: Option<InviteDestination>,
+    pub requirements: InviteRequirements,
+    pub account_state: InviteAccountState,
+    pub expires_at: Option<i64>,
+    pub max_uses: Option<i64>,
+    pub uses: Option<i64>,
+}
+
+/// Rules are versioned separately from Onboarding settings. Markdown is source
+/// text; rendering must never execute HTML or untrusted image URLs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RulesImage {
+    pub url: String,
+    pub alt: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RulesSection {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub images: Vec<RulesImage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesDocument {
+    pub sections: Vec<RulesSection>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RulesRevision {
+    pub revision: u64,
+    pub document: RulesDocument,
+    #[serde(default)]
+    pub published_by: Option<String>,
+    #[serde(default)]
+    pub published_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RulesDraft {
+    pub revision: u64,
+    pub document: RulesDocument,
+    #[serde(default)]
+    pub edited_by: Option<String>,
+    #[serde(default)]
+    pub edited_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RulesChannel {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerRules {
+    pub channel: Option<RulesChannel>,
+    pub published: Option<RulesRevision>,
+    pub published_revision: u64,
+    #[serde(default)]
+    pub draft: Option<RulesDraft>,
+    #[serde(default)]
+    pub draft_revision: Option<u64>,
+}
+
+/// Public snapshot contains no staff identities and is only available for an
+/// active invitation, including an official invitation.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteRules {
+    pub revision: u64,
+    pub document: RulesDocument,
+    pub published_at: i64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RulesRevisionSummary {
+    pub revision: u64,
+    pub published_by: String,
+    pub published_at: i64,
+}
+
+/// Resolve just the identifier. Postline must never forward the supplied URL
+/// or its credentials to the API server. The authenticated request always uses
+/// this client's configured base URL instead.
+pub fn invite_identifier(value: &str) -> Result<String> {
+    let input = value.trim();
+    let identifier = if input.contains("://") {
+        let url = Url::parse(input)?;
+        ensure!(url.username().is_empty() && url.password().is_none(), "Invalid invite URL");
+        match url.scheme() {
+            // Native desktop link: postline://invite/Community
+            // Reject query strings, fragments, ports and any other action.
+            "postline" => {
+                ensure!(url.host_str() == Some("invite") && url.port().is_none()
+                    && url.query().is_none() && url.fragment().is_none(), "Invalid Postline link");
+                let parts: Vec<_> = url.path_segments()
+                    .ok_or_else(|| anyhow::anyhow!("Invalid invite path"))?.collect();
+                ensure!(parts.len() == 1, "Expected postline://invite/<identifier>");
+                parts[0].to_owned()
+            }
+            "https" | "http" => {
+                let parts: Vec<_> = url.path_segments()
+                    .ok_or_else(|| anyhow::anyhow!("Invalid invite path"))?.collect();
+                ensure!(parts.len() == 2 && parts[0] == "invite", "Expected /invite/<identifier>");
+                parts[1].to_owned()
+            }
+            _ => anyhow::bail!("Unsupported invite link scheme"),
+        }
+    } else if let Some(rest) = input.strip_prefix("/invite/") {
+        rest.to_owned()
+    } else {
+        input.to_owned()
+    };
+    ensure!((4..=32).contains(&identifier.len()) &&
+        identifier.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+        "Invalid invitation code or address");
+    Ok(identifier)
+}
+
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1092,6 +1340,108 @@ impl Api {
         Ok(reply.item.effective_permissions)
     }
 
+    pub async fn server_onboarding(
+        &self,
+        session: &Session,
+        id: &str,
+    ) -> Result<OnboardingSettings> {
+        let reply: Item<OnboardingSettings> = response(
+            self.get(session, &["servers", id, "onboarding"]).await?
+        ).await?;
+        Ok(reply.item)
+    }
+
+    pub async fn update_server_onboarding(
+        &self,
+        session: &Session,
+        id: &str,
+        patch: &OnboardingSettingsPatch,
+    ) -> Result<OnboardingSettings> {
+        let reply: Item<OnboardingSettings> = response(
+            self.client
+                .patch(append(&self.base, &["servers", id, "onboarding"]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(patch),
+        ).await?;
+        Ok(reply.item)
+    }
+
+    pub async fn server_rules(&self, session: &Session, server_id: &str) -> Result<ServerRules> {
+        let reply: Item<ServerRules> = response(
+            self.get(session, &["servers", server_id, "rules"]).await?,
+        ).await?;
+        Ok(reply.item)
+    }
+
+    pub async fn create_rules_channel(&self, session: &Session, server_id: &str,
+        name: &str, category_id: Option<&str>) -> Result<RulesChannel> {
+        let reply: Item<RulesChannel> = response(
+            self.client.put(append(&self.base, &["servers", server_id, "rules", "channel"]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&json!({"name": name, "categoryId": category_id})),
+        ).await?;
+        Ok(reply.item)
+    }
+
+    pub async fn save_rules_draft(&self, session: &Session, server_id: &str,
+        expected_revision: u64, document: &RulesDocument) -> Result<RulesDraft> {
+        let reply: Item<RulesDraft> = response(
+            self.client.put(append(&self.base, &["servers", server_id, "rules", "draft"]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&json!({"expectedRevision": expected_revision, "document": document})),
+        ).await?;
+        Ok(reply.item)
+    }
+
+    pub async fn publish_rules(&self, session: &Session, server_id: &str,
+        expected_draft_revision: u64, expected_published_revision: u64) -> Result<RulesRevision> {
+        let reply: Item<RulesRevision> = response(
+            self.client.post(append(&self.base, &["servers", server_id, "rules", "publish"]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&json!({"expectedDraftRevision": expected_draft_revision,
+                             "expectedPublishedRevision": expected_published_revision})),
+        ).await?;
+        Ok(reply.item)
+    }
+
+    pub async fn rules_revisions(&self, session: &Session, server_id: &str)
+        -> Result<Vec<RulesRevisionSummary>> {
+        let reply: Items<RulesRevisionSummary> = response(
+            self.get(session, &["servers", server_id, "rules", "revisions"]).await?,
+        ).await?;
+        Ok(reply.items)
+    }
+
+    pub async fn rules_revision(&self, session: &Session, server_id: &str,
+        revision: u64) -> Result<RulesRevision> {
+        let revision = revision.to_string();
+        let reply: Item<RulesRevision> = response(
+            self.get(session, &["servers", server_id, "rules", "revisions", &revision]).await?,
+        ).await?;
+        Ok(reply.item)
+    }
+
+    pub async fn invite_rules(&self, session: &Session, identifier: &str) -> Result<InviteRules> {
+        let identifier = invite_identifier(identifier)?;
+        let reply: Item<InviteRules> = response(
+            self.get(session, &["invites", "resolve", &identifier, "rules"]).await?,
+        ).await?;
+        Ok(reply.item)
+    }
+
+    /// The acknowledgement and membership are committed atomically on the server.
+    pub async fn accept_invite_rules(&self, session: &Session, identifier: &str,
+        revision: u64) -> Result<Server> {
+        let identifier = invite_identifier(identifier)?;
+        let reply: Item<Server> = response(
+            self.client.post(append(&self.base,
+                &["invites", "resolve", &identifier, "accept-rules"]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&json!({"revision": revision, "acknowledged": true})),
+        ).await?;
+        Ok(reply.item)
+    }
+
     pub async fn update_server(
         &self,
         session: &Session,
@@ -1259,6 +1609,50 @@ impl Api {
         Ok(reply.item)
     }
 
+    pub async fn preview_invite(&self, session: &Session, identifier: &str) -> Result<InvitePreview> {
+        let identifier = invite_identifier(identifier)?;
+        let reply: Item<InvitePreview> = response(
+            self.get(session, &["invites", "resolve", &identifier]).await?,
+        ).await?;
+        Ok(reply.item)
+    }
+
+    /// Returns the same server shape as legacy /invites/:code/join.
+    pub async fn join_resolved_invite(&self, session: &Session, identifier: &str) -> Result<Server> {
+        let identifier = invite_identifier(identifier)?;
+        let reply: Item<Server> = response(
+            self.client
+                .post(append(&self.base, &["invites", "resolve", &identifier, "join"]))
+                .bearer_auth(self.access_token(session).await?),
+        ).await?;
+        Ok(reply.item)
+    }
+
+    pub async fn official_invite(&self, session: &Session, server_id: &str) -> Result<Option<OfficialInvite>> {
+        let reply: Item<Option<OfficialInvite>> = response(
+            self.get(session, &["servers", server_id, "official-invite"]).await?,
+        ).await?;
+        Ok(reply.item)
+    }
+
+    pub async fn save_official_invite(&self, session: &Session, server_id: &str,
+        slug: &str, channel_id: Option<&str>) -> Result<OfficialInvite> {
+        let reply: Item<OfficialInvite> = response(
+            self.client.put(append(&self.base, &["servers", server_id, "official-invite"]))
+                .bearer_auth(self.access_token(session).await?)
+                .json(&json!({ "slug": slug, "channelId": channel_id })),
+        ).await?;
+        Ok(reply.item)
+    }
+
+    pub async fn delete_official_invite(&self, session: &Session, server_id: &str) -> Result<()> {
+        let _: serde_json::Value = response(
+            self.client.delete(append(&self.base, &["servers", server_id, "official-invite"]))
+                .bearer_auth(self.access_token(session).await?),
+        ).await?;
+        Ok(())
+    }
+
     pub async fn create_invite(&self, session: &Session, server_id: &str) -> Result<String> {
         let reply: Item<Invite> = response(
             self.client
@@ -1279,7 +1673,7 @@ impl Api {
         // Keep voice rooms as first-class channels. Their linked text channels
         // remain available for message history but are hidden by the sidebar.
         Ok(data.items.into_iter()
-            .filter(|channel| channel.kind == "text" || channel.kind == "voice")
+            .filter(|channel| channel.kind == "text" || channel.kind == "voice" || channel.kind == "rules")
             .collect())
     }
 
@@ -1946,6 +2340,7 @@ mod attachment_tests {
         let api = Api::new(Config {
             api: format!("http://{address}/").parse().unwrap(),
             gateway: format!("ws://{address}/").parse().unwrap(),
+            proxy: ProxySettings::default(),
         })
         .unwrap();
         let session = Session {
@@ -2036,5 +2431,178 @@ mod voice_channel_shape_tests {
         })).unwrap();
         assert!(!linked.is_voice());
         assert_eq!(linked.linked_text_channel_id, None);
+    }
+}
+
+#[cfg(test)]
+mod onboarding_settings_contract_tests {
+    use super::{OnboardingSettings, OnboardingSettingsPatch, ServerAccess};
+    use serde_json::{json, to_value};
+
+    fn sample() -> OnboardingSettings {
+        serde_json::from_value(json!({
+            "requireRules": false,
+            "requireApproval": false,
+            "questionnaireEnabled": false,
+            "systemChannelId": "ch_welcome",
+            "joinEvents": true,
+            "leaveEvents": false,
+            "groupJoinEvents": true,
+            "reapplyDelayMs": 604800000,
+            "revision": 4,
+            "updatedAt": 1794400000000_i64
+        })).unwrap()
+    }
+
+    #[test]
+    fn settings_parse_server_02a_response() {
+        let settings = sample();
+        assert_eq!(settings.revision, 4);
+        assert_eq!(settings.system_channel_id.as_deref(), Some("ch_welcome"));
+        assert_eq!(settings.reapply_delay_ms, 7 * 86_400_000);
+        assert!(settings.join_events);
+    }
+
+    #[test]
+    fn patch_serializes_only_modified_values_including_false_and_null() {
+        let original = sample();
+        let mut edited = original.clone();
+        edited.join_events = false;
+        edited.system_channel_id = None;
+        let patch = OnboardingSettingsPatch::between(&original, &edited);
+        assert!(!patch.is_empty());
+        assert_eq!(to_value(patch).unwrap(), json!({
+            "expectedRevision": 4,
+            "joinEvents": false,
+            "systemChannelId": null
+        }));
+    }
+
+    #[test]
+    fn unchanged_settings_produce_no_patch() {
+        let original = sample();
+        assert!(OnboardingSettingsPatch::between(&original, &original).is_empty());
+    }
+
+    #[test]
+    fn additional_permissions_are_backwards_compatible() {
+        let access: ServerAccess = serde_json::from_value(json!({
+            "manageServer": false,
+            "manageRoles": false,
+            "manageOnboarding": true
+        })).unwrap();
+        assert!(access.manage_onboarding);
+        assert!(!access.manage_rules);
+        let old: ServerAccess = serde_json::from_value(json!({
+            "manageServer": true
+        })).unwrap();
+        assert!(!old.manage_onboarding);
+    }
+}
+
+#[cfg(test)]
+mod invitation_03b_contract_tests {
+    use super::{invite_identifier, InvitePreview, OfficialInvite};
+    use serde_json::{from_value, json};
+
+    #[test]
+    fn accepts_codes_official_slugs_and_postline_links() {
+        assert_eq!(invite_identifier(" ABCD2345 ").unwrap(), "ABCD2345");
+        assert_eq!(invite_identifier("/invite/Community").unwrap(), "Community");
+        assert_eq!(invite_identifier("https://postline.example/invite/Community").unwrap(), "Community");
+        assert_eq!(invite_identifier("postline://invite/Community").unwrap(), "Community");
+        assert_eq!(invite_identifier("postline://invite/ABCD2345").unwrap(), "ABCD2345");
+        assert!(invite_identifier("postline://other/Community").is_err());
+        assert!(invite_identifier("postline://invite/Community?cmd=delete").is_err());
+        assert!(invite_identifier("postline://invite/Community#fragment").is_err());
+        assert!(invite_identifier("postline://invite/Community/extra").is_err());
+        assert!(invite_identifier("postline://user@invite/Community").is_err());
+        assert!(invite_identifier("file:///invite/Community").is_err());
+        assert!(invite_identifier("https://example.test/other/Community").is_err());
+        assert!(invite_identifier("../../admin").is_err());
+        assert!(invite_identifier("https://user:secret@example.test/invite/test").is_err());
+    }
+
+    #[test]
+    fn parses_03a_preview_with_hidden_destination() {
+        let preview: InvitePreview = from_value(json!({
+            "kind": "official", "slug": "Community", "serverId": "s1",
+            "serverName": "Theta Community", "serverIcon": null,
+            "channelId": null, "destinationChannel": null,
+            "requirements": {"rules": {"required": false},
+                "questionnaire": {"required": false}, "approvalRequired": false},
+            "accountState": {"alreadyMember": false},
+            "expiresAt": null, "maxUses": null, "uses": null
+        })).unwrap();
+        assert_eq!(preview.slug.as_deref(), Some("Community"));
+        assert!(!preview.account_state.already_member);
+        assert!(preview.destination_channel.is_none());
+    }
+
+    #[test]
+    fn parses_official_invite_management_response() {
+        let item: OfficialInvite = from_value(json!({
+            "serverId": "s1", "slug": "Community", "channelId": "c2",
+            "createdBy": "u1", "createdAt": 123, "updatedAt": 456
+        })).unwrap();
+        assert_eq!(item.channel_id.as_deref(), Some("c2"));
+    }
+}
+
+#[cfg(test)]
+mod server_rules_04b_contract_tests {
+    use super::{InviteRules, RulesDocument, RulesRevision, ServerRules};
+    use serde_json::{json, Value};
+
+    #[test]
+    fn parses_rules_editor_with_draft_and_immutable_published_revision() {
+        let item: ServerRules = serde_json::from_value(json!({
+            "channel": {"id":"ch_rules","name":"Правила","type":"rules"},
+            "published": {"revision":2,"document":{"sections":[{
+                "id":"general","title":"General","body":"Be respectful","images":[]
+            }]},"publishedBy":"user_1","publishedAt":100},
+            "publishedRevision": 2,
+            "draft": {"revision":4,"document":{"sections":[{
+                "id":"general","title":"General","body":"New draft","images":[]
+            }]},"editedBy":"user_2","editedAt":200},
+            "draftRevision": 4
+        })).unwrap();
+        assert_eq!(item.channel.unwrap().kind, "rules");
+        assert_eq!(item.published_revision, 2);
+        assert_eq!(item.draft.unwrap().revision, 4);
+        assert_eq!(item.published.unwrap().document.sections[0].body, "Be respectful");
+    }
+
+    #[test]
+    fn accepts_public_invite_rules_without_private_staff_details() {
+        let data: InviteRules = serde_json::from_value(json!({
+            "revision":5,"document":{"sections":[{
+                "id":"welcome","title":"Welcome","body":"Hello","images":[]
+            }]},"publishedAt":123456
+        })).unwrap();
+        assert_eq!(data.revision, 5);
+        assert_eq!(data.document.sections.len(), 1);
+    }
+
+    #[test]
+    fn round_trip_sections_and_https_image_metadata() {
+        let document: RulesDocument = serde_json::from_value(json!({
+            "sections":[{"id":"s_1","title":"Links","body":"[site](https://example.com)",
+                "images":[{"url":"https://example.com/banner.png","alt":"Banner"}]}]
+        })).unwrap();
+        let encoded: Value = serde_json::to_value(&document).unwrap();
+        assert_eq!(encoded["sections"][0]["images"][0]["alt"], "Banner");
+        assert_eq!(encoded["sections"][0]["id"], "s_1");
+    }
+
+    #[test]
+    fn published_revision_is_independent_of_editable_draft() {
+        let rev: RulesRevision = serde_json::from_value(json!({
+            "revision":3,"document":{"sections":[{
+                "id":"s_1","title":"Info","body":"Hello","images":[]
+            }]},"publishedBy":"owner","publishedAt":111
+        })).unwrap();
+        assert_eq!(rev.revision, 3);
+        assert_eq!(rev.published_by.as_deref(), Some("owner"));
     }
 }

@@ -200,6 +200,9 @@ struct State {
     session: Option<Session>,
     ui_updates: Option<mpsc::Sender<PresenceEvent>>,
     activity: Option<watch::Sender<bool>>,
+    /// Background accounts retain the socket and unread state but are not
+    /// publicly present unless another active device also uses that account.
+    hidden: Option<watch::Sender<bool>>,
     worker: Option<AbortHandle>,
     channels: HashMap<String, ChannelStream>,
     /// Least recently selected channel is at the front.
@@ -296,6 +299,8 @@ struct AccountRuntime {
     current: Arc<Mutex<State>>,
     parked: HashMap<String, Arc<Mutex<State>>>,
     restoring: HashSet<String>,
+    // Prevent an in-flight keyring restore from resurrecting a locally removed identity.
+    removed: HashSet<String>,
 }
 
 fn account_key(api: &Api, user_id: &str) -> String {
@@ -333,6 +338,7 @@ impl BackgroundGateway {
                 let mut state = old.lock().unwrap();
                 Self::detach_view_from(&mut state);
                 state.notifications_enabled = false;
+                if let Some(hidden) = &state.hidden { hidden.send_replace(true); }
                 if let Some(activity) = &state.activity { activity.send_replace(true); }
             }
             accounts.parked.insert(key, old);
@@ -345,6 +351,8 @@ impl BackgroundGateway {
     fn select_account(&self, api: &Api, session: &Session) {
         let key = account_key(api, &session.user.id);
         let mut accounts = self.accounts.lock().unwrap();
+        // An explicit sign-in can restore an account removed from this device.
+        accounts.removed.remove(&key);
         if accounts.selected.as_deref() == Some(key.as_str()) { return; }
         if let Some(previous_key) = accounts.selected.take() {
             let previous = accounts.current.clone();
@@ -352,6 +360,7 @@ impl BackgroundGateway {
                 let mut state = previous.lock().unwrap();
                 Self::detach_view_from(&mut state);
                 state.notifications_enabled = false;
+                if let Some(hidden) = &state.hidden { hidden.send_replace(true); }
                 if let Some(activity) = &state.activity { activity.send_replace(true); }
             }
             accounts.parked.insert(previous_key, previous);
@@ -363,6 +372,7 @@ impl BackgroundGateway {
         {
             let mut state = accounts.current.lock().unwrap();
             state.notifications_enabled = true;
+            if let Some(hidden) = &state.hidden { hidden.send_replace(false); }
             if let Some(activity) = &state.activity { activity.send_replace(false); }
         }
     }
@@ -370,7 +380,8 @@ impl BackgroundGateway {
     pub(crate) fn start_restore(&self, api: &Api, user_id: &str) -> bool {
         let key = account_key(api, user_id);
         let mut accounts = self.accounts.lock().unwrap();
-        if accounts.selected.as_deref() == Some(key.as_str())
+        if accounts.removed.contains(&key)
+            || accounts.selected.as_deref() == Some(key.as_str())
             || accounts.parked.contains_key(&key)
         {
             return false;
@@ -387,23 +398,53 @@ impl BackgroundGateway {
     pub(crate) fn connect_inactive(&self, api: Api, session: Session) {
         let key = account_key(&api, &session.user.id);
         let mut accounts = self.accounts.lock().unwrap();
-        if accounts.selected.as_deref() == Some(key.as_str()) || accounts.parked.contains_key(&key) {
+        if accounts.removed.contains(&key)
+            || accounts.selected.as_deref() == Some(key.as_str()) || accounts.parked.contains_key(&key) {
             return;
         }
         let state_arc = Arc::new(Mutex::new(State::default()));
         let (activity_tx, activity_rx) = watch::channel(true);
+        let (hidden_tx, hidden_rx) = watch::channel(true);
         {
             let mut state = state_arc.lock().unwrap();
             state.api = Some(api.clone());
             state.session = Some(session.clone());
             state.activity = Some(activity_tx);
+            state.hidden = Some(hidden_tx);
             state.generation = 1;
             let generation = state.generation;
             state.worker = Some(self.spawn_presence_worker(
-                state_arc.clone(), api, session, generation, activity_rx,
+                state_arc.clone(), api, session, generation, activity_rx, hidden_rx,
             ));
         }
         accounts.parked.insert(key, state_arc);
+    }
+
+    /// Disconnect only a non-selected account removed from this device.
+    /// The selected account, other parked connections and their notifications
+    /// remain untouched. `removed` also guards against an in-flight restore.
+    pub(crate) fn forget_inactive(&self, api: &Api, user_id: &str) -> bool {
+        let key = account_key(api, user_id);
+        let parked = {
+            let mut accounts = self.accounts.lock().unwrap();
+            if accounts.selected.as_deref() == Some(key.as_str()) {
+                return false;
+            }
+            accounts.removed.insert(key.clone());
+            accounts.restoring.remove(&key);
+            accounts.parked.remove(&key)
+        };
+        if let Some(state) = parked {
+            let mut state = state.lock().unwrap();
+            if let Some(task) = state.worker.take() { task.abort(); }
+            state.clear_channels();
+            for (_, task) in state.outgoing_tasks.drain() { task.abort(); }
+            state.outgoing_results.clear();
+            state.outgoing_order.clear();
+            state.session = None;
+            state.api = None;
+        }
+        true
     }
 
     #[cfg(test)]
@@ -669,11 +710,13 @@ impl BackgroundGateway {
         state.notification_order.clear();
         state.last_alert.clear();
         let (activity_tx, activity_rx) = watch::channel(false);
+        let (hidden_tx, hidden_rx) = watch::channel(false);
         state.api = Some(api.clone());
         state.session = Some(session.clone());
         state.activity = Some(activity_tx.clone());
+        state.hidden = Some(hidden_tx);
         state.worker = Some(self.spawn_presence_worker(
-            current.clone(), api, session, generation, activity_rx,
+            current.clone(), api, session, generation, activity_rx, hidden_rx,
         ));
         (ui_rx, activity_tx, state.snapshot.clone())
     }
@@ -685,11 +728,12 @@ impl BackgroundGateway {
         session: Session,
         generation: u64,
         activity_rx: watch::Receiver<bool>,
+        hidden_rx: watch::Receiver<bool>,
     ) -> AbortHandle {
         let (network_tx, mut network_rx) = mpsc::channel(128);
         let weak_state = Arc::downgrade(&state_arc);
         let worker = self.runtime.spawn(async move {
-            let stream = watch_presence(api, session, network_tx, activity_rx);
+            let stream = watch_presence(api, session, network_tx, activity_rx, hidden_rx);
             tokio::pin!(stream);
             loop {
                 tokio::select! {
@@ -749,6 +793,7 @@ impl BackgroundGateway {
         state.ui_updates = None;
         state.outgoing_ui = None;
         state.activity = None;
+        state.hidden = None;
         state.api = None;
         state.snapshot = BackgroundSnapshot::default();
         // Keep the Session until the Workspace starts the new connection.
@@ -763,6 +808,7 @@ impl BackgroundGateway {
         state.ui_updates = None;
         state.outgoing_ui = None;
         state.activity = None;
+        state.hidden = None;
         state.api = None;
         state.session = None;
         state.snapshot = BackgroundSnapshot::default();
@@ -826,6 +872,25 @@ mod tests {
         assert!(!old.lock().unwrap().notifications_enabled);
         assert_eq!(old.lock().unwrap().snapshot.users.get("alice").map(String::as_str), Some("online"));
         assert!(background.current_state().lock().unwrap().snapshot.users.is_empty());
+    }
+
+    #[test]
+    fn removed_inactive_identity_cannot_be_restored_by_a_stale_task() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let gateway = BackgroundGateway::new(runtime.handle().clone());
+        let api = Api::new(postline_core::Config::from_env().unwrap()).unwrap();
+        let active = account_key(&api, "active");
+        let inactive = account_key(&api, "inactive");
+        {
+            let mut accounts = gateway.accounts.lock().unwrap();
+            accounts.selected = Some(active.clone());
+            accounts.parked.insert(inactive.clone(), Arc::new(Mutex::new(State::default())));
+        }
+        assert!(!gateway.forget_inactive(&api, "active"));
+        assert!(gateway.forget_inactive(&api, "inactive"));
+        assert_eq!(gateway.parked_accounts(), 0);
+        assert!(!gateway.start_restore(&api, "inactive"));
+        assert_eq!(gateway.accounts.lock().unwrap().selected.as_deref(), Some(active.as_str()));
     }
 
     #[test]

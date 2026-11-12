@@ -301,6 +301,65 @@ impl Workspace {
         }
     }
 
+    /// Remove a saved inactive identity from this device only. Never revoke
+    /// the user's server-side session or touch any other account's credential.
+    /// First delete the scoped keyring entry; if that fails, keep the registry
+    /// entry intact and show an error rather than claiming successful removal.
+    pub(super) fn remove_saved_account(
+        &mut self,
+        user_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.account_remove_pending.is_some()
+            || self.account_remove_confirm.as_deref() != Some(user_id)
+            || self.session.as_ref().is_some_and(|session| session.user.id == user_id)
+            || !self.saved_accounts.iter().any(|entry| entry.user_id == user_id)
+        {
+            return;
+        }
+        let id = user_id.to_owned();
+        let api = self.api.clone();
+        let key = accounts::credential_key(&api, &id);
+        let deletion = cx.delete_credentials(&key);
+        let background = self.background.clone();
+        let revision = self.account_revision;
+        self.account_remove_pending = Some(id.clone());
+        self.account_remove_error = None;
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            let result = deletion.await
+                .map_err(|error| anyhow::anyhow!("Keyring deletion failed: {error}"))
+                .and_then(|_| accounts::forget(&api, &id));
+            if result.is_ok() {
+                // Discard only the removed account's socket and cached data.
+                background.forget_inactive(&api, &id);
+                if let Err(error) = navigation::forget(&api, &id) {
+                    eprintln!("Postline navigation: cannot forget removed account: {error:#}");
+                }
+            }
+            let _ = view.update(cx, |view, cx| {
+                if view.account_revision != revision { return; }
+                view.account_remove_pending = None;
+                match result {
+                    Ok(()) => {
+                        view.account_remove_confirm = None;
+                        view.account_remove_error = None;
+                        let key = accounts::credential_key(&api, &id);
+                        view.cached_account_homes.retain(|(stored, _)| stored != &key);
+                        view.saved_accounts = accounts::list(&view.api).unwrap_or_default();
+                    }
+                    Err(error) => {
+                        view.account_remove_error = Some(format!(
+                            "{}: {error}", tr("accounts.remove_failed")
+                        ));
+                        eprintln!("Postline accounts: could not remove saved identity: {error:#}");
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     /// Switch accounts without server logout or deleting either account's
     /// refresh token. The background connection belongs to one active user.
     pub(super) fn switch_account(
@@ -309,9 +368,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.login_pending || self.security.saving || self.security.logout_pending {
+        if self.login_pending || self.security.saving || self.security.logout_pending
+            || self.account_remove_pending.is_some() {
             return;
         }
+        self.account_remove_confirm = None;
         if self.session.as_ref().is_some_and(|active| active.user.id == user_id) {
             self.account_mini_open = false;
             cx.notify();
@@ -340,9 +401,11 @@ impl Workspace {
     /// If the user closes the window while entering credentials, it must not
     /// silently auto-restore the previously selected account on reattachment.
     pub(super) fn add_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.login_pending || self.security.saving || self.security.logout_pending {
+        if self.login_pending || self.security.saving || self.security.logout_pending
+            || self.account_remove_pending.is_some() {
             return;
         }
+        self.account_remove_confirm = None;
         if self.session.is_some() && !self.security.saved {
             self.notice = Some(tr("accounts.save_before_switch").into());
             cx.notify();
@@ -633,6 +696,18 @@ impl Workspace {
         if std::env::var_os("POSTLINE_PERF_DEBUG").is_some() {
             eprintln!("Postline perf: open_session navigation setup: {:?}", started.elapsed());
         }
+        if let Some((user_id, identifier)) = self.pending_invite_after_switch.take() {
+            if self.session.as_ref().is_some_and(|session| session.user.id == user_id) {
+                self.open_server_action(super::ServerAction::Join, window, cx);
+                self.server_entry.update(cx, |input, cx| input.set_value(identifier, window, cx));
+                self.load_invite_preview(window, cx);
+            } else {
+                self.pending_invite_after_switch = Some((user_id, identifier));
+            }
+        }
+        if let Some(identifier) = self.pending_external_invite.take() {
+            self.open_external_invite(identifier, window, cx);
+        }
         if !saved {
             self.notice = Some(
                 tr("security.your_session_lasts_until_you_close_the_app_the_keyring_is_unavailable")
@@ -867,6 +942,9 @@ impl Workspace {
         self.persist_navigation();
         self.flush_drafts();
         self.account_revision += 1;
+        self.account_remove_confirm = None;
+        self.account_remove_pending = None;
+        self.account_remove_error = None;
         // Voice-room text and its watcher are account-scoped too. A floating
         // chat must never remain visible after switching identities.
         self.close_floating_voice_chat(cx);

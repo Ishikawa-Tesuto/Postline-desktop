@@ -142,7 +142,7 @@ impl Workspace {
                                 current
                                     .and_then(|id| channels.iter().find(|channel| channel.id == id))
                             })
-                            .or_else(|| channels.iter().find(|ch| !ch.is_voice()
+                            .or_else(|| channels.iter().find(|ch| !ch.is_voice() && !ch.is_rules()
                                 && !channels.iter().any(|voice| voice.is_voice()
                                     && voice.linked_text_channel_id.as_deref() == Some(ch.id.as_str()))))
                             .cloned();

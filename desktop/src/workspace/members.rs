@@ -1,14 +1,75 @@
 use crate::locale::tr;
 use crate::ui::controls::Button;
 use gpui::prelude::*;
-use gpui::{div, px, uniform_list, App, Context, IntoElement, SharedString, WeakEntity};
+use gpui::{div, px, uniform_list, App, Context, IntoElement, SharedString, WeakEntity, Window, Point, Pixels};
 use gpui_component::{button::ButtonVariants, Theme};
 
 use super::{render::parse_role_color, Workspace};
 
+/// Anchor a profile outside the member column, independent of whether the
+/// theme places that column on the left or right of the center canvas.
+/// Navigation can live on either side, and both panels are resizable.
+fn member_profile_anchor(
+    viewport_width: f32,
+    navigation_width: f32,
+    member_width: f32,
+    positions: crate::appearance::themes::PanelPositions,
+    clicked_y: Pixels,
+) -> (Point<Pixels>, gpui::Corner, Pixels) {
+    use crate::appearance::themes::Side;
+    let members_left = positions.members == Side::Left;
+    let navigation_on_same_side = positions.members == positions.navigation;
+    let navigation_extent = if navigation_on_same_side {
+        super::panels::RAIL_WIDTH + navigation_width + 7.0
+    } else {
+        0.0
+    };
+    let panel_left = if members_left {
+        navigation_extent
+    } else {
+        viewport_width - navigation_extent - member_width
+    };
+    let gap = 8.0;
+    let anchor_x = if members_left {
+        panel_left + member_width + gap
+    } else {
+        panel_left - gap
+    };
+    let remaining_width = if members_left {
+        viewport_width - anchor_x - gap
+    } else {
+        anchor_x - gap
+    }.max(0.0);
+    (
+        gpui::point(px(anchor_x), clicked_y),
+        if members_left { gpui::Corner::TopLeft } else { gpui::Corner::TopRight },
+        px(remaining_width),
+    )
+}
+
 impl Workspace {
     pub(super) fn has_member_panel(&self) -> bool {
         self.server.is_some() || self.active_group().is_some()
+    }
+
+    pub(super) fn show_member_mini_profile(
+        &mut self,
+        user: String,
+        clicked_y: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::appearance::{Panel, themes::ThemeLibrary};
+        let viewport_width = f32::from(window.viewport_size().width);
+        let positions = ThemeLibrary::layout(cx).positions;
+        let nav = if self.server.is_some() { Panel::Channels } else { Panel::Conversations };
+        let layout = super::panels::PanelLayout::for_window(
+            viewport_width, self.panel_widths(cx), nav, true,
+        );
+        let (point, corner, max_width) = member_profile_anchor(
+            viewport_width, layout.left, layout.right, positions, clicked_y,
+        );
+        self.show_mini_profile_anchored(user, point, corner, Some(max_width), window, cx);
     }
 
     pub(super) fn refresh_server_members(&mut self, cx: &mut Context<Self>) {
@@ -259,12 +320,43 @@ fn member_row(
         .tooltip(name.to_owned())
         .on_click(move |event, window, cx| {
             let _ = view.update(cx, |view, cx| {
-                view.show_mini_profile(
+                view.show_member_mini_profile(
                     id.clone(),
-                    super::controls::menu_position(event),
+                    super::controls::menu_position(event).y,
                     window,
                     cx,
                 )
             });
         })
+}
+
+#[cfg(test)]
+mod member_profile_position_tests {
+    use super::*;
+    use crate::appearance::themes::{PanelPositions, Side};
+
+    #[test]
+    fn right_member_panel_places_profile_to_its_left() {
+        let p = PanelPositions::default();
+        let (anchor, corner, width) = member_profile_anchor(1200., 230., 220., p, px(120.));
+        assert_eq!(corner, gpui::Corner::TopRight);
+        assert_eq!(f32::from(anchor.x), 972.);
+        assert!(f32::from(width) > 300.);
+    }
+
+    #[test]
+    fn left_panel_with_left_navigation_places_profile_to_the_right() {
+        let p = PanelPositions { navigation: Side::Left, members: Side::Left, ..Default::default() };
+        let (anchor, corner, _) = member_profile_anchor(1200., 230., 220., p, px(120.));
+        assert_eq!(corner, gpui::Corner::TopLeft);
+        assert_eq!(f32::from(anchor.x), 525.);
+    }
+
+    #[test]
+    fn right_panel_with_right_navigation_respects_navigation_width() {
+        let p = PanelPositions { navigation: Side::Right, members: Side::Right, ..Default::default() };
+        let (anchor, corner, _) = member_profile_anchor(1200., 230., 220., p, px(120.));
+        assert_eq!(corner, gpui::Corner::TopRight);
+        assert_eq!(f32::from(anchor.x), 675.);
+    }
 }

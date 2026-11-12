@@ -64,14 +64,15 @@ impl Workspace {
             || (channel.is_voice() && (self.voice.channel_id.as_deref() == Some(item.id.as_str())
                 || (self.channel.as_ref().map(|c| c.id.as_str()) == channel.linked_text_channel_id.as_deref())));
         let group = SharedString::from(format!("channel-row-{}", item.id));
-        let manage = self.can_manage_channels();
-        let settings = self.can_change_channel_access();
+        let manage = self.can_manage_channels() && !channel.is_rules();
+        let settings = self.can_change_channel_access() && !channel.is_rules();
         let theme = Theme::global(cx);
         let accent = theme.colors.list_active_border;
         let colors = theme.colors;
         let radius = theme.radius;
         let select = channel.clone();
         let voice_channel = channel.is_voice();
+        let rules_channel = channel.is_rules();
         let participant_channel = channel.id.clone();
         let voice_active = voice_channel && self.voice.channel_id.as_deref() == Some(channel.id.as_str());
         let edit = channel.clone();
@@ -124,6 +125,7 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                    if menu_channel.is_rules() { return; }
                     view.show_layout_menu(
                         item.clone(),
                         Some(menu_channel.clone()),
@@ -162,7 +164,9 @@ impl Workspace {
                             }),
                     )
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        if voice_channel {
+                        if rules_channel {
+                            view.open_rules_channel(window, cx);
+                        } else if voice_channel {
                             view.open_voice_room(select.clone(), window, cx);
                         } else {
                             view.select_channel(select.clone(), window, cx);

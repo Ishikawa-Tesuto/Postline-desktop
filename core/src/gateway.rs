@@ -249,12 +249,13 @@ pub async fn watch_presence(
     session: Session,
     updates: mpsc::Sender<PresenceEvent>,
     mut idle_rx: watch::Receiver<bool>,
+    mut hidden_rx: watch::Receiver<bool>,
 ) {
     loop {
         if updates.is_closed() {
             return;
         }
-        if let Err(_error) = watch_presence_once(&api, &session, &updates, &mut idle_rx).await {
+        if let Err(_error) = watch_presence_once(&api, &session, &updates, &mut idle_rx, &mut hidden_rx).await {
             // A gateway restart or temporary outage must not end the session.
         } else {
             return;
@@ -271,8 +272,16 @@ async fn watch_presence_once(
     session: &Session,
     updates: &mpsc::Sender<PresenceEvent>,
     idle_rx: &mut watch::Receiver<bool>,
+    hidden_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut request = api.gateway.as_str().into_client_request()?;
+    // Set initial visibility during the WebSocket handshake, before READY
+    // publishes presence. This avoids a transient online flash on reconnect.
+    let mut gateway = api.gateway.to_string();
+    if *hidden_rx.borrow() {
+        gateway.push(if gateway.contains('?') { '&' } else { '?' });
+        gateway.push_str("background=1");
+    }
+    let mut request = gateway.as_str().into_client_request()?;
     let mut token =
         format!("Bearer {}", api.access_token(session).await?).parse::<header::HeaderValue>()?;
     token.set_sensitive(true);
@@ -309,10 +318,11 @@ async fn watch_presence_once(
         return Ok(());
     }
     let initial_idle = *idle_rx.borrow();
+    let initial_hidden = *hidden_rx.borrow();
     socket
         .send(Frame::Text(
             json!({
-                "op": "PRESENCE_ACTIVITY", "d": { "idle": initial_idle },
+                "op": "PRESENCE_ACTIVITY", "d": { "idle": initial_idle, "hidden": initial_hidden },
             })
             .to_string()
             .into(),
@@ -329,8 +339,17 @@ async fn watch_presence_once(
             change = idle_rx.changed() => {
                 if change.is_err() { return Ok(()); }
                 let now_idle = *idle_rx.borrow();
+                let now_hidden = *hidden_rx.borrow();
                 socket.send(Frame::Text(json!({
-                    "op": "PRESENCE_ACTIVITY", "d": { "idle": now_idle },
+                    "op": "PRESENCE_ACTIVITY", "d": { "idle": now_idle, "hidden": now_hidden },
+                }).to_string().into())).await?;
+            }
+            change = hidden_rx.changed() => {
+                if change.is_err() { return Ok(()); }
+                let now_idle = *idle_rx.borrow();
+                let now_hidden = *hidden_rx.borrow();
+                socket.send(Frame::Text(json!({
+                    "op": "PRESENCE_ACTIVITY", "d": { "idle": now_idle, "hidden": now_hidden },
                 }).to_string().into())).await?;
             }
             _ = &mut watchdog => return Err(anyhow!(tr("errors.connection.presence_unresponsive"))),

@@ -10,7 +10,7 @@ use gpui::{
     actions, div, img, prelude::*, px, AnyElement, App, Context, EntityId, FocusHandle, KeyBinding,
     Window,
 };
-use gpui_component::{button::ButtonVariants, Selectable, Theme};
+use gpui_component::{button::ButtonVariants, Disableable, Selectable, Theme};
 
 const CONTEXT: &str = "PostlineAccountPopup";
 actions!(account_popup, [DismissAccountPopup]);
@@ -352,10 +352,14 @@ impl Workspace {
                     .flex_shrink_0()
                     .bg(colors.list_active)
                     .children(banner.into_iter().map(|image| {
+                        // A previous GIF can leave a cached frame index > 0.
+                        // Bind GPUI's image element state to the actual image,
+                        // so replacing the GIF with a one-frame PNG never reuses it.
+                        let image_id = image.id.0;
                         img(image)
                             .size_full()
                             .object_fit(gpui::ObjectFit::Cover)
-                            .id("account-popup-banner-image")
+                            .id(gpui::SharedString::from(format!("account-popup-banner-{image_id}")))
                     })),
             )
             .child(
@@ -383,11 +387,12 @@ impl Workspace {
                                     .border_color(style.background)
                                     .bg(colors.list_active)
                                     .child(if let Some(image) = avatar {
+                                        let image_id = image.id.0;
                                         img(image)
                                             .size_full()
                                             .rounded(portrait_radius)
                                             .object_fit(gpui::ObjectFit::Cover)
-                                            .id("account-popup-avatar-image")
+                                            .id(gpui::SharedString::from(format!("account-popup-avatar-{image_id}")))
                                             .into_any_element()
                                     } else {
                                         div()
@@ -717,8 +722,8 @@ impl Workspace {
             )
     }
 
-    /// Saved identities only. Authentication still lives in the OS keyring;
-    /// the account registry contains no credentials.
+    /// Local saved identities. Removal affects only inactive accounts and
+    /// requires an inline confirmation before touching the OS keyring.
     pub(super) fn manage_accounts_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let active = self.session.as_ref().map(|session| session.user.id.as_str());
@@ -734,37 +739,102 @@ impl Workspace {
             .children(self.saved_accounts.iter().map(|entry| {
                 let id = entry.user_id.clone();
                 let selected = active == Some(entry.user_id.as_str());
+                let pending = self.account_remove_pending.is_some();
+                let removing = self.account_remove_pending.as_deref() == Some(entry.user_id.as_str());
+                let confirming = self.account_remove_confirm.as_deref() == Some(entry.user_id.as_str());
                 let tag = entry.tag();
                 div()
                     .w_full()
                     .flex()
-                    .items_center()
-                    .gap_3()
+                    .flex_col()
+                    .gap_2()
                     .p_3()
                     .border_1()
                     .border_color(colors.border)
                     .child(
-                        div().flex_1().min_w(px(0.)).flex().flex_col().gap_1()
-                            .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(tag))
-                            .child(div().text_xs().text_color(colors.muted_foreground)
-                                .child(entry.display_name.clone())),
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div().flex_1().min_w(px(0.)).flex().flex_col().gap_1()
+                                    .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(tag))
+                                    .child(div().text_xs().text_color(colors.muted_foreground)
+                                        .child(entry.display_name.clone())),
+                            )
+                            .when(selected, |row| row.child(div().text_xs().child(tr("accounts.current"))))
+                            .when(!selected, |row| {
+                                let switch_id = id.clone();
+                                let remove_id = id.clone();
+                                row.child(
+                                    div().flex().items_center().gap_1()
+                                        .child(
+                                            Button::new(gpui::SharedString::from(format!("manage-switch-{id}")))
+                                                .ghost()
+                                                .disabled(pending)
+                                                .label(tr("accounts.switch"))
+                                                .on_click(cx.listener(move |view, _, window, cx| {
+                                                    view.switch_account(&switch_id, window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(gpui::SharedString::from(format!("manage-remove-{id}")))
+                                                .ghost()
+                                                .disabled(pending)
+                                                .label(tr("accounts.remove"))
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.account_remove_confirm = Some(remove_id.clone());
+                                                    view.account_remove_error = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                            }),
                     )
-                    .when(selected, |row| row.child(div().text_xs().child(tr("accounts.current"))))
-                    .when(!selected, |row| {
-                        row.child(
-                            Button::new(gpui::SharedString::from(format!("manage-switch-{id}")))
-                                .ghost()
-                                .label(tr("accounts.switch"))
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.switch_account(&id, window, cx);
-                                })),
+                    .when(confirming && !selected, |block| {
+                        let confirm_id = id.clone();
+                        block.child(
+                            div().flex().flex_col().gap_2()
+                                .child(div().text_sm().text_color(colors.muted_foreground)
+                                    .child(tr("accounts.remove_confirm")))
+                                .child(
+                                    div().flex().items_center().gap_2()
+                                        .child(
+                                            Button::new(gpui::SharedString::from(format!("remove-cancel-{id}")))
+                                                .ghost()
+                                                .disabled(pending)
+                                                .label(tr("common.cancel"))
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.account_remove_confirm = None;
+                                                    view.account_remove_error = None;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(gpui::SharedString::from(format!("remove-confirm-{id}")))
+                                                .disabled(pending)
+                                                .label(if removing {
+                                                    tr("accounts.removing")
+                                                } else {
+                                                    tr("accounts.remove")
+                                                })
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.remove_saved_account(&confirm_id, cx);
+                                                })),
+                                        ),
+                                ),
                         )
                     })
             }))
+            .when_some(self.account_remove_error.clone(), |body, error| {
+                body.child(div().text_sm().text_color(colors.danger).child(error))
+            })
             .child(div().h(px(1.)).w_full().bg(colors.border))
             .child(
                 Button::new("manage-add-account")
                     .ghost()
+                    .disabled(self.account_remove_pending.is_some())
                     .justify_start()
                     .label(tr("accounts.add"))
                     .on_click(cx.listener(|view, _, window, cx| view.add_account(window, cx))),
