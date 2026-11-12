@@ -1,3 +1,4 @@
+
 name: Windows portable alpha
 
 on:
@@ -9,35 +10,98 @@ permissions:
 jobs:
   windows-x64:
     name: Windows x64 / MSVC
-    runs-on: windows-latest
-    timeout-minutes: 90
+    runs-on: windows-2022
+    timeout-minutes: 120
+
     env:
       CARGO_TERM_COLOR: always
+
+      # Override .cargo/config.toml settings.
+      # Use MSVC for native C/C++ dependencies.
+      CC: cl
+      CXX: cl
+
     steps:
-      - name: Check out Postline client
+      - name: Check out Postline desktop
         uses: actions/checkout@v4
 
-      - name: Set up stable Rust for Windows MSVC
+      - name: Initialize MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Install stable Rust (MSVC)
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Cache Cargo build artifacts
+      - name: Verify native toolchain
+        shell: pwsh
+        run: |
+          where.exe cl
+          if ($LASTEXITCODE -ne 0) {
+            throw 'MSVC cl.exe was not found'
+          }
+          Write-Host "CC=$env:CC"
+          Write-Host "CXX=$env:CXX"
+          rustc -vV
+          cargo -V
+
+      - name: Locate Windows SDK shader compiler
+        shell: pwsh
+        run: |
+          $sdkBin = Join-Path (
+            [Environment]::GetFolderPath('ProgramFilesX86')
+          ) 'Windows Kits\10\bin'
+
+          if (-not (Test-Path -LiteralPath $sdkBin)) {
+            throw "Windows SDK not found: $sdkBin"
+          }
+
+          $fxc = $null
+
+          $versions = Get-ChildItem -LiteralPath $sdkBin -Directory |
+            Sort-Object Name -Descending
+
+          foreach ($version in $versions) {
+            $candidate = Join-Path $version.FullName 'x64\fxc.exe'
+
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+              $fxc = (Resolve-Path -LiteralPath $candidate).Path
+              break
+            }
+          }
+
+          if (-not $fxc) {
+            throw 'fxc.exe not found in Windows SDK'
+          }
+
+          Write-Host "GPUI shader compiler: $fxc"
+          "GPUI_FXC_PATH=$fxc" >> $env:GITHUB_ENV
+
+      - name: Cache Rust dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Check Windows code
+      - name: Validate translations
         shell: pwsh
-        run: cargo check --workspace --locked --target x86_64-pc-windows-msvc
+        run: python tools/check_i18n.py
+
+      - name: Check Windows workspace
+        shell: pwsh
+        run: |
+          cargo check --workspace --locked --target x86_64-pc-windows-msvc
 
       - name: Run core tests on Windows
         shell: pwsh
-        run: cargo test --locked -p postline-core --target x86_64-pc-windows-msvc
+        run: |
+          cargo test --locked -p postline-core --target x86_64-pc-windows-msvc
 
       - name: Build and package portable client
         shell: pwsh
-        run: ./tools/package-windows.ps1 -Version "0.1.0-alpha.${{ github.run_number }}"
+        run: |
+          ./tools/package-windows.ps1 -Version "0.1.0-alpha.${{ github.run_number }}"
 
-      - name: Upload portable ZIP and checksum
+      - name: Upload portable ZIP and SHA-256
         uses: actions/upload-artifact@v4
         with:
           name: Postline-Windows-x64-${{ github.run_number }}
