@@ -49,6 +49,13 @@ fn member_profile_anchor(
 
 impl Workspace {
     pub(super) fn has_member_panel(&self) -> bool {
+        // Voice Stage already represents everyone in the active voice room.
+        // Hide the generic server-member column *only while viewing the stage*;
+        // keep the user's member-panel preference for regular text channels.
+        if self.channel.as_ref().is_some_and(|channel|
+            self.voice_room_for_chat(&channel.id).is_some()) {
+            return false;
+        }
         self.server.is_some() || self.active_group().is_some()
     }
 

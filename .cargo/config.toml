@@ -1,3 +1,10 @@
 [env]
 CXX = "clang++"
 CC = "clang"
+
+# LiveKit/libwebrtc static CRT on Windows MSVC.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

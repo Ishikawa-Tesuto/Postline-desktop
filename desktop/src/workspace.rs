@@ -31,9 +31,6 @@ mod selection;
 mod server_settings;
 mod smooth_scroll;
 mod theme_workshop;
-// During the text-only alpha, compile the lightweight voice implementation.
-// The original workspace/voice.rs is retained for re-enabling LiveKit later.
-#[path = "workspace/voice_paused.rs"]
 mod voice;
 mod voice_chat;
 

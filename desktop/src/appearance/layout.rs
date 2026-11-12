@@ -4,8 +4,24 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, io::Write, path::PathBuf};
 
 pub(crate) const MARGIN: f32 = 12.0;
-pub(crate) const ACCOUNT_WIDTH: f32 = 232.0;
+pub(crate) const ACCOUNT_WIDTH: f32 = 320.0;
 pub(crate) const ACCOUNT_HEIGHT: f32 = 70.0;
+/// Dimensions of the combined voice + account dock. The connected dock
+/// retains one outer frame and the account row stays aligned to its bottom.
+pub(crate) const VOICE_DOCK_WIDTH: f32 = ACCOUNT_WIDTH;
+pub(crate) const VOICE_DOCK_SECTION_HEIGHT: f32 = 112.0;
+pub(crate) const VOICE_DOCK_DIVIDER_HEIGHT: f32 = 1.0;
+
+pub(crate) fn account_dock_dimensions(voice_active: bool, viewport_width: f32) -> (f32, f32) {
+    // Keep the outer frame and the account row the same width with or without voice.
+    let width = VOICE_DOCK_WIDTH;
+    let height = if voice_active {
+        VOICE_DOCK_SECTION_HEIGHT + VOICE_DOCK_DIVIDER_HEIGHT + ACCOUNT_HEIGHT
+    } else {
+        ACCOUNT_HEIGHT
+    };
+    (width.min((viewport_width - MARGIN * 2.0).max(0.0)), height)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub(crate) enum WidgetId {
@@ -174,6 +190,44 @@ mod tests {
         let p = Placement::from_pixels(380., 400., (1000., 700.), size);
         let (x, y) = p.resolve((1600., 900.), size);
         assert!(x > 380. && y > 400.);
+    }
+
+    #[test]
+    fn unified_dock_anchors_as_one_widget() {
+        let viewport = (1200.0, 750.0);
+        let connected = account_dock_dimensions(true, viewport.0);
+        let normal = account_dock_dimensions(false, viewport.0);
+        assert_eq!(VOICE_DOCK_WIDTH, 320.0, "dock width is compact in every phase");
+        assert_eq!(connected.0, VOICE_DOCK_WIDTH);
+        assert_eq!(normal.0, connected.0, "voice join must not resize the dock");
+        assert_eq!(WidgetId::AccountPanel.dimensions().0, connected.0);
+        assert_eq!(connected.1, ACCOUNT_HEIGHT + VOICE_DOCK_SECTION_HEIGHT + VOICE_DOCK_DIVIDER_HEIGHT);
+        let (joined_x, joined_y) = Placement::default().resolve(viewport, connected);
+        let (normal_x, normal_y) = Placement::default().resolve(viewport, normal);
+        assert_eq!(joined_x, normal_x);
+        assert_eq!(joined_y + connected.1, normal_y + normal.1);
+        assert_eq!(joined_y, 750.0 - 12.0 - connected.1);
+    }
+
+    #[test]
+    fn dock_width_stays_constant_when_voice_toggles_in_narrow_windows() {
+        for width in [260.0, 400.0, 1200.0] {
+            let connected = account_dock_dimensions(true, width);
+            let disconnected = account_dock_dimensions(false, width);
+            assert_eq!(connected.0, disconnected.0);
+            assert!(connected.0 <= width);
+        }
+    }
+
+    #[test]
+    fn unified_dock_respects_right_edge_for_corner_placement() {
+        let viewport = (900.0, 600.0);
+        let dims = account_dock_dimensions(true, viewport.0);
+        let position = Placement::Corner {
+            anchor: Corner::BottomRight, offset_x: MARGIN, offset_y: MARGIN,
+        }.resolve(viewport, dims);
+        assert_eq!(position.0 + dims.0, viewport.0 - MARGIN);
+        assert_eq!(position.1 + dims.1, viewport.1 - MARGIN);
     }
 
     #[test]

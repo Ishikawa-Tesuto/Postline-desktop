@@ -17,7 +17,7 @@ use gpui_component::{
     tooltip::Tooltip,
     Disableable, Theme,
 };
-use postline_core::Message;
+use postline_core::{Channel, Message};
 
 use super::{
     modals::ModalContent,
@@ -25,7 +25,7 @@ use super::{
     selection::{self, CopyChatSelection},
     Workspace,
 };
-use crate::{appearance::AppearancePreferences, server_icons::HISTORY};
+use crate::{appearance::AppearancePreferences, server_icons::{action_icon, HISTORY, MIC, MIC_OFF, HEADPHONES, HEADPHONES_OFF, CHAT, CALL_END}};
 
 const COMPOSER_CONTEXT: &str = "PostlineComposer";
 const GROUP_INTERVAL_MS: u64 = 5 * 60 * 1000;
@@ -229,32 +229,16 @@ impl Workspace {
                     }),
             );
 
+        // The linked text channel shares the normal chat pipeline, but its
+        // primary workspace is the Voice Stage. Its text remains available
+        // through the chat popout until shared dock/pane rendering is wired.
+        if let Some(room) = voice_room {
+            return area.child(header)
+                .children(self.notice.iter().cloned().map(|text| notice(text, colors.danger)))
+                .child(self.voice_stage(room, cx));
+        }
+
         area.child(header)
-            .when(voice_room.is_some(), |area| {
-                let participants = voice_room.and_then(|room| {
-                    (self.voice.channel_id.as_deref() == Some(room.id.as_str()))
-                        .then_some(self.voice.people.as_slice())
-                }).unwrap_or(&[]);
-                let unavailable = voice_room.is_some_and(|room| {
-                    self.voice.unavailable_channel_id.as_deref() == Some(room.id.as_str())
-                });
-                area.child(div().flex().flex_wrap().items_center().gap_2()
-                    .px_3().py_2().border_b_1().border_color(colors.border)
-                    .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(tr("voice.participants")))
-                    .children(participants.iter().map(|person| {
-                        div().px_2().py_1().rounded(Theme::global(cx).radius)
-                            .bg(colors.list_active).text_xs().child(person.name.clone())
-                    }))
-                    .when(unavailable, |bar| {
-                        bar.child(div().text_sm().text_color(colors.muted_foreground)
-                            .child(tr("voice.temporarily_unavailable")))
-                    })
-                    .when(!unavailable && participants.is_empty(), |bar| {
-                        bar.child(div().text_xs().text_color(colors.muted_foreground)
-                            .child(tr("voice.connecting")))
-                    }))
-            })
             .when(self.live && self.timeline.items().is_empty(), |area| {
                 area.child(
                     div()
@@ -288,6 +272,121 @@ impl Workspace {
             )
             .child(self.outgoing_panel(cx))
             .child(self.composer(cx))
+    }
+
+    /// Voice Stage is independent of the linked text channel's message list.
+    /// It uses existing user avatars and theme geometry. LiveKit currently
+    /// supplies identity and live speaking events for connected participants.
+    /// Remote mute/deafen still need explicit authoritative state.
+    fn voice_stage(&self, room: &Channel, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::global(cx);
+        let colors = theme.colors;
+        let active_room = self.voice.channel_id.as_deref() == Some(room.id.as_str());
+        let connected = active_room && self.voice.phase == super::voice::Phase::Connected;
+        let connecting = active_room && self.voice.phase == super::voice::Phase::Connecting;
+        let unavailable = self.voice.unavailable_channel_id.as_deref() == Some(room.id.as_str());
+        let people = if connected { self.voice.people.as_slice() } else { &[] };
+        let mic_icon = if self.voice.microphone_muted { MIC_OFF } else { MIC };
+        let sound_icon = if self.voice.deafened { HEADPHONES_OFF } else { HEADPHONES };
+        let chat_room = room.clone();
+        let join_room = room.clone();
+        let has_chat = room.linked_text_channel_id.as_ref().is_some_and(|id| !id.is_empty());
+
+        div().id("voice-stage").flex_1().min_h(px(0.0)).min_w(px(0.0))
+            .flex().flex_col()
+            .child(
+                div().id("voice-stage-grid").flex_1().min_h(px(0.0))
+                    .overflow_y_scrollbar().p_4()
+                    .child(
+                        div().w_full().flex().flex_wrap().justify_center().items_start().gap_3()
+                            .children(people.iter().map(|person| {
+                                let portrait = self.author_avatar_source(&person.id, None);
+                                let is_self = self.session.as_ref()
+                                    .is_some_and(|session| session.user.id == person.id);
+                                div().id(gpui::SharedString::from(format!("voice-stage-person-{}", person.id)))
+                                    .w(px(235.0)).min_w(px(170.0)).max_w(px(420.0))
+                                    .flex_grow().h(px(205.0))
+                                    .flex().flex_col().items_center().justify_center().gap_3()
+                                    .rounded(theme.radius).overflow_hidden()
+                                    .bg(if person.speaking { colors.list_active } else { colors.sidebar })
+                                    // Keep border width constant to avoid layout jumps while speaking.
+                                    .border_2().border_color(if person.speaking { colors.ring } else { colors.border })
+                                    .child(div()
+                                        .rounded(super::people::portrait_radius(px(78.0), cx))
+                                        .border_2().border_color(if person.speaking {
+                                            colors.ring
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .child(self.person_avatar(
+                                            &person.name, portrait, px(78.0), cx.weak_entity(),
+                                        )))
+                                    .child(div().max_w_full().px_3().flex().items_center().gap_2()
+                                        .child(div().min_w(px(0.0)).truncate().text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(person.name.clone()))
+                                        .when(person.speaking, |row| {
+                                            row.child(div().flex_shrink_0().text_color(colors.primary)
+                                                .child(action_icon(crate::server_icons::VOICE).size(px(16.0))))
+                                        })
+                                        .when(is_self && self.voice.microphone_muted, |row| {
+                                            row.child(div().flex_shrink_0()
+                                                .child(action_icon(MIC_OFF).size(px(15.0))))
+                                        })
+                                        .when(is_self && self.voice.deafened, |row| {
+                                            row.child(div().flex_shrink_0()
+                                                .child(action_icon(HEADPHONES_OFF).size(px(15.0))))
+                                        }))
+                            }))
+                            .when(people.is_empty(), |grid| {
+                                grid.child(div().w_full().py_8().text_center().text_sm()
+                                    .text_color(colors.muted_foreground)
+                                    .child(if unavailable {
+                                        tr("voice.temporarily_unavailable")
+                                    } else if connecting {
+                                        tr("voice.connecting")
+                                    } else {
+                                        tr("voice.stage_empty")
+                                    }))
+                            })
+                    )
+            )
+            .child(div().id("voice-stage-controls").flex_shrink_0()
+                .border_t_1().border_color(colors.border)
+                .py_3().px_4()
+                .flex().flex_wrap().items_center().justify_center().gap_2()
+                .when(!connected && !connecting && !unavailable, |bar| {
+                    bar.child(Button::new("voice-stage-connect").primary()
+                        .label(tr("voice.join_channel"))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.join_voice_channel(join_room.clone(), window, cx);
+                        })))
+                })
+                .when(connected || connecting, |bar| {
+                    bar.child(Button::new("voice-stage-microphone").compact().ghost()
+                        .disabled(!connected)
+                        .tooltip(if self.voice.microphone_muted { tr("voice.microphone_off") } else { tr("voice.microphone_on") })
+                        .child(action_icon(mic_icon).size(px(20.0)))
+                        .on_click(cx.listener(|view, _, _, cx| view.toggle_voice_microphone(cx))))
+                    .child(Button::new("voice-stage-deafen").compact().ghost()
+                        .disabled(!connected)
+                        .tooltip(if self.voice.deafened { tr("voice.sound_off") } else { tr("voice.sound_on") })
+                        .child(action_icon(sound_icon).size(px(20.0)))
+                        .on_click(cx.listener(|view, _, _, cx| view.toggle_voice_deafen(cx))))
+                })
+                .child(Button::new("voice-stage-chat").compact().ghost()
+                    .disabled(!has_chat)
+                    .tooltip(tr("voice.chat_toggle"))
+                    .child(action_icon(CHAT).size(px(20.0)))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.toggle_floating_voice_chat(chat_room.clone(), window, cx);
+                    })))
+                .when(connected || connecting, |bar| {
+                    bar.child(Button::new("voice-stage-disconnect").compact().ghost()
+                        .tooltip(tr("voice.disconnect"))
+                        .child(action_icon(CALL_END).size(px(20.0)))
+                        .on_click(cx.listener(|view, _, _, cx| view.leave_voice(cx))))
+                }))
     }
 
     /// Show unacknowledged messages above the composer. The outbox is sized

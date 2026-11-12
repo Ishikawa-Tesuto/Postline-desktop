@@ -42,9 +42,6 @@ impl Render for Workspace {
             .when(self.session.is_some(), |root| {
                 root.child(self.floating_account_panel(window, cx))
             })
-            .when(self.voice.phase != super::voice::Phase::Disconnected && !self.layout_editor.editing(), |root| {
-                root.child(self.floating_voice_controls(cx))
-            })
             .when(self.voice_chat.open && !self.layout_editor.editing(), |root| {
                 root.child(self.floating_voice_chat(window, cx))
             })
@@ -676,20 +673,47 @@ impl Workspace {
 
     fn floating_account_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let widget = crate::appearance::layout::WidgetId::AccountPanel;
-        let (x, y) = self.layout_editor.position(widget, window);
+        let voice_active = self.voice.phase != super::voice::Phase::Disconnected;
+        let (x, y) = self.account_dock_position(window);
+        let (width, _) = self.account_dock_size(window);
         let colors = Theme::global(cx).colors;
+        let radius = Theme::global(cx).radius;
+
+        // One placement, one width, one frame. Voice and account are not
+        // independent absolute overlays: they move together in Layout Editor.
         div()
             .absolute()
             .left(px(x))
             .top(px(y))
-            .w(px(crate::appearance::layout::ACCOUNT_WIDTH.min(
-                (f32::from(window.viewport_size().width) - crate::appearance::layout::MARGIN * 2.).max(0.),
-            )))
+            .w(px(width))
             .child(
                 div()
                     .relative()
                     .w_full()
-                    .child(self.account_panel(cx))
+                    .child(
+                        div()
+                            .id("unified-voice-account-dock")
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .rounded(radius)
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.background)
+                            .shadow_lg()
+                            .overflow_hidden()
+                            .occlude()
+                            // Voice is an optional upper section, not a different-sized frame.
+                            .when(voice_active, |dock| {
+                                dock.child(self.voice_dock_section(cx))
+                                    .child(div()
+                                        .w_full()
+                                        .h(px(crate::appearance::layout::VOICE_DOCK_DIVIDER_HEIGHT))
+                                        .flex_shrink_0()
+                                        .bg(colors.border))
+                            })
+                            .child(self.account_panel(cx, true))
+                    )
                     .when(self.layout_editor.editing(), |panel| {
                         panel.child(
                             div()
@@ -698,7 +722,7 @@ impl Workspace {
                                 .inset_0()
                                 .occlude()
                                 .cursor_grab()
-                                .rounded(Theme::global(cx).radius)
+                                .rounded(radius)
                                 .border_2()
                                 .border_color(colors.ring)
                                 .flex()
@@ -708,7 +732,7 @@ impl Workspace {
                                     div()
                                         .px_2()
                                         .py_1()
-                                        .rounded(Theme::global(cx).radius)
+                                        .rounded(radius)
                                         .bg(colors.sidebar)
                                         .text_sm()
                                         .child(crate::locale::tr("layout.drag_hint")),
@@ -724,7 +748,7 @@ impl Workspace {
             )
     }
 
-    fn account_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn account_panel(&self, cx: &mut Context<Self>, unified: bool) -> impl IntoElement {
         let user = &self
             .session
             .as_ref()
@@ -773,8 +797,7 @@ impl Workspace {
                 .p_1()
                 .rounded(radius)
                 .bg(colors.background)
-                .border_1()
-                .border_color(colors.border)
+                .when(!unified, |panel| panel.border_1().border_color(colors.border))
                 .child(
                     div()
                         .relative()

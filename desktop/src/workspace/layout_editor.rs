@@ -40,9 +40,9 @@ impl LayoutEditor {
         self.draft.as_ref().unwrap_or(&self.saved).position(widget)
     }
 
-    pub(super) fn position(&self, widget: WidgetId, window: &Window) -> (f32, f32) {
+    pub(super) fn position_with_size(&self, widget: WidgetId, window: &Window, size: (f32, f32)) -> (f32, f32) {
         let viewport = window.viewport_size();
-        self.placement(widget).resolve((viewport.width.into(), viewport.height.into()), widget.dimensions())
+        self.placement(widget).resolve((viewport.width.into(), viewport.height.into()), size)
     }
 
     pub(super) fn account_is_default(&self) -> bool {
@@ -51,6 +51,22 @@ impl LayoutEditor {
 }
 
 impl Workspace {
+    /// Voice and account use one placement, so the layout editor must clamp and
+    /// snap the complete dock rather than the old 232px account-only panel.
+    pub(super) fn account_dock_size(&self, window: &Window) -> (f32, f32) {
+        let viewport_width = f32::from(window.viewport_size().width);
+        crate::appearance::layout::account_dock_dimensions(
+            self.voice.phase != super::voice::Phase::Disconnected,
+            viewport_width,
+        )
+    }
+
+    pub(super) fn account_dock_position(&self, window: &Window) -> (f32, f32) {
+        self.layout_editor.position_with_size(
+            WidgetId::AccountPanel, window, self.account_dock_size(window),
+        )
+    }
+
     pub(super) fn start_layout_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.layout_editor.editing() || self.session.is_none()
             || !matches!(self.modal.as_ref().map(|modal| &modal.content), Some(ModalContent::ThemeWorkshop))
@@ -114,7 +130,7 @@ impl Workspace {
     ) {
         if !self.layout_editor.editing() { return; }
         let pointer = (event.position.x.into(), event.position.y.into());
-        let origin = self.layout_editor.position(widget, window);
+        let origin = self.account_dock_position(window);
         self.layout_editor.drag = Some(WidgetDrag { widget, pointer, origin });
         window.prevent_default();
         cx.stop_propagation();
@@ -128,11 +144,12 @@ impl Workspace {
         let viewport = window.viewport_size();
         let viewport = (f32::from(viewport.width), f32::from(viewport.height));
         let widget = drag.widget;
-        let mut placement = Placement::from_pixels(position.0, position.1, viewport, widget.dimensions());
+        let dimensions = self.account_dock_size(window);
+        let mut placement = Placement::from_pixels(position.0, position.1, viewport, dimensions);
         // Snap to a corner within 12 logical pixels. Keep free coordinates for
         // all other placements (including the middle of the screen).
-        let clamped = placement.resolve(viewport, widget.dimensions());
-        let (w, h) = widget.dimensions();
+        let clamped = placement.resolve(viewport, dimensions);
+        let (w, h) = dimensions;
         let anchors = [
             (crate::appearance::layout::Corner::TopLeft, MARGIN, MARGIN),
             (crate::appearance::layout::Corner::TopRight, viewport.0 - w - MARGIN, MARGIN),

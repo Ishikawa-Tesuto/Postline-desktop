@@ -897,6 +897,7 @@
     "voice.connected": "Voice connected",
     "voice.connecting": "Connecting to voice…",
     "voice.disconnect": "Disconnect",
+    "voice.join_channel": "Join voice",
     "voice.microphone_error": "Microphone: {error}",
     "voice.microphone_off": "Unmute mic",
     "voice.microphone_on": "Mute mic",
@@ -906,6 +907,7 @@
     "voice.signaling_misroute": "Voice server is misconfigured: LiveKit requests are reaching the Postline API. Check LIVEKIT_PUBLIC_URL and the /rtc route in Caddy.",
     "voice.sound_off": "Undeafen",
     "voice.sound_on": "Deafen",
+    "voice.stage_empty": "Join to see participants",
     "voice.temporarily_unavailable": "Voice is temporarily unavailable",
     "voice.voice_panel": "Voice call"
   },

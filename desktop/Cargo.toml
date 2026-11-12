@@ -12,6 +12,8 @@ gpui = "=0.2.2"
 gpui-component = "=0.5.1"
 markdown = "=1.0.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+# Native WebRTC voice (Room, PlatformAudio, microphone and speaker devices).
+livekit = { version = "=0.10.1", features = ["rustls-tls-native-roots"] }
 postline-core = { path = "../core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

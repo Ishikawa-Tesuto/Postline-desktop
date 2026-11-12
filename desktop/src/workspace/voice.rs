@@ -1,6 +1,6 @@
 //! Native LiveKit voice. Connection state and media are kept off the GPUI UI thread.
 //! A generation number discards late events from a room that has already been left.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::{Duration, Instant}};
 
 use gpui::{div, px, prelude::*, Context, IntoElement, Window};
 use gpui_component::button::ButtonVariants;
@@ -10,7 +10,7 @@ use livekit::options::TrackPublishOptions;
 use postline_core::Channel;
 use tokio::sync::mpsc;
 
-use crate::ui::controls::Button;
+use crate::{server_icons::{action_icon, VOICE, MIC, MIC_OFF, HEADPHONES, HEADPHONES_OFF, CHAT, CALL_END}, ui::controls::Button};
 use crate::locale::tr;
 use super::Workspace;
 
@@ -25,6 +25,8 @@ pub(super) enum Phase {
 pub(super) struct Person {
     pub id: String,
     pub name: String,
+    /// Updated by LiveKit's ActiveSpeakersChanged, not inferred from mute state.
+    pub speaking: bool,
 }
 
 #[derive(Debug)]
@@ -38,6 +40,7 @@ pub(super) enum Command {
 enum Event {
     Connected(Vec<Person>),
     People(Vec<Person>),
+    Speakers(Vec<String>),
     Microphone(bool),
     Deafened(bool),
     Failed(String),
@@ -53,6 +56,7 @@ pub(super) struct Voice {
     pub people: Vec<Person>,
     pub microphone_muted: bool,
     pub deafened: bool,
+    pub connected_at: Option<Instant>,
     // Only used to show a persistent informational banner in the voice room.
     // This is not an active voice connection and must not create a call overlay.
     pub unavailable_channel_id: Option<String>,
@@ -70,6 +74,7 @@ impl Default for Voice {
             people: Vec::new(),
             microphone_muted: true, // Avoid broadcasting unexpectedly on join.
             deafened: false,
+            connected_at: None,
             unavailable_channel_id: None,
             generation: 0,
             commands: None,
@@ -78,6 +83,24 @@ impl Default for Voice {
 }
 
 impl Voice {
+    /// Preserve speaking state when LiveKit sends a name/roster update.
+    fn update_people(&mut self, mut people: Vec<Person>) {
+        for person in &mut people {
+            person.speaking = self.people.iter().any(|previous|
+                previous.id == person.id && previous.speaking);
+        }
+        self.people = people;
+    }
+
+    /// ActiveSpeakersChanged always supplies the complete set of speakers.
+    /// A muted local microphone must never be shown as actively transmitting.
+    fn update_speakers(&mut self, speakers: &[String], own_id: Option<&str>) {
+        for person in &mut self.people {
+            person.speaking = speakers.iter().any(|id| id == &person.id)
+                && !(self.microphone_muted && own_id == Some(person.id.as_str()));
+        }
+    }
+
     pub fn leave(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         if let Some(commands) = self.commands.take() {
@@ -90,6 +113,7 @@ impl Voice {
         self.people.clear();
         self.microphone_muted = true;
         self.deafened = false;
+        self.connected_at = None;
         self.unavailable_channel_id = None;
     }
 }
@@ -102,6 +126,7 @@ fn list_people(room: &Room) -> Vec<Person> {
     people.insert(local_id.clone(), Person {
         id: local_id.clone(),
         name: if local_name.is_empty() { local_id } else { local_name },
+        speaking: false,
     });
     for (_, participant) in room.remote_participants() {
         let identity = participant.identity().to_string();
@@ -109,6 +134,7 @@ fn list_people(room: &Room) -> Vec<Person> {
         people.insert(identity.clone(), Person {
             id: identity.clone(),
             name: if label.is_empty() { identity } else { label },
+            speaking: false,
         });
     }
     people.into_values().collect()
@@ -230,6 +256,10 @@ async fn run_room(
                 }
             },
             event = room_events.recv() => match event {
+                Some(RoomEvent::ActiveSpeakersChanged { speakers }) => {
+                    let ids = speakers.iter().map(|person| person.identity().to_string()).collect();
+                    let _ = events.send(Event::Speakers(ids));
+                }
                 Some(RoomEvent::ParticipantConnected(_))
                 | Some(RoomEvent::ParticipantDisconnected(_))
                 | Some(RoomEvent::ParticipantNameChanged { .. })
@@ -248,6 +278,17 @@ async fn run_room(
     let _ = room.close().await;
     drop(audio);
     let _ = events.send(Event::Disconnected);
+}
+
+fn format_elapsed(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    let minutes = seconds / 60;
+    let remainder = seconds % 60;
+    if minutes < 60 {
+        format!("{minutes:02}:{remainder:02}")
+    } else {
+        format!("{:02}:{:02}:{remainder:02}", minutes / 60, minutes % 60)
+    }
 }
 
 impl Workspace {
@@ -285,9 +326,23 @@ impl Workspace {
                         Event::Connected(people) => {
                             view.voice.phase = Phase::Connected;
                             view.voice.people = people;
+                            view.voice.connected_at = Some(Instant::now());
                         }
-                        Event::People(people) => view.voice.people = people,
-                        Event::Microphone(value) => view.voice.microphone_muted = value,
+                        Event::People(people) => view.voice.update_people(people),
+                        Event::Speakers(speakers) => {
+                            let own_id = view.session.as_ref().map(|session| session.user.id.as_str());
+                            view.voice.update_speakers(&speakers, own_id);
+                        }
+                        Event::Microphone(value) => {
+                            view.voice.microphone_muted = value;
+                            if value {
+                                if let Some(own_id) = view.session.as_ref().map(|s| s.user.id.as_str()) {
+                                    if let Some(person) = view.voice.people.iter_mut().find(|p| p.id == own_id) {
+                                        person.speaking = false;
+                                    }
+                                }
+                            }
+                        }
                         Event::Deafened(value) => view.voice.deafened = value,
                         Event::Unavailable => {
                             let channel_id = view.voice.channel_id.clone();
@@ -310,6 +365,26 @@ impl Workspace {
                     cx.notify();
                 });
                 if done { break; }
+            }
+        }).detach();
+        // Keep the elapsed-time label current while this specific connection lives.
+        // A new room, sign-out, or a failed connection invalidates the generation.
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |view, cx| {
+            loop {
+                executor.timer(Duration::from_secs(1)).await;
+                let active = view.update_in(cx, |view, _, cx| {
+                    if view.voice.generation != generation || view.voice.phase == Phase::Disconnected {
+                        return false;
+                    }
+                    if view.voice.phase == Phase::Connected {
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(active, Ok(true)) {
+                    break;
+                }
             }
         }).detach();
         cx.notify();
@@ -337,62 +412,100 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Compact call overlay modeled after a voice status card: always available
-    /// when browsing other text channels, other servers, or direct messages.
-    pub(super) fn floating_voice_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Inner voice section of the shared account/voice dock. No independent
+    /// border, position, or width: the parent owns all three.
+    pub(super) fn voice_dock_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::global(cx);
         let colors = theme.colors;
-        let channel_name = self.voice.channel_name.clone().unwrap_or_default();
         let connected = self.voice.phase == Phase::Connected;
-        let people_count = self.voice.people.len();
+        let elapsed = if connected {
+            self.voice.connected_at.map(|started| format_elapsed(started.elapsed()))
+        } else {
+            None
+        };
+        let channel_name = self.voice.channel_name.clone().unwrap_or_default();
+        let mic_icon = if self.voice.microphone_muted { MIC_OFF } else { MIC };
+        let audio_icon = if self.voice.deafened { HEADPHONES_OFF } else { HEADPHONES };
         div()
-            .id("voice-global-call-card")
-            .absolute()
-            .top(px(52.0))
-            .right(px(12.0))
-            .w(px(320.0))
+            .id("voice-dock-section")
+            .w_full()
+            .h(px(crate::appearance::layout::VOICE_DOCK_SECTION_HEIGHT))
+            .flex_shrink_0()
             .flex().flex_col().gap_2().p_3()
-            .rounded(theme.radius_lg)
-            .border_1().border_color(colors.border)
-            .bg(colors.sidebar)
-            .shadow_lg().occlude()
-            .child(div().flex().flex_col().gap_1()
-                .child(div().text_xs().text_color(colors.muted_foreground)
-                    .child(if connected { tr("voice.connected") } else { tr("voice.connecting") }))
-                .child(div().flex().justify_between().items_center()
-                    .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).truncate()
-                        .child(channel_name))
-                    .child(div().text_xs().text_color(colors.muted_foreground)
-                        .child(format!("{}: {}", tr("voice.participants"), people_count)))))
-            .child(div().flex().flex_wrap().gap_1().items_center()
-                .child(Button::new("voice-global-microphone").compact()
+            // The unified dock paints and clips the background to its themed
+            // radius. An inner rectangular background covers those top corners.
+            .child(div().flex().items_start().gap_2()
+                .child(div().size(px(28.0)).flex_shrink_0()
+                    .flex().items_center().justify_center()
+                    .rounded(theme.radius)
+                    .bg(colors.list_active)
+                    .child(action_icon(VOICE).size(px(18.0))))
+                .child(div().flex_1().min_w(px(0.0)).flex().flex_col().gap_1()
+                    .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(if connected { tr("voice.connected") } else { tr("voice.connecting") }))
+                    .child(div().flex().items_center().justify_between().gap_2()
+                        .child(div().flex_1().min_w(px(0.0)).text_sm().truncate()
+                            .child(channel_name))
+                        .child(div().text_xs().text_color(colors.muted_foreground)
+                            .child(elapsed.unwrap_or_else(|| "--:--".into()))))))
+            .child(div().flex().items_center().gap_2().w_full()
+                .child(Button::new("voice-global-microphone").compact().ghost()
+                    .flex_1().h(px(34.0)).p_0().justify_center()
                     .disabled(!connected)
-                    .label(if self.voice.microphone_muted { tr("voice.microphone_off") } else { tr("voice.microphone_on") })
+                    .tooltip(if self.voice.microphone_muted { tr("voice.microphone_off") } else { tr("voice.microphone_on") })
+                    .child(action_icon(mic_icon).size(px(18.0)))
                     .on_click(cx.listener(|view, _, _, cx| view.toggle_voice_microphone(cx))))
-                .child(Button::new("voice-global-sound").compact()
+                .child(Button::new("voice-global-sound").compact().ghost()
+                    .flex_1().h(px(34.0)).p_0().justify_center()
                     .disabled(!connected)
-                    .label(if self.voice.deafened { tr("voice.sound_off") } else { tr("voice.sound_on") })
+                    .tooltip(if self.voice.deafened { tr("voice.sound_off") } else { tr("voice.sound_on") })
+                    .child(action_icon(audio_icon).size(px(18.0)))
                     .on_click(cx.listener(|view, _, _, cx| view.toggle_voice_deafen(cx))))
                 .child(Button::new("voice-global-chat").compact().ghost()
-                    .label(tr("voice.chat_toggle"))
+                    .flex_1().h(px(34.0)).p_0().justify_center()
+                    .disabled(!connected || self.voice.channel.as_ref().and_then(|c| c.linked_text_channel_id.as_ref()).is_none())
+                    .tooltip(tr("voice.chat_toggle"))
+                    .child(action_icon(CHAT).size(px(18.0)))
                     .on_click(cx.listener(|view, _, window, cx| {
                         if let Some(room) = view.voice.channel.clone() {
                             view.toggle_floating_voice_chat(room, window, cx);
                         }
                     })))
                 .child(Button::new("voice-global-disconnect").compact().ghost()
-                    .label(tr("voice.disconnect"))
+                    .flex_1().h(px(34.0)).p_0().justify_center()
+                    .tooltip(tr("voice.disconnect"))
+                    .child(action_icon(CALL_END).size(px(18.0)))
                     .on_click(cx.listener(|view, _, _, cx| view.leave_voice(cx)))))
     }
 
     pub(super) fn voice_people(&self, channel_id: &str, cx: &Context<Self>) -> impl IntoElement {
-        let colors = Theme::global(cx).colors;
+        let theme = Theme::global(cx);
+        let colors = theme.colors;
         let mut list = div().flex().flex_col().pl(px(36.)).pb_1().gap_1();
         if self.voice.phase == Phase::Connected && self.voice.channel_id.as_deref() == Some(channel_id) {
             for person in &self.voice.people {
+                let source = self.author_avatar_source(&person.id, None);
                 list = list.child(
-                    div().text_xs().text_color(colors.muted_foreground).truncate()
-                        .child(person.name.clone()),
+                    div().flex().items_center().gap_2().min_w(px(0.0))
+                        .rounded(theme.radius)
+                        .when(person.speaking, |row| row.bg(colors.list_active))
+                        .child(div()
+                            .rounded(super::people::portrait_radius(px(22.0), cx))
+                            .border_2().border_color(if person.speaking {
+                                colors.ring
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .child(self.person_avatar(
+                                &person.name, source, px(22.0), cx.weak_entity(),
+                            )))
+                        .child(div().flex_1().min_w(px(0.0)).text_xs()
+                            .text_color(colors.muted_foreground).truncate()
+                            .child(person.name.clone()))
+                        .when(person.speaking, |row| row.child(
+                            div().flex_shrink_0().text_color(colors.primary)
+                                .child(action_icon(VOICE).size(px(14.0)))
+                        )),
                 );
             }
         }
@@ -409,6 +522,37 @@ mod tests {
         assert_eq!(ws_address("ws://localhost:7880"), "ws://localhost:7880");
     }
     #[test]
+    fn elapsed_time_format_is_stable() {
+        assert_eq!(format_elapsed(Duration::from_secs(0)), "00:00");
+        assert_eq!(format_elapsed(Duration::from_secs(65)), "01:05");
+        assert_eq!(format_elapsed(Duration::from_secs(3661)), "01:01:01");
+    }
+    #[test]
+    fn speaking_state_tracks_the_complete_livekit_set() {
+        let mut voice = Voice::default();
+        voice.people = vec![
+            Person { id: "own".into(), name: "Own".into(), speaking: false },
+            Person { id: "remote".into(), name: "Remote".into(), speaking: false },
+        ];
+        // The local microphone is muted by default; only the remote may light up.
+        voice.update_speakers(&["own".into(), "remote".into()], Some("own"));
+        assert!(!voice.people[0].speaking);
+        assert!(voice.people[1].speaking);
+        voice.update_people(vec![
+            Person { id: "own".into(), name: "Renamed".into(), speaking: false },
+            Person { id: "remote".into(), name: "Remote".into(), speaking: false },
+        ]);
+        assert!(voice.people[1].speaking, "roster refresh preserves active speech");
+        voice.microphone_muted = false;
+        voice.update_speakers(&["own".into()], Some("own"));
+        assert!(voice.people[0].speaking);
+        assert!(!voice.people[1].speaking, "removed speakers must turn off");
+        voice.update_speakers(&[], Some("own"));
+        assert!(voice.people.iter().all(|person| !person.speaking));
+        voice.leave();
+        assert!(voice.people.is_empty());
+    }
+    #[test]
     fn leaving_clears_state() {
         let mut voice = Voice::default();
         voice.channel_id = Some("one".into());
@@ -419,5 +563,6 @@ mod tests {
         assert_eq!(voice.channel_id, None);
         assert!(voice.unavailable_channel_id.is_none());
         assert!(voice.microphone_muted);
+        assert!(voice.connected_at.is_none());
     }
 }

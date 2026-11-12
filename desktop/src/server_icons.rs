@@ -133,6 +133,12 @@ pub(crate) const PEOPLE: &str = "rail/people.svg";
 pub(crate) const HISTORY: &str = "rail/history.svg";
 pub(crate) const SEARCH: &str = "rail/search.svg";
 pub(crate) const CHAT: &str = "rail/chat.svg";
+pub(crate) const VOICE: &str = "rail/voice.svg";
+pub(crate) const MIC: &str = "rail/mic.svg";
+pub(crate) const MIC_OFF: &str = "rail/mic-off.svg";
+pub(crate) const HEADPHONES: &str = "rail/headphones.svg";
+pub(crate) const HEADPHONES_OFF: &str = "rail/headphones-off.svg";
+pub(crate) const CALL_END: &str = "rail/call-end.svg";
 pub(crate) const CHECK: &str = "rail/check.svg";
 pub(crate) const CLOSE: &str = "icons/close.svg";
 
@@ -181,6 +187,12 @@ impl AssetSource for RailAssets {
             HISTORY => include_bytes!("rail/history.svg").as_slice(),
             SEARCH => include_bytes!("rail/search.svg").as_slice(),
             CHAT => include_bytes!("rail/chat.svg").as_slice(),
+            VOICE => include_bytes!("rail/voice.svg").as_slice(),
+            MIC => include_bytes!("rail/mic.svg").as_slice(),
+            MIC_OFF => include_bytes!("rail/mic-off.svg").as_slice(),
+            HEADPHONES => include_bytes!("rail/headphones.svg").as_slice(),
+            HEADPHONES_OFF => include_bytes!("rail/headphones-off.svg").as_slice(),
+            CALL_END => include_bytes!("rail/call-end.svg").as_slice(),
             CHECK => include_bytes!("rail/check.svg").as_slice(),
             CLOSE => include_bytes!("rail/close.svg").as_slice(),
             TRASH => include_bytes!("rail/trash.svg").as_slice(),
@@ -216,6 +228,12 @@ impl AssetSource for RailAssets {
             HISTORY,
             SEARCH,
             CHAT,
+            VOICE,
+            MIC,
+            MIC_OFF,
+            HEADPHONES,
+            HEADPHONES_OFF,
+            CALL_END,
             CHECK,
             CLOSE,
             DOWNLOAD,

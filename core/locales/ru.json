@@ -905,6 +905,7 @@
     "voice.connected": "Голосовой канал · подключено",
     "voice.connecting": "Подключение к голосовому…",
     "voice.disconnect": "Отключиться",
+    "voice.join_channel": "Подключиться",
     "voice.microphone_error": "Микрофон: {error}",
     "voice.microphone_off": "Вкл. микр.",
     "voice.microphone_on": "Выкл. микр.",
@@ -914,6 +915,7 @@
     "voice.signaling_misroute": "Сервер голосовой связи настроен неправильно: запросы LiveKit попадают в API Postline. Проверьте LIVEKIT_PUBLIC_URL и маршрутизацию /rtc в Caddy.",
     "voice.sound_off": "Включить звук",
     "voice.sound_on": "Заглушить",
+    "voice.stage_empty": "Подключитесь, чтобы увидеть участников",
     "voice.temporarily_unavailable": "Голосовая связь временно недоступна",
     "voice.voice_panel": "Голосовая связь"
   },
