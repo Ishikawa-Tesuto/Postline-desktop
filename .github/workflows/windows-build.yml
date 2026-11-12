@@ -1,6 +1,6 @@
-
 name: Windows portable alpha
 
+# Manual builds to avoid consuming Windows CI minutes on every push.
 on:
   workflow_dispatch:
 
@@ -15,11 +15,12 @@ jobs:
 
     env:
       CARGO_TERM_COLOR: always
-
-      # Override .cargo/config.toml settings.
-      # Use MSVC for native C/C++ dependencies.
+      # Override the cross-platform .cargo/config.toml (CC=clang, CXX=clang++).
+      # cxx / cc-rs must compile against the MSVC standard library using cl.exe.
       CC: cl
       CXX: cl
+      # Ensure Python reads and prints Unicode correctly on Windows.
+      PYTHONUTF8: "1"
 
     steps:
       - name: Check out Postline desktop
@@ -39,43 +40,31 @@ jobs:
         shell: pwsh
         run: |
           where.exe cl
-          if ($LASTEXITCODE -ne 0) {
-            throw 'MSVC cl.exe was not found'
-          }
+          if ($LASTEXITCODE -ne 0) { throw 'MSVC cl.exe was not found' }
           Write-Host "CC=$env:CC"
           Write-Host "CXX=$env:CXX"
           rustc -vV
           cargo -V
 
+      # The vendored GPUI 0.2.2 builds Release HLSL shaders using fxc.exe.
       - name: Locate Windows SDK shader compiler
         shell: pwsh
         run: |
-          $sdkBin = Join-Path (
-            [Environment]::GetFolderPath('ProgramFilesX86')
-          ) 'Windows Kits\10\bin'
-
+          $sdkBin = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Windows Kits\10\bin'
           if (-not (Test-Path -LiteralPath $sdkBin)) {
-            throw "Windows SDK not found: $sdkBin"
+            throw "Windows SDK bin directory not found: $sdkBin"
           }
-
           $fxc = $null
-
-          $versions = Get-ChildItem -LiteralPath $sdkBin -Directory |
-            Sort-Object Name -Descending
-
-          foreach ($version in $versions) {
+          foreach ($version in (Get-ChildItem -LiteralPath $sdkBin -Directory | Sort-Object Name -Descending)) {
             $candidate = Join-Path $version.FullName 'x64\fxc.exe'
-
             if (Test-Path -LiteralPath $candidate -PathType Leaf) {
               $fxc = (Resolve-Path -LiteralPath $candidate).Path
               break
             }
           }
-
           if (-not $fxc) {
-            throw 'fxc.exe not found in Windows SDK'
+            throw 'fxc.exe was not found in the Windows SDK; GPUI Release shaders need it.'
           }
-
           Write-Host "GPUI shader compiler: $fxc"
           "GPUI_FXC_PATH=$fxc" >> $env:GITHUB_ENV
 
@@ -88,18 +77,15 @@ jobs:
 
       - name: Check Windows workspace
         shell: pwsh
-        run: |
-          cargo check --workspace --locked --target x86_64-pc-windows-msvc
+        run: cargo check --workspace --locked --target x86_64-pc-windows-msvc
 
       - name: Run core tests on Windows
         shell: pwsh
-        run: |
-          cargo test --locked -p postline-core --target x86_64-pc-windows-msvc
+        run: cargo test --locked -p postline-core --target x86_64-pc-windows-msvc
 
       - name: Build and package portable client
         shell: pwsh
-        run: |
-          ./tools/package-windows.ps1 -Version "0.1.0-alpha.${{ github.run_number }}"
+        run: ./tools/package-windows.ps1 -Version "0.1.0-alpha.${{ github.run_number }}"
 
       - name: Upload portable ZIP and SHA-256
         uses: actions/upload-artifact@v4

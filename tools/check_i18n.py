@@ -75,7 +75,7 @@ def split_call(source, start):
 def check(root):
     packs = {}
     for path in sorted((root / "core/locales").glob("*.json")):
-        pack = json.loads(path.read_text(), object_pairs_hook=unique_object)
+        pack = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
         tag = pack["locale"]
         if tag in packs:
             raise ValueError(f"duplicate locale: {tag}")
@@ -107,7 +107,7 @@ def check(root):
     calls = 0
     for folder in (root / "core/src", root / "desktop/src"):
         for path in folder.rglob("*.rs"):
-            text = path.read_text()
+            text = path.read_text(encoding="utf-8")
             # Test fixtures may intentionally look up a missing key.
             text = text.split("#[cfg(test)]", 1)[0]
             text = re.sub(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', lambda match: match[0] if match[0].startswith('"') else " ", text, flags=re.S)
