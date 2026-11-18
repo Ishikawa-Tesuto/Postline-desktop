@@ -67,6 +67,7 @@ impl Workspace {
         let modifiers = keys.modifiers;
         if self.channel.is_none()
             || self.image_viewer.is_some()
+            || self.media_player.is_some()
             || self.mini_profile.is_some()
             || self.inbox.visible()
             || self.modal.is_some()
@@ -1266,7 +1267,7 @@ fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &A
                 )
                 .when(selectable, |body| body.child(text))
                 .children(message.media.iter().map(|media| {
-                    super::attachments::media_card(media, Some(id), view.downgrade(), cx)
+                    super::attachments::media_card(media, Some(id), view.downgrade(), workspace, cx)
                 }))
                 .children(message.embeds.iter().enumerate().map(|(index, embed)| {
                     super::embeds::render_embed(

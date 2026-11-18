@@ -1563,6 +1563,29 @@ impl Api {
         self.fetch_image(source, crate::ATTACHMENT_LIMIT as usize)
             .await
     }
+    pub fn can_play_attachment(&self, source: &str) -> bool {
+        self.attachment_playback_url(source).is_some()
+    }
+
+    pub async fn download_playable_attachment(&self, source: &str) -> Result<Vec<u8>> {
+        let url = self
+            .attachment_playback_url(source)
+            .context(tr("media_player.download_failed"))?;
+        self.fetch_media_bytes(url, crate::ATTACHMENT_LIMIT as usize)
+            .await
+    }
+
+    fn attachment_playback_url(&self, source: &str) -> Option<Url> {
+        let url = self.base.join(source).ok()?;
+        (url.origin() == self.base.origin()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path().starts_with("/uploads/media/")
+            && url.query().is_none()
+            && url.fragment().is_none())
+        .then_some(url)
+    }
+
     async fn fetch_image(&self, source: &str, max_bytes: usize) -> Result<Vec<u8>> {
         let url = self.base.join(source.trim())?;
         ensure!(
@@ -1572,7 +1595,15 @@ impl Api {
             tr("errors.api.unsupported_image_url")
         );
 
+        self.fetch_media_bytes(url, max_bytes).await
+    }
+
+    async fn fetch_media_bytes(&self, url: Url, max_bytes: usize) -> Result<Vec<u8>> {
         let mut reply = self.client.get(url).send().await?.error_for_status()?;
+        ensure!(
+            reply.status().is_success(),
+            tr("errors.api.invalid_image_url")
+        );
         ensure!(
             reply.content_length().unwrap_or(0) <= max_bytes as u64,
             tr("errors.api.the_image_is_too_large")
@@ -2277,6 +2308,29 @@ impl Api {
 #[cfg(test)]
 mod attachment_tests {
     use super::*;
+
+    #[test]
+    fn playable_attachments_use_the_configured_upload_origin_and_path() {
+        let api = Api::new(Config {
+            api: Url::parse("https://postline.example/").unwrap(),
+            gateway: Url::parse("wss://postline.example/gateway").unwrap(),
+            proxy: ProxySettings::default(),
+        })
+        .unwrap();
+
+        assert!(api.can_play_attachment("/uploads/media/2026/11/movie.mp4"));
+        assert!(api.can_play_attachment("https://postline.example/uploads/media/clip.webm"));
+        for source in [
+            "https://cdn.example/uploads/media/clip.webm",
+            "//another.example/uploads/media/clip.webm",
+            "/uploads/media/../../api",
+            "/uploads/avatars/avatar.png",
+            "/uploads/media/clip.mp4?key=value",
+        ] {
+            assert!(!api.can_play_attachment(source), "{source}");
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn uploaded_file_and_batch_retries_keep_identical_media_and_nonce() {
         use std::{

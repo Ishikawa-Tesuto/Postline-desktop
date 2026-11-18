@@ -4987,6 +4987,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "image",
+ "libloading",
  "livekit",
  "markdown",
  "postline-core",

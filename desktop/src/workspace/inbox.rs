@@ -861,7 +861,7 @@ impl Workspace {
             })
             .children(
                 message.media.iter().map(|media| {
-                    super::attachments::media_card(media, Some(id), cx.weak_entity(), cx)
+                    super::attachments::media_card(media, Some(id), cx.weak_entity(), self, cx)
                 }),
             )
             .children(message.embeds.iter().enumerate().map(|(index, card)| {

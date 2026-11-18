@@ -49,6 +49,32 @@ For a development build:
 cargo run --locked -p postline-desktop
 ```
 
+### Attachment Playback
+
+Uploaded video opens in Postline's video player. Audio opens in a compact
+player with play/pause, seeking, volume, and mute. The players download the
+attachment when opened and support existing uploads that were stored as generic
+files. Other attachments can be opened or saved from the file card. Files keep
+their byte content and original filename. Uploads are limited to 10 attachments
+per message and 15,000,000 bytes per file.
+
+- **Video containers** include MP4, M4V, MOV, WebM, MKV, AVI, and OGV.
+- **Audio containers** include MP3, M4A, AAC, WAV, FLAC, Ogg, Opus, Matroska,
+  and WebM audio. Codec availability depends on the installed libmpv build.
+
+Playback uses **libmpv** at runtime. On Arch Linux, install it with
+`sudo pacman -S --needed mpv`. On Windows, use a matching-architecture
+libmpv build and place `libmpv-2.dll` alongside `postline-desktop.exe`.
+Use libmpv from mpv 0.40 or later. Downloads remain available on systems
+without the playback library.
+[mpv installation and Windows builds](https://mpv.io/installation/).
+
+With a player focused, Space pauses or resumes playback, Left and Right seek
+by five seconds, and Esc closes the player. The play button restarts a finished
+attachment. The video surface preserves aspect ratio and renders at up to
+768 × 432 pixels. Built-in playback applies to uploads served by the configured
+Postline API.
+
 ### Configuration
 
 The client supports these optional environment variables:
@@ -83,8 +109,14 @@ cargo test --locked -p postline-core
 
 These tests cover message-history merging and real-time event handling.
 
+Run the desktop tests with `cargo test --locked -p postline-desktop`.
+The ignored `embedded_playback_video_audio_seek_mute_and_replay` test uses
+libmpv's timed null audio output. Point `POSTLINE_TEST_MEDIA_DIR` at the
+sample attachments listed in `media_player_backend.rs` and pass
+`-- --ignored` to run the playback test separately.
+
 ## Development Status
 
-Postline is a work in progress. Attachments are currently represented by text placeholders. Voice communication and the mobile interface are still under development.
+Postline is a work in progress. Voice communication and the mobile interface are still under development.
 
 Dependencies are locked through `Cargo.lock` for reproducible builds. On Linux, `libc` is currently pinned to `0.2.189` because of an upstream compatibility issue involving GPUI `0.2.2`, `xattr` `0.2.3`, and `ENOATTR`.

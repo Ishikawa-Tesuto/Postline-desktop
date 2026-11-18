@@ -268,10 +268,13 @@ impl Workspace {
                         .map(String::as_str).unwrap_or(&message.author_id);
                     div().flex().flex_col().gap_1()
                         .child(div().text_xs().text_color(colors.muted_foreground).child(author.to_string()))
-                        .child(div().text_sm().child(message.content.clone()))
+                        .when(!message.content.is_empty(), |row| {
+                            row.child(div().text_sm().child(message.content.clone()))
+                        })
                         .children(message.media.iter().map(|media| {
-                            div().text_xs().text_color(colors.muted_foreground)
-                                .child(format!("📎 {}", media.name()))
+                            super::attachments::media_card(
+                                media, Some(message.id), cx.weak_entity(), self, cx,
+                            )
                         }))
                 })))
             .when_some(self.voice_chat.error.as_ref(), |panel, error| {

@@ -1,5 +1,9 @@
 //! Per-channel attachment batches; completed uploads persist with the draft and send nonce.
-use super::{controls, Workspace};
+use super::{
+    controls,
+    media_player_format::{Format, Kind},
+    Workspace,
+};
 use crate::{locale::tr, server_icons::{DOWNLOAD, PAPERCLIP}};
 use gpui::{div, prelude::*, px, App, Context, IntoElement, PathPromptOptions, WeakEntity, Window};
 use gpui_component::{scroll::ScrollableElement, Disableable, Theme};
@@ -658,17 +662,17 @@ fn read_attachment(path: &std::path::Path) -> anyhow::Result<(String, &'static s
         !bytes.is_empty() && bytes.len() as u64 <= postline_core::ATTACHMENT_LIMIT,
         tr("attachments.file_size_limit")
     );
+    let name: String = path
+        .file_name()
+        .map(|name| name.to_string_lossy().chars().take(256).collect())
+        .unwrap_or_else(|| "file".into());
     let mime = match image::guess_format(&bytes).ok() {
         Some(image::ImageFormat::Png) => "image/png",
         Some(image::ImageFormat::Jpeg) => "image/jpeg",
         Some(image::ImageFormat::WebP) => "image/webp",
         Some(image::ImageFormat::Gif) => "image/gif",
-        _ => "application/octet-stream",
+        _ => Format::upload_mime(&name, &bytes),
     };
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().chars().take(256).collect())
-        .unwrap_or_else(|| "file".into());
     Ok((name, mime, bytes))
 }
 fn attachment_image_size(media: &Media) -> (f32, f32) {
@@ -703,20 +707,27 @@ pub(super) fn media_card(
     media: &Media,
     message: Option<u64>,
     view: WeakEntity<Workspace>,
+    workspace: &Workspace,
     cx: &App,
 ) -> impl IntoElement {
     let source = media.source().to_owned();
     let source_for_open = source.clone();
     let open_view = view.clone();
+    let player_name = media.name().to_owned();
+    let revision = workspace.account_revision;
+    let format = Format::for_media(media)
+        .filter(|_| workspace.api.can_play_attachment(&source));
+    let (file_icon, action_icon, action_label) = match format.map(|format| format.kind) {
+        Some(Kind::Video) => (crate::server_icons::MONITOR, crate::server_icons::PLAY, tr("media_player.open_video")),
+        Some(Kind::Audio) => (crate::server_icons::HEADPHONES, crate::server_icons::PLAY, tr("media_player.open_audio")),
+        None => (PAPERCLIP, crate::server_icons::JOIN, tr("attachments.open")),
+    };
     let save_view = view.clone();
     let save_source = source.clone();
     let save_name = media.name().to_owned();
     let colors = Theme::global(cx).colors;
     let reveal_key = (message.unwrap_or(0), source.clone());
-    let hidden = media.spoiler
-        && !view
-            .upgrade()
-            .is_some_and(|v| v.read(cx).attachments.revealed.contains(&reveal_key));
+    let hidden = media.spoiler && !workspace.attachments.revealed.contains(&reveal_key);
     let (image_width, image_height) = attachment_image_size(media);
     let reveal_view = view.clone();
     let reveal_file_view = view.clone();
@@ -831,7 +842,7 @@ pub(super) fn media_card(
                     .rounded(Theme::global(cx).radius)
                     .bg(colors.sidebar)
                     .child(
-                        crate::server_icons::action_icon(PAPERCLIP)
+                        crate::server_icons::action_icon(file_icon)
                             .size(px(18.))
                             .flex_shrink_0(),
                     )
@@ -852,10 +863,24 @@ pub(super) fn media_card(
                     .child(
                         controls::icon_action(
                             "open-attachment",
-                            tr("attachments.open"),
-                            crate::server_icons::JOIN,
+                            action_label,
+                            action_icon,
                         )
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
+                            if let Some(format) = format {
+                                let _ = open_view.update(cx, |view, cx| {
+                                    if view.account_revision == revision {
+                                        view.open_media_player(
+                                            source_for_open.clone(),
+                                            player_name.clone(),
+                                            format,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                                return;
+                            }
                             let url = open_view
                                 .update(cx, |view, _| view.api.media_url(&source_for_open))
                                 .ok()

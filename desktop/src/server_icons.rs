@@ -143,6 +143,8 @@ pub(crate) const CHECK: &str = "rail/check.svg";
 pub(crate) const CLOSE: &str = "icons/close.svg";
 
 pub(crate) const TRASH: &str = "rail/trash.svg";
+pub(crate) const PLAY: &str = "rail/play.svg";
+pub(crate) const PAUSE: &str = "rail/pause.svg";
 pub(crate) const PAPERCLIP: &str = "rail/paperclip.svg";
 pub(crate) const DOWNLOAD: &str = "rail/download.svg";
 pub(crate) const LINK: &str = "rail/link.svg";
@@ -196,6 +198,8 @@ impl AssetSource for RailAssets {
             CHECK => include_bytes!("rail/check.svg").as_slice(),
             CLOSE => include_bytes!("rail/close.svg").as_slice(),
             TRASH => include_bytes!("rail/trash.svg").as_slice(),
+            PLAY => include_bytes!("rail/play.svg").as_slice(),
+            PAUSE => include_bytes!("rail/pause.svg").as_slice(),
             PAPERCLIP => include_bytes!("rail/paperclip.svg").as_slice(),
             DOWNLOAD => include_bytes!("rail/download.svg").as_slice(),
             LINK => include_bytes!("rail/link.svg").as_slice(),

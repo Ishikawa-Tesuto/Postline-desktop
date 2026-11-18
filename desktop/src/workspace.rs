@@ -11,6 +11,9 @@ mod drafts;
 mod embeds;
 mod home;
 mod image_viewer;
+mod media_player;
+mod media_player_backend;
+mod media_player_format;
 mod inbox;
 mod localization;
 mod layout_editor;
@@ -265,6 +268,7 @@ pub struct Workspace {
     editing: Option<chat::EditingMessage>,
     context_menu: Option<menus::ContextMenu>,
     image_viewer: Option<image_viewer::Opened>,
+    media_player: Option<media_player::Opened>,
     delete_pending: bool,
     delete_error: Option<String>,
     modal: Option<modals::OpenModal>,
@@ -557,6 +561,7 @@ impl Workspace {
             editing: None,
             context_menu: None,
             image_viewer: None,
+            media_player: None,
             delete_pending: false,
             delete_error: None,
             modal: None,
@@ -1681,6 +1686,7 @@ impl Workspace {
         if self.image_viewer.is_some() {
             self.close_image_viewer(window, cx);
         }
+        self.close_media_player_now(window, cx);
         self.notice = None;
         self.draft
             .update(cx, |input, cx| input.set_value("", window, cx));

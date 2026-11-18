@@ -82,6 +82,9 @@ impl Render for Workspace {
             .when_some(self.image_viewer.as_ref(), |root, open| {
                 root.child(deferred(open.view.clone()).with_priority(4))
             })
+            .when_some(self.media_player.as_ref(), |root, open| {
+                root.child(deferred(open.view.clone()).with_priority(5))
+            })
             .when(self.profile_popover.is_some(), |root| {
                 root.child(deferred(self.profile_menu_surface.clone()).with_priority(3))
             })
