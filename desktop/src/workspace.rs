@@ -14,6 +14,7 @@ mod image_viewer;
 mod media_player;
 mod media_player_backend;
 mod media_player_format;
+mod media_previews;
 mod inbox;
 mod localization;
 mod layout_editor;
@@ -1507,6 +1508,7 @@ impl Workspace {
         self.invite_pending = false;
         self.invite_result = None;
         self.server = None;
+        self.voice.clear_rosters();
         self.server_banner = None;
         self.server_access = ServerAccess::default();
         self.channels.clear();
@@ -1686,7 +1688,7 @@ impl Workspace {
         if self.image_viewer.is_some() {
             self.close_image_viewer(window, cx);
         }
-        self.close_media_player_now(window, cx);
+        self.close_media_player_now(cx);
         self.notice = None;
         self.draft
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -1854,6 +1856,9 @@ impl Workspace {
                 }
             }
             GatewayEvent::Delta(delta) => {
+                if matches!(&delta, Delta::Delete(_)) {
+                    self.close_media_for_message(delta.id(), cx);
+                }
                 self.invalidate_inbox(cx);
                 if let Some(replay) = &mut self.history_replay {
                     replay.push(delta.clone());

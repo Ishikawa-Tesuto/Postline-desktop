@@ -177,6 +177,7 @@ impl Workspace {
     }
     pub(super) fn dismiss_inbox_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(open) = self.inbox.open.take() {
+            self.close_media_on(super::media_player::Surface::Inbox, cx);
             if open.focus.contains_focused(window, cx) || open.focus.is_focused(window) {
                 if let Some(previous) = open.previous {
                     previous.focus(window);
@@ -860,8 +861,18 @@ impl Workspace {
                 }))
             })
             .children(
-                message.media.iter().map(|media| {
-                    super::attachments::media_card(media, Some(id), cx.weak_entity(), self, cx)
+                message.media.iter().enumerate().map(|(index, media)| {
+                    super::attachments::media_card(
+                        media,
+                        super::media_player::Location {
+                            surface: super::media_player::Surface::Inbox,
+                            message: id,
+                            index,
+                        },
+                        cx.weak_entity(),
+                        self,
+                        cx,
+                    )
                 }),
             )
             .children(message.embeds.iter().enumerate().map(|(index, card)| {

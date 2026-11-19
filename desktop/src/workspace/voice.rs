@@ -11,6 +11,7 @@ use postline_core::Channel;
 use tokio::sync::mpsc;
 
 use crate::{server_icons::{action_icon, VOICE, MIC, MIC_OFF, HEADPHONES, HEADPHONES_OFF, CHAT, CALL_END}, ui::controls::Button};
+use crate::appearance::layout::VOICE_DOCK_SECTION_HEIGHT;
 use crate::locale::tr;
 use super::Workspace;
 
@@ -57,6 +58,8 @@ pub(super) struct Voice {
     pub microphone_muted: bool,
     pub deafened: bool,
     pub connected_at: Option<Instant>,
+    rosters: BTreeMap<String, Vec<Person>>,
+    roster_pending: bool,
     // Only used to show a persistent informational banner in the voice room.
     // This is not an active voice connection and must not create a call overlay.
     pub unavailable_channel_id: Option<String>,
@@ -75,6 +78,8 @@ impl Default for Voice {
             microphone_muted: true, // Avoid broadcasting unexpectedly on join.
             deafened: false,
             connected_at: None,
+            rosters: BTreeMap::new(),
+            roster_pending: false,
             unavailable_channel_id: None,
             generation: 0,
             commands: None,
@@ -83,6 +88,19 @@ impl Default for Voice {
 }
 
 impl Voice {
+    pub(super) fn clear_rosters(&mut self) {
+        self.rosters.clear();
+        self.roster_pending = false;
+    }
+
+    fn participants(&self, channel_id: &str) -> &[Person] {
+        if self.phase == Phase::Connected && self.channel_id.as_deref() == Some(channel_id) {
+            &self.people
+        } else {
+            self.rosters.get(channel_id).map_or(&[], Vec::as_slice)
+        }
+    }
+
     /// Preserve speaking state when LiveKit sends a name/roster update.
     fn update_people(&mut self, mut people: Vec<Person>) {
         for person in &mut people {
@@ -292,6 +310,58 @@ fn format_elapsed(duration: Duration) -> String {
 }
 
 impl Workspace {
+    pub(super) fn refresh_voice_roster(&mut self, cx: &Context<Self>) {
+        let (Some(session), Some(server)) = (self.session.clone(), self.server.as_ref()) else {
+            return;
+        };
+        if self.voice.roster_pending || !self.channels.iter().any(Channel::is_voice) {
+            return;
+        }
+        self.voice.roster_pending = true;
+        let server_id = server.id.clone();
+        let revision = self.server_revision;
+        let account = self.account_revision;
+        let api = self.api.clone();
+        let task = self
+            .runtime
+            .spawn(async move { api.server_voice_roster(&session, &server_id).await });
+        cx.spawn(async move |view, cx| {
+            let rosters = task.await.ok().and_then(Result::ok).unwrap_or_default();
+            let _ = view.update(cx, |view, cx| {
+                if view.server_revision != revision || view.account_revision != account {
+                    return;
+                }
+                view.voice.roster_pending = false;
+                let rosters = rosters
+                    .into_iter()
+                    .filter(|roster| {
+                        view.channels
+                            .iter()
+                            .any(|channel| channel.is_voice() && channel.id == roster.channel_id)
+                    })
+                    .map(|roster| {
+                        let mut people: Vec<_> = roster
+                            .participants
+                            .into_iter()
+                            .map(|person| Person {
+                                id: person.identity,
+                                name: person.name,
+                                speaking: false,
+                            })
+                            .collect();
+                        people.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+                        (roster.channel_id, people)
+                    })
+                    .collect();
+                if view.voice.rosters != rosters {
+                    view.voice.rosters = rosters;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn join_voice_channel(&mut self, channel: Channel, window: &mut Window, cx: &mut Context<Self>) {
         if !channel.is_voice() || self.session.is_none() || self.server.is_none() {
             return;
@@ -412,104 +482,273 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Inner voice section of the shared account/voice dock. No independent
-    /// border, position, or width: the parent owns all three.
     pub(super) fn voice_dock_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::global(cx);
         let colors = theme.colors;
         let connected = self.voice.phase == Phase::Connected;
         let elapsed = if connected {
-            self.voice.connected_at.map(|started| format_elapsed(started.elapsed()))
+            self.voice
+                .connected_at
+                .map(|started| format_elapsed(started.elapsed()))
         } else {
             None
         };
-        let channel_name = self.voice.channel_name.clone().unwrap_or_default();
-        let mic_icon = if self.voice.microphone_muted { MIC_OFF } else { MIC };
-        let audio_icon = if self.voice.deafened { HEADPHONES_OFF } else { HEADPHONES };
+        let status = if connected {
+            tr("voice.connected")
+        } else {
+            tr("app.connecting")
+        };
+        let mic_icon = if self.voice.microphone_muted {
+            MIC_OFF
+        } else {
+            MIC
+        };
+        let audio_icon = if self.voice.deafened {
+            HEADPHONES_OFF
+        } else {
+            HEADPHONES
+        };
+        let button = |id| {
+            Button::new(id)
+                .compact()
+                .ghost()
+                .flex_1()
+                .min_w(px(0.0))
+                .h(px(32.0))
+                .p_0()
+                .justify_center()
+        };
         div()
             .id("voice-dock-section")
             .w_full()
-            .h(px(crate::appearance::layout::VOICE_DOCK_SECTION_HEIGHT))
+            .h(px(VOICE_DOCK_SECTION_HEIGHT))
             .flex_shrink_0()
-            .flex().flex_col().gap_2().p_3()
-            // The unified dock paints and clips the background to its themed
-            // radius. An inner rectangular background covers those top corners.
-            .child(div().flex().items_start().gap_2()
-                .child(div().size(px(28.0)).flex_shrink_0()
-                    .flex().items_center().justify_center()
-                    .rounded(theme.radius)
-                    .bg(colors.list_active)
-                    .child(action_icon(VOICE).size(px(18.0))))
-                .child(div().flex_1().min_w(px(0.0)).flex().flex_col().gap_1()
-                    .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(if connected { tr("voice.connected") } else { tr("voice.connecting") }))
-                    .child(div().flex().items_center().justify_between().gap_2()
-                        .child(div().flex_1().min_w(px(0.0)).text_sm().truncate()
-                            .child(channel_name))
-                        .child(div().text_xs().text_color(colors.muted_foreground)
-                            .child(elapsed.unwrap_or_else(|| "--:--".into()))))))
-            .child(div().flex().items_center().gap_2().w_full()
-                .child(Button::new("voice-global-microphone").compact().ghost()
-                    .flex_1().h(px(34.0)).p_0().justify_center()
-                    .disabled(!connected)
-                    .tooltip(if self.voice.microphone_muted { tr("voice.microphone_off") } else { tr("voice.microphone_on") })
-                    .child(action_icon(mic_icon).size(px(18.0)))
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_voice_microphone(cx))))
-                .child(Button::new("voice-global-sound").compact().ghost()
-                    .flex_1().h(px(34.0)).p_0().justify_center()
-                    .disabled(!connected)
-                    .tooltip(if self.voice.deafened { tr("voice.sound_off") } else { tr("voice.sound_on") })
-                    .child(action_icon(audio_icon).size(px(18.0)))
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_voice_deafen(cx))))
-                .child(Button::new("voice-global-chat").compact().ghost()
-                    .flex_1().h(px(34.0)).p_0().justify_center()
-                    .disabled(!connected || self.voice.channel.as_ref().and_then(|c| c.linked_text_channel_id.as_ref()).is_none())
-                    .tooltip(tr("voice.chat_toggle"))
-                    .child(action_icon(CHAT).size(px(18.0)))
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        if let Some(room) = view.voice.channel.clone() {
-                            view.toggle_floating_voice_chat(room, window, cx);
-                        }
-                    })))
-                .child(Button::new("voice-global-disconnect").compact().ghost()
-                    .flex_1().h(px(34.0)).p_0().justify_center()
-                    .tooltip(tr("voice.disconnect"))
-                    .child(action_icon(CALL_END).size(px(18.0)))
-                    .on_click(cx.listener(|view, _, _, cx| view.leave_voice(cx)))))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .p_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .size(px(28.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(theme.radius)
+                            .bg(colors.list_active)
+                            .child(action_icon(VOICE).size(px(18.0))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(status),
+                                    )
+                                    .when_some(elapsed, |row, elapsed| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(colors.muted_foreground)
+                                                .child(elapsed),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .truncate()
+                                    .child(self.voice.channel_name.clone().unwrap_or_default()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        button("voice-global-microphone")
+                            .disabled(!connected)
+                            .tooltip(if self.voice.microphone_muted {
+                                tr("voice.microphone_off")
+                            } else {
+                                tr("voice.microphone_on")
+                            })
+                            .child(action_icon(mic_icon).size(px(18.0)))
+                            .on_click(
+                                cx.listener(|view, _, _, cx| view.toggle_voice_microphone(cx)),
+                            ),
+                    )
+                    .child(
+                        button("voice-global-sound")
+                            .disabled(!connected)
+                            .tooltip(if self.voice.deafened {
+                                tr("voice.sound_off")
+                            } else {
+                                tr("voice.sound_on")
+                            })
+                            .child(action_icon(audio_icon).size(px(18.0)))
+                            .on_click(cx.listener(|view, _, _, cx| view.toggle_voice_deafen(cx))),
+                    )
+                    .child(
+                        button("voice-global-chat")
+                            .disabled(
+                                !connected
+                                    || self
+                                        .voice
+                                        .channel
+                                        .as_ref()
+                                        .and_then(|channel| channel.linked_text_channel_id.as_ref())
+                                        .is_none(),
+                            )
+                            .tooltip(tr("voice.chat_toggle"))
+                            .child(action_icon(CHAT).size(px(18.0)))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                if let Some(room) = view.voice.channel.clone() {
+                                    view.toggle_floating_voice_chat(room, window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        button("voice-global-disconnect")
+                            .tooltip(tr("voice.disconnect"))
+                            .child(action_icon(CALL_END).size(px(18.0)))
+                            .on_click(cx.listener(|view, _, _, cx| view.leave_voice(cx))),
+                    ),
+            )
     }
 
-    pub(super) fn voice_people(&self, channel_id: &str, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn voice_people(
+        &self,
+        channel_id: &str,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let people = self.voice.participants(channel_id);
+        if people.is_empty() {
+            return None;
+        }
         let theme = Theme::global(cx);
         let colors = theme.colors;
-        let mut list = div().flex().flex_col().pl(px(36.)).pb_1().gap_1();
-        if self.voice.phase == Phase::Connected && self.voice.channel_id.as_deref() == Some(channel_id) {
-            for person in &self.voice.people {
-                let source = self.author_avatar_source(&person.id, None);
-                list = list.child(
-                    div().flex().items_center().gap_2().min_w(px(0.0))
-                        .rounded(theme.radius)
-                        .when(person.speaking, |row| row.bg(colors.list_active))
-                        .child(div()
-                            .rounded(super::people::portrait_radius(px(22.0), cx))
-                            .border_2().border_color(if person.speaking {
-                                colors.ring
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .child(self.person_avatar(
-                                &person.name, source, px(22.0), cx.weak_entity(),
-                            )))
-                        .child(div().flex_1().min_w(px(0.0)).text_xs()
-                            .text_color(colors.muted_foreground).truncate()
-                            .child(person.name.clone()))
-                        .when(person.speaking, |row| row.child(
-                            div().flex_shrink_0().text_color(colors.primary)
-                                .child(action_icon(VOICE).size(px(14.0)))
-                        )),
-                );
-            }
-        }
-        list
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .pl(px(32.))
+                .pr_1()
+                .pb_1()
+                .children(people.iter().map(|person| {
+                    let id = person.id.clone();
+                    let name = self.authors.get(&person.id).unwrap_or(&person.name);
+                    let source = self.author_avatar_source(&person.id, None);
+                    Button::new(gpui::SharedString::from(format!(
+                        "voice-person-{channel_id}-{id}"
+                    )))
+                    .ghost()
+                    .row()
+                    .w_full()
+                    .h(px(30.))
+                    .min_h(px(0.))
+                    .px_1()
+                    .py_0()
+                    .justify_center()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .w_full()
+                            .min_w(px(0.))
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .rounded(super::people::portrait_radius(px(26.), cx))
+                                    .border_2()
+                                    .border_color(if person.speaking {
+                                        colors.ring
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .child(self.person_avatar(
+                                        name,
+                                        source,
+                                        px(22.),
+                                        cx.weak_entity(),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_xs()
+                                    .truncate()
+                                    .child(name.clone()),
+                            ),
+                    )
+                    .on_click(cx.listener(move |view, event, window, cx| {
+                        view.show_voice_person_profile(
+                            id.clone(),
+                            super::controls::menu_position(event).y,
+                            window,
+                            cx,
+                        );
+                    }))
+                })),
+        )
+    }
+
+    fn show_voice_person_profile(
+        &mut self,
+        user: String,
+        y: gpui::Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use super::panels::{PanelLayout, RAIL_WIDTH};
+        use crate::appearance::{
+            themes::{Side, ThemeLibrary},
+            Panel,
+        };
+
+        let width = f32::from(window.viewport_size().width);
+        let layout = PanelLayout::for_window(
+            width,
+            self.panel_widths(cx),
+            Panel::Channels,
+            self.members_visible(window, cx),
+        );
+        let edge = RAIL_WIDTH + layout.left + 8.;
+        let (x, corner) = match ThemeLibrary::layout(cx).positions.navigation {
+            Side::Left => (edge, gpui::Corner::TopLeft),
+            Side::Right => (width - edge, gpui::Corner::TopRight),
+        };
+        let max_width = px((width - edge - 8.).max(0.));
+        self.show_mini_profile_anchored(
+            user,
+            gpui::point(px(x), y),
+            corner,
+            Some(max_width),
+            window,
+            cx,
+        );
     }
 }
 
@@ -526,6 +765,31 @@ mod tests {
         assert_eq!(format_elapsed(Duration::from_secs(0)), "00:00");
         assert_eq!(format_elapsed(Duration::from_secs(65)), "01:05");
         assert_eq!(format_elapsed(Duration::from_secs(3661)), "01:01:01");
+    }
+    #[test]
+    fn live_people_override_the_preview_only_for_the_connected_room() {
+        let mut voice = Voice::default();
+        let person = Person {
+            id: "remote".into(),
+            name: "Remote".into(),
+            speaking: false,
+        };
+        voice.rosters.insert("one".into(), vec![person.clone()]);
+        voice.rosters.insert("two".into(), vec![person.clone()]);
+        assert_eq!(voice.participants("one"), &[person.clone()]);
+
+        voice.phase = Phase::Connected;
+        voice.channel_id = Some("one".into());
+        voice.people.push(Person {
+            speaking: true,
+            ..person
+        });
+        assert!(voice.participants("one")[0].speaking);
+        assert!(!voice.participants("two")[0].speaking);
+
+        voice.clear_rosters();
+        assert!(voice.participants("one")[0].speaking);
+        assert!(voice.participants("two").is_empty());
     }
     #[test]
     fn speaking_state_tracks_the_complete_livekit_set() {

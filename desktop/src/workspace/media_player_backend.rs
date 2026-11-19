@@ -4,6 +4,7 @@ use anyhow::{anyhow, bail, ensure, Result};
 use gpui::RenderImage;
 use libloading::Library;
 use std::{
+    collections::HashMap,
     ffi::{c_char, c_double, c_int, c_ulong, c_void, CStr, CString},
     ptr, slice,
     sync::{mpsc, Arc, Mutex},
@@ -28,9 +29,16 @@ const ENDED: u64 = 5;
 const PAUSED: u64 = 6;
 const SEEKABLE: u64 = 7;
 const MUTED: u64 = 8;
+const DISPLAY_WIDTH: u64 = 9;
+const DISPLAY_HEIGHT: u64 = 10;
+const DISPLAY_ROTATION: u64 = 11;
 const FRAME_READY: u64 = 1;
-const WIDTH: usize = 768;
-const HEIGHT: usize = 432;
+const DEFAULT_FRAME_SIZE: (usize, usize) = (768, 432);
+const MAX_FRAME_EDGE: f64 = 768.;
+const MAX_FRAME_PIXELS: f64 = (768 * 432) as f64;
+const PREVIEW_CHUNK: usize = 128 * 1024;
+const PREVIEW_CHUNKS: usize = 16;
+const PREVIEW_DEADLINE: Duration = Duration::from_secs(7);
 
 pub(super) enum Command {
     TogglePause,
@@ -95,7 +103,13 @@ impl Worker {
                 let phase = if !format.matches_header(&bytes) {
                     Phase::Failed
                 } else if let Ok(api) = Mpv::load() {
-                    match play(&api, format, bytes, receiver, &output) {
+                    match play(
+                        &api,
+                        format,
+                        MediaInput::Memory(bytes.into()),
+                        receiver,
+                        &output,
+                    ) {
                         Ok(()) => return,
                         Err(error) => {
                             eprintln!("Postline media: {error:#}");
@@ -120,21 +134,112 @@ impl Worker {
     }
 }
 
+pub(super) fn preview(
+    api: postline_core::Api,
+    runtime: tokio::runtime::Handle,
+    source: String,
+    format: Format,
+) -> Option<Arc<RenderImage>> {
+    let mpv = Mpv::load().ok()?;
+    let deadline = Instant::now() + PREVIEW_DEADLINE;
+    let (head, length) = runtime
+        .block_on(api.playable_attachment_chunk(&source, 0, PREVIEW_CHUNK))
+        .ok()?;
+    if !format.matches_header(&head) {
+        return None;
+    }
+    let input = MediaInput::Preview(Arc::new(PreviewInput {
+        api,
+        runtime,
+        source,
+        head,
+        length,
+        deadline,
+        remaining: Mutex::new(PREVIEW_CHUNKS - 1),
+    }));
+    let (_commands, receiver) = mpsc::channel();
+    let output = Mutex::new(Latest::default());
+    play(&mpv, format, input, receiver, &output).ok()?;
+    output.into_inner().ok()?.frame
+}
+
+#[derive(Clone)]
+enum MediaInput {
+    Memory(Arc<[u8]>),
+    Preview(Arc<PreviewInput>),
+}
+
+impl MediaInput {
+    fn len(&self) -> usize {
+        match self {
+            Self::Memory(bytes) => bytes.len(),
+            Self::Preview(input) => input.length,
+        }
+    }
+
+    fn preview_deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Preview(input) => Some(input.deadline),
+            Self::Memory(_) => None,
+        }
+    }
+}
+
+struct PreviewInput {
+    api: postline_core::Api,
+    runtime: tokio::runtime::Handle,
+    source: String,
+    head: Vec<u8>,
+    length: usize,
+    deadline: Instant,
+    remaining: Mutex<usize>,
+}
+
+impl PreviewInput {
+    fn fetch(&self, offset: usize) -> Option<Vec<u8>> {
+        let time = self.deadline.checked_duration_since(Instant::now())?;
+        {
+            let mut remaining = self.remaining.lock().ok()?;
+            *remaining = remaining.checked_sub(1)?;
+        }
+        let length = PREVIEW_CHUNK.min(self.length - offset);
+        let result = self.runtime.block_on(async {
+            tokio::time::timeout(
+                time,
+                self.api
+                    .playable_attachment_chunk(&self.source, offset, length),
+            )
+            .await
+        });
+        let (bytes, total) = result.ok()?.ok()?;
+        (total == self.length).then_some(bytes)
+    }
+}
+
 fn play(
     api: &Mpv,
     format: Format,
-    bytes: Vec<u8>,
+    input: MediaInput,
     receiver: mpsc::Receiver<Command>,
     output: &Mutex<Latest>,
 ) -> Result<()> {
-    let player = Player::new(api, format, bytes)?;
+    let deadline = input.preview_deadline();
+    let player = Player::new(api, format, input)?;
     let mut status = Status::default();
     let mut file_loaded = false;
     let mut track_present = false;
     let start = Instant::now();
     let mut pixels = Vec::new();
+    let mut display_width = 0;
+    let mut display_height = 0;
+    let mut rotation = 0;
+    let mut rendered_geometry = None;
     let mut frame_due = Instant::now();
+    let mut frame_pending = false;
     loop {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Ok(());
+        }
         match receiver.recv_timeout(Duration::from_millis(8)) {
             Ok(command) => {
                 player.control(command, status);
@@ -144,15 +249,6 @@ fn play(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
-        let mut frame = None;
-        if !player.render.is_null() && Instant::now() >= frame_due {
-            // No waiting for vsync on this thread. Publish only the latest frame.
-            let update = unsafe { (api.render_update)(player.render) };
-            if update & FRAME_READY != 0 {
-                frame = Some(player.frame(&mut pixels)?);
-                frame_due = Instant::now() + Duration::from_millis(30);
-            }
         }
         loop {
             // The event storage belongs to mpv and is replaced on the next wait.
@@ -173,6 +269,11 @@ fn play(
                         PAUSED => status.paused = property.flag(),
                         SEEKABLE => status.seekable = property.flag(),
                         MUTED => status.muted = property.flag(),
+                        DISPLAY_WIDTH => display_width = property.int64().unwrap_or_default(),
+                        DISPLAY_HEIGHT => display_height = property.int64().unwrap_or_default(),
+                        DISPLAY_ROTATION => {
+                            rotation = property.int64().unwrap_or_default().rem_euclid(360)
+                        }
                         _ => {}
                     }
                 }
@@ -195,12 +296,53 @@ fn play(
                 bail!("media load timed out");
             }
         }
+        let mut frame = None;
+        if !player.render.is_null() && Instant::now() >= frame_due {
+            // Fit the source's display aspect before sending the frame to GPUI.
+            let update = unsafe { (api.render_update)(player.render) };
+            frame_pending |= update & FRAME_READY != 0;
+            let size = render_frame_size(display_width, display_height);
+            let size = if deadline.is_some() {
+                if display_width <= 0 || display_height <= 0 {
+                    continue;
+                }
+                let divisor = size.0.max(size.1).div_ceil(400);
+                ((size.0 / divisor).max(1), (size.1 / divisor).max(1))
+            } else {
+                size
+            };
+            let geometry = (size, rotation);
+            // Display properties can arrive after the first frame, including while paused.
+            if frame_pending || rendered_geometry.is_some_and(|previous| previous != geometry) {
+                frame = Some(player.frame(&mut pixels, size, rotation)?);
+                frame_pending = false;
+                rendered_geometry = Some(geometry);
+                frame_due = Instant::now() + Duration::from_millis(30);
+            }
+        }
         let mut latest = output.lock().expect("media state lock");
         latest.status = status;
         if frame.is_some() {
             latest.frame = frame;
+            if deadline.is_some() {
+                return Ok(());
+            }
         }
     }
+}
+
+fn render_frame_size(width: i64, height: i64) -> (usize, usize) {
+    if width <= 0 || height <= 0 {
+        return DEFAULT_FRAME_SIZE;
+    }
+    let (width, height) = (width as f64, height as f64);
+    let scale = (MAX_FRAME_EDGE / width.max(height))
+        .min((MAX_FRAME_PIXELS / (width * height)).sqrt())
+        .min(1.);
+    (
+        (width * scale).floor().max(1.) as usize,
+        (height * scale).floor().max(1.) as usize,
+    )
 }
 
 struct Player<'a> {
@@ -209,18 +351,19 @@ struct Player<'a> {
     render: *mut c_void,
     // The registered protocol may open a reader on mpv's demux thread. Its
     // context must stay at a stable address until terminate_destroy returns.
-    bytes: Box<Arc<[u8]>>,
+    input: Box<MediaInput>,
 }
 
 impl<'a> Player<'a> {
-    fn new(api: &'a Mpv, format: Format, bytes: Vec<u8>) -> Result<Self> {
+    fn new(api: &'a Mpv, format: Format, input: MediaInput) -> Result<Self> {
+        let preview = input.preview_deadline().is_some();
         let handle = unsafe { (api.create)() };
         ensure!(!handle.is_null(), "could not create libmpv instance");
         let mut player = Self {
             api,
             handle,
             render: ptr::null_mut(),
-            bytes: Box::new(bytes.into()),
+            input: Box::new(input),
         };
         for (key, value) in [
             (c"config", c"no"),
@@ -244,13 +387,24 @@ impl<'a> Player<'a> {
         ] {
             player.option(key, value)?;
         }
+        if preview {
+            player.option(c"pause", c"yes")?;
+            player.option(c"aid", c"no")?;
+            player.option(c"cache", c"no")?;
+            player.option(c"demuxer-readahead-secs", c"0")?;
+        }
         // Use mpv's timed null output in tests to exercise the audio clock
         // without relying on the machine's speakers or audio server.
         #[cfg(test)]
         player.option(c"ao", c"null")?;
         match format.kind {
             Kind::Audio => player.option(c"vid", c"no")?,
-            Kind::Video => player.option(c"vo", c"libmpv")?,
+            Kind::Video => {
+                player.option(c"vo", c"libmpv")?;
+                // libmpv's software renderer can crop against the unrotated
+                // frame using rotated bounds. Rotate the rendered pixels instead.
+                player.option(c"video-rotate", c"no")?;
+            }
         }
         check(unsafe { (api.init)(handle) }, "mpv_initialize")?;
         check(
@@ -258,7 +412,7 @@ impl<'a> Player<'a> {
                 (api.add_stream)(
                     handle,
                     c"postline".as_ptr(),
-                    ptr::from_mut(player.bytes.as_mut()).cast(),
+                    ptr::from_mut(player.input.as_mut()).cast(),
                     open_stream,
                 )
             },
@@ -286,6 +440,9 @@ impl<'a> Player<'a> {
             (PAUSED, c"pause", FORMAT_FLAG),
             (SEEKABLE, c"seekable", FORMAT_FLAG),
             (MUTED, c"mute", FORMAT_FLAG),
+            (DISPLAY_WIDTH, c"dwidth", FORMAT_INT64),
+            (DISPLAY_HEIGHT, c"dheight", FORMAT_INT64),
+            (DISPLAY_ROTATION, c"video-dec-params/rotate", FORMAT_INT64),
         ] {
             check(
                 unsafe { (api.observe)(handle, id, key.as_ptr(), property_format) },
@@ -350,10 +507,15 @@ impl<'a> Player<'a> {
         }
     }
 
-    fn frame(&self, pixels: &mut Vec<u32>) -> Result<Arc<RenderImage>> {
-        pixels.resize(WIDTH * HEIGHT, 0);
-        let size = [WIDTH as c_int, HEIGHT as c_int];
-        let stride = WIDTH * 4;
+    fn frame(
+        &self,
+        pixels: &mut Vec<u32>,
+        (width, height): (usize, usize),
+        rotation: i64,
+    ) -> Result<Arc<RenderImage>> {
+        pixels.resize(width * height, 0);
+        let size = [width as c_int, height as c_int];
+        let stride = width * 4;
         let wait = 0 as c_int;
         let mut params = [
             RenderParam::new(12, ptr::from_ref(&wait).cast()),
@@ -376,8 +538,14 @@ impl<'a> Player<'a> {
         let bytes =
             unsafe { slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4) }
                 .to_vec();
-        let frame = image::RgbaImage::from_raw(WIDTH as u32, HEIGHT as u32, bytes)
+        let frame = image::RgbaImage::from_raw(width as u32, height as u32, bytes)
             .ok_or_else(|| anyhow!("invalid media frame size"))?;
+        let frame = match rotation {
+            90 => image::imageops::rotate90(&frame),
+            180 => image::imageops::rotate180(&frame),
+            270 => image::imageops::rotate270(&frame),
+            _ => frame,
+        };
         Ok(Arc::new(RenderImage::new(vec![image::Frame::new(frame)])))
     }
 }
@@ -395,7 +563,8 @@ impl Drop for Player<'_> {
 }
 
 struct StreamReader {
-    bytes: Arc<[u8]>,
+    input: MediaInput,
+    chunks: HashMap<usize, Vec<u8>>,
     offset: usize,
 }
 
@@ -419,8 +588,12 @@ unsafe extern "C" fn open_stream(
     if unsafe { CStr::from_ptr(uri) } != STREAM {
         return -13; // MPV_ERROR_LOADING_FAILED
     }
-    let bytes = unsafe { &*data.cast::<Arc<[u8]>>() }.clone();
-    let stream = Box::into_raw(Box::new(StreamReader { bytes, offset: 0 }));
+    let input = unsafe { &*data.cast::<MediaInput>() }.clone();
+    let stream = Box::into_raw(Box::new(StreamReader {
+        input,
+        chunks: HashMap::new(),
+        offset: 0,
+    }));
     unsafe {
         info.write(StreamInfo {
             cookie: stream.cast(),
@@ -436,7 +609,29 @@ unsafe extern "C" fn open_stream(
 
 unsafe extern "C" fn read_stream(data: *mut c_void, buffer: *mut c_char, size: u64) -> i64 {
     let stream = unsafe { &mut *data.cast::<StreamReader>() };
-    let remaining = &stream.bytes[stream.offset..];
+    if size == 0 || stream.offset == stream.input.len() {
+        return 0;
+    }
+    let remaining = match &stream.input {
+        MediaInput::Memory(bytes) => &bytes[stream.offset..],
+        MediaInput::Preview(input) => {
+            let start = stream.offset / PREVIEW_CHUNK * PREVIEW_CHUNK;
+            let chunk = if start == 0 {
+                &input.head
+            } else {
+                match stream.chunks.entry(start) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let Some(bytes) = input.fetch(start) else {
+                            return -1;
+                        };
+                        entry.insert(bytes)
+                    }
+                }
+            };
+            &chunk[stream.offset - start..]
+        }
+    };
     let count = (remaining.len() as u64).min(size) as usize;
     if count > 0 {
         unsafe { ptr::copy_nonoverlapping(remaining.as_ptr(), buffer.cast(), count) };
@@ -450,7 +645,7 @@ unsafe extern "C" fn seek_stream(data: *mut c_void, offset: i64) -> i64 {
     let Ok(index) = usize::try_from(offset) else {
         return -1;
     };
-    if index > stream.bytes.len() {
+    if index > stream.input.len() {
         return -1;
     }
     stream.offset = index;
@@ -458,7 +653,7 @@ unsafe extern "C" fn seek_stream(data: *mut c_void, offset: i64) -> i64 {
 }
 
 unsafe extern "C" fn size_stream(data: *mut c_void) -> i64 {
-    unsafe { &*data.cast::<StreamReader>() }.bytes.len() as i64
+    unsafe { &*data.cast::<StreamReader>() }.input.len() as i64
 }
 
 unsafe extern "C" fn close_stream(data: *mut c_void) {
@@ -618,6 +813,15 @@ fn check(code: c_int, operation: &str) -> Result<()> {
 mod tests {
     use super::*;
     use postline_core::Media;
+
+    #[test]
+    fn render_target_preserves_display_aspect_with_a_bounded_pixel_budget() {
+        assert_eq!(render_frame_size(1920, 1080), (768, 432));
+        assert_eq!(render_frame_size(1080, 1920), (432, 768));
+        assert_eq!(render_frame_size(1920, 1920), (576, 576));
+        assert_eq!(render_frame_size(300, 200), (300, 200));
+        assert_eq!(render_frame_size(0, 0), DEFAULT_FRAME_SIZE);
+    }
 
     #[test]
     #[ignore = "requires libmpv and POSTLINE_TEST_MEDIA_DIR with sample attachments"]

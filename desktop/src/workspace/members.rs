@@ -59,6 +59,14 @@ impl Workspace {
         self.server.is_some() || self.active_group().is_some()
     }
 
+    pub(super) fn members_visible(&self, window: &Window, cx: &App) -> bool {
+        self.has_member_panel()
+            && crate::appearance::themes::ThemeLibrary::layout(cx)
+                .positions
+                .members_visible
+                .unwrap_or(window.viewport_size().width >= px(780.0))
+    }
+
     pub(super) fn show_member_mini_profile(
         &mut self,
         user: String,

@@ -433,6 +433,7 @@ impl Workspace {
                     if view.server.is_none() {
                         if ticks % 4 == 0 { view.refresh_home(window, cx); }
                     } else {
+                        view.refresh_voice_roster(cx);
                         if ticks % 4 == 0 { view.refresh_server_members(cx); }
                         if ticks % 8 == 0 && !view.channels_pending && !view.layout_dialog_pending() {
                             view.reload_layout(None, window, cx);

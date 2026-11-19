@@ -87,6 +87,13 @@ fn append(base: &Url, parts: &[&str]) -> Url {
     url
 }
 
+fn parse_content_range(value: &str) -> Option<(usize, usize, usize)> {
+    let (span, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+    let (first, last) = span.split_once('-')?;
+    let (first, last, total) = (first.parse().ok()?, last.parse().ok()?, total.parse().ok()?);
+    (first <= last && last < total).then_some((first, last, total))
+}
+
 #[derive(Clone)]
 pub struct Api {
     client: Client,
@@ -499,6 +506,13 @@ pub struct VoiceParticipant {
 #[derive(Deserialize)]
 struct VoiceParticipantList {
     items: Vec<VoiceParticipant>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceChannelRoster {
+    pub channel_id: String,
+    pub participants: Vec<VoiceParticipant>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -1575,6 +1589,47 @@ impl Api {
             .await
     }
 
+    /// Fetch a bounded portion of a same-origin attachment for a video preview.
+    pub async fn playable_attachment_chunk(
+        &self,
+        source: &str,
+        offset: usize,
+        count: usize,
+    ) -> Result<(Vec<u8>, usize)> {
+        use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, RANGE};
+        let limit = crate::ATTACHMENT_LIMIT as usize;
+        let invalid = || tr("media_player.download_failed");
+        let last = offset
+            .checked_add(count.checked_sub(1).context(invalid())?)
+            .filter(|last| *last < limit)
+            .context(invalid())?;
+        let url = self.attachment_playback_url(source).context(invalid())?;
+        let mut reply = self
+            .client
+            .get(url)
+            .header(RANGE, format!("bytes={offset}-{last}"))
+            .header(ACCEPT_ENCODING, "identity")
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await?;
+        ensure!(reply.status() == reqwest::StatusCode::PARTIAL_CONTENT, invalid());
+        let (start, end, total) = reply
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|header| header.to_str().ok())
+            .and_then(parse_content_range)
+            .context(invalid())?;
+        ensure!(total <= limit && start == offset && end == last.min(total - 1), invalid());
+        let length = end - start + 1;
+        let mut bytes = Vec::with_capacity(length);
+        while let Some(chunk) = reply.chunk().await? {
+            ensure!(bytes.len() + chunk.len() <= length, invalid());
+            bytes.extend_from_slice(&chunk);
+        }
+        ensure!(bytes.len() == length, invalid());
+        Ok((bytes, total))
+    }
+
     fn attachment_playback_url(&self, source: &str) -> Option<Url> {
         let url = self.base.join(source).ok()?;
         (url.origin() == self.base.origin()
@@ -2106,6 +2161,23 @@ impl Api {
         Ok(reply.items)
     }
 
+    pub async fn server_voice_roster(
+        &self,
+        session: &Session,
+        server_id: &str,
+    ) -> Result<Vec<VoiceChannelRoster>> {
+        #[derive(Deserialize)]
+        struct Reply {
+            items: Vec<VoiceChannelRoster>,
+        }
+        let reply: Reply = response(
+            self.get(session, &["servers", server_id, "voice", "participants"])
+                .await?,
+        )
+        .await?;
+        Ok(reply.items)
+    }
+
     /// Mark exactly the newest message the user has actually seen, never "latest".
     pub async fn mark_read(
         &self,
@@ -2308,6 +2380,14 @@ impl Api {
 #[cfg(test)]
 mod attachment_tests {
     use super::*;
+
+    #[test]
+    fn playable_attachment_range_requires_a_consistent_total_and_offsets() {
+        assert_eq!(parse_content_range("bytes 32-63/90"), Some((32, 63, 90)));
+        for value in ["bytes 0-20/20", "bytes 20-10/30", "bytes 0-3/*", "bytes 0-1/0", "items 0-1/4"] {
+            assert_eq!(parse_content_range(value), None, "{value}");
+        }
+    }
 
     #[test]
     fn playable_attachments_use_the_configured_upload_origin_and_path() {

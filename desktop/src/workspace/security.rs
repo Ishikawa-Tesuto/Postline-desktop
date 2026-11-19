@@ -949,6 +949,7 @@ impl Workspace {
         // chat must never remain visible after switching identities.
         self.close_floating_voice_chat(cx);
         self.voice.leave();
+        self.clear_video_previews(cx);
         self.attachments = Default::default();
         self.dismiss_mini_profile_now(window, cx);
         self.dismiss_inbox_now(window, cx);

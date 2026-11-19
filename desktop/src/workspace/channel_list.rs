@@ -74,7 +74,6 @@ impl Workspace {
         let voice_channel = channel.is_voice();
         let rules_channel = channel.is_rules();
         let participant_channel = channel.id.clone();
-        let voice_active = voice_channel && self.voice.channel_id.as_deref() == Some(channel.id.as_str());
         let edit = channel.clone();
         let chat_room = channel.clone();
         let menu_channel = channel.clone();
@@ -206,13 +205,12 @@ impl Workspace {
                         ),
                 )
             });
-        let people = self.voice_people(&participant_channel, cx);
         div()
             .w_full()
             .flex()
             .flex_col()
             .child(row)
-            .when(voice_active, |column| column.child(people))
+            .when(voice_channel, |column| column.children(self.voice_people(&participant_channel, cx)))
     }
 
     pub(super) fn category_toolbar(

@@ -51,10 +51,14 @@ cargo run --locked -p postline-desktop
 
 ### Attachment Playback
 
-Uploaded video opens in Postline's video player. Audio opens in a compact
-player with play/pause, seeking, volume, and mute. The players download the
-attachment when opened and support existing uploads that were stored as generic
-files. Other attachments can be opened or saved from the file card. Files keep
+Video and audio play inside the message with play/pause, seeking, volume,
+and mute. Enlarged video fills the Postline window. The playback bar contains
+the return button, and returning to the message keeps the playback position. File cards are up to 400 pixels wide and shrink
+to fit narrower chats. Visible video attachments use bounded HTTP range requests
+to show a poster and determine the display aspect before playback. The full
+attachment is downloaded on play. Existing uploads stored as generic files
+also support previews when the server accepts range requests. Other attachments can be
+opened or saved from the file card. Files keep
 their byte content and original filename. Uploads are limited to 10 attachments
 per message and 15,000,000 bytes per file.
 
@@ -70,10 +74,13 @@ without the playback library.
 [mpv installation and Windows builds](https://mpv.io/installation/).
 
 With a player focused, Space pauses or resumes playback, Left and Right seek
-by five seconds, and Esc closes the player. The play button restarts a finished
-attachment. The video surface preserves aspect ratio and renders at up to
-768 × 432 pixels. Built-in playback applies to uploads served by the configured
-Postline API.
+by five seconds, and Esc returns an enlarged video to the message or closes an
+inline player. Up and Down adjust the volume. The inline video sound button also
+accepts the mouse wheel, and expanded video has a volume slider. The play
+button restarts a finished attachment. Video preserves
+its display aspect ratio, with software-rendered frames limited to 768 pixels
+per edge and 331,776 pixels in total. Built-in playback applies to uploads
+served by the configured Postline API.
 
 ### Configuration
 

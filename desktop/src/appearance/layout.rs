@@ -1,26 +1,29 @@
-//! Device-local positions for floating workspace widgets.
+//! Device-local placement and dimensions for floating workspace widgets.
 //! These settings are deliberately independent of the selected color theme.
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, io::Write, path::PathBuf};
 
 pub(crate) const MARGIN: f32 = 12.0;
-pub(crate) const ACCOUNT_WIDTH: f32 = 320.0;
-pub(crate) const ACCOUNT_HEIGHT: f32 = 70.0;
-/// Dimensions of the combined voice + account dock. The connected dock
-/// retains one outer frame and the account row stays aligned to its bottom.
-pub(crate) const VOICE_DOCK_WIDTH: f32 = ACCOUNT_WIDTH;
-pub(crate) const VOICE_DOCK_SECTION_HEIGHT: f32 = 112.0;
+pub(crate) const ACCOUNT_WIDTH: f32 = 240.0;
+pub(crate) const ACCOUNT_MIN_WIDTH: f32 = 200.0;
+pub(crate) const ACCOUNT_MAX_WIDTH: f32 = 400.0;
+pub(crate) const ACCOUNT_ROW_HEIGHT: f32 = 54.0;
+pub(crate) const ACCOUNT_HEIGHT: f32 = ACCOUNT_ROW_HEIGHT + 2.0; // Outer border
+pub(crate) const VOICE_DOCK_SECTION_HEIGHT: f32 = 94.0;
 pub(crate) const VOICE_DOCK_DIVIDER_HEIGHT: f32 = 1.0;
 
-pub(crate) fn account_dock_dimensions(voice_active: bool, viewport_width: f32) -> (f32, f32) {
+pub(crate) fn account_dock_dimensions(
+    voice_active: bool,
+    viewport_width: f32,
+    preferred_width: f32,
+) -> (f32, f32) {
     // Keep the outer frame and the account row the same width with or without voice.
-    let width = VOICE_DOCK_WIDTH;
     let height = if voice_active {
         VOICE_DOCK_SECTION_HEIGHT + VOICE_DOCK_DIVIDER_HEIGHT + ACCOUNT_HEIGHT
     } else {
         ACCOUNT_HEIGHT
     };
-    (width.min((viewport_width - MARGIN * 2.0).max(0.0)), height)
+    (preferred_width.min((viewport_width - MARGIN * 2.0).max(0.0)), height)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -106,17 +109,32 @@ impl Placement {
 
     /// Store positions relative to the usable viewport, not a specific monitor resolution.
     pub(crate) fn from_pixels(x: f32, y: f32, viewport: (f32, f32), size: (f32, f32)) -> Self {
-        let max_x = (viewport.0 - size.0 - MARGIN).max(0.0);
-        let max_y = (viewport.1 - size.1 - MARGIN).max(0.0);
-        let min_x = MARGIN.min(max_x);
-        let min_y = MARGIN.min(max_y);
-        let x = ((x - min_x) / (max_x - min_x).max(1.0)).clamp(0.0, 1.0);
-        let y = ((y - min_y) / (max_y - min_y).max(1.0)).clamp(0.0, 1.0);
-        Self::Free { x, y }
+        Self::Free {
+            x: normalized_position(x, viewport.0, size.0),
+            y: normalized_position(y, viewport.1, size.1),
+        }
+    }
+
+    pub(crate) fn with_free_x(self, x: f32, viewport_width: f32, width: f32) -> Self {
+        match self {
+            Self::Free { y, .. } => Self::Free {
+                x: normalized_position(x, viewport_width, width),
+                y,
+            },
+            corner => corner,
+        }
     }
 }
 
+fn normalized_position(origin: f32, viewport: f32, size: f32) -> f32 {
+    let max = (viewport - size - MARGIN).max(0.0);
+    let min = MARGIN.min(max);
+    ((origin - min) / (max - min).max(1.0)).clamp(0.0, 1.0)
+}
+
 fn version() -> u32 { 1 }
+
+fn default_account_width() -> f32 { ACCOUNT_WIDTH }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct WorkspaceLayout {
@@ -124,13 +142,15 @@ pub(crate) struct WorkspaceLayout {
     pub(crate) version: u32,
     #[serde(default)]
     pub(crate) widgets: BTreeMap<WidgetId, Placement>,
+    #[serde(default = "default_account_width", rename = "accountPanelWidth")]
+    account_width: f32,
 }
 
 impl Default for WorkspaceLayout {
     fn default() -> Self {
         let mut widgets = BTreeMap::new();
         for widget in WidgetId::ALL { widgets.insert(widget, Placement::default()); }
-        Self { version: version(), widgets }
+        Self { version: version(), widgets, account_width: ACCOUNT_WIDTH }
     }
 }
 
@@ -141,6 +161,14 @@ impl WorkspaceLayout {
 
     pub(crate) fn set(&mut self, widget: WidgetId, placement: Placement) {
         self.widgets.insert(widget, placement);
+    }
+
+    pub(crate) fn account_width(&self) -> f32 {
+        self.account_width.clamp(ACCOUNT_MIN_WIDTH, ACCOUNT_MAX_WIDTH)
+    }
+
+    pub(crate) fn set_account_width(&mut self, width: f32) {
+        self.account_width = width.clamp(ACCOUNT_MIN_WIDTH, ACCOUNT_MAX_WIDTH);
     }
 }
 
@@ -195,10 +223,10 @@ mod tests {
     #[test]
     fn unified_dock_anchors_as_one_widget() {
         let viewport = (1200.0, 750.0);
-        let connected = account_dock_dimensions(true, viewport.0);
-        let normal = account_dock_dimensions(false, viewport.0);
-        assert_eq!(VOICE_DOCK_WIDTH, 320.0, "dock width is compact in every phase");
-        assert_eq!(connected.0, VOICE_DOCK_WIDTH);
+        let connected = account_dock_dimensions(true, viewport.0, ACCOUNT_WIDTH);
+        let normal = account_dock_dimensions(false, viewport.0, ACCOUNT_WIDTH);
+        assert_eq!(normal, (240.0, 56.0));
+        assert_eq!(connected.0, ACCOUNT_WIDTH);
         assert_eq!(normal.0, connected.0, "voice join must not resize the dock");
         assert_eq!(WidgetId::AccountPanel.dimensions().0, connected.0);
         assert_eq!(connected.1, ACCOUNT_HEIGHT + VOICE_DOCK_SECTION_HEIGHT + VOICE_DOCK_DIVIDER_HEIGHT);
@@ -211,18 +239,20 @@ mod tests {
 
     #[test]
     fn dock_width_stays_constant_when_voice_toggles_in_narrow_windows() {
-        for width in [260.0, 400.0, 1200.0] {
-            let connected = account_dock_dimensions(true, width);
-            let disconnected = account_dock_dimensions(false, width);
-            assert_eq!(connected.0, disconnected.0);
-            assert!(connected.0 <= width);
+        for width in [160.0_f32, 220.0, 260.0, 400.0, 1200.0] {
+            for preferred in [ACCOUNT_MIN_WIDTH, ACCOUNT_WIDTH, ACCOUNT_MAX_WIDTH] {
+                let connected = account_dock_dimensions(true, width, preferred);
+                let disconnected = account_dock_dimensions(false, width, preferred);
+                assert_eq!(connected.0, disconnected.0);
+                assert_eq!(connected.0, preferred.min(width - 2.0 * MARGIN));
+            }
         }
     }
 
     #[test]
     fn unified_dock_respects_right_edge_for_corner_placement() {
         let viewport = (900.0, 600.0);
-        let dims = account_dock_dimensions(true, viewport.0);
+        let dims = account_dock_dimensions(true, viewport.0, ACCOUNT_WIDTH);
         let position = Placement::Corner {
             anchor: Corner::BottomRight, offset_x: MARGIN, offset_y: MARGIN,
         }.resolve(viewport, dims);
@@ -232,9 +262,23 @@ mod tests {
 
     #[test]
     fn layout_round_trip() {
-        let layout = WorkspaceLayout::default();
+        let mut layout = WorkspaceLayout::default();
+        layout.set_account_width(312.);
         let json = serde_json::to_string(&layout).unwrap();
         let loaded: WorkspaceLayout = serde_json::from_str(&json).unwrap();
         assert_eq!(layout, loaded);
+    }
+
+    #[test]
+    fn saved_placement_without_a_width_keeps_the_default_size() {
+        let layout: WorkspaceLayout = serde_json::from_str(
+            r#"{"version":1,"widgets":{"accountPanel":{"mode":"free","x":0.7,"y":0.4}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            layout.position(WidgetId::AccountPanel),
+            Placement::Free { x: 0.7, y: 0.4 }
+        );
+        assert_eq!(layout.account_width(), ACCOUNT_WIDTH);
     }
 }

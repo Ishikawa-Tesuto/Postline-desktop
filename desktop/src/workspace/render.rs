@@ -12,6 +12,7 @@ use super::{
     AuthMode, ServerAction, Workspace,
 };
 use crate::{
+    appearance::layout::{ACCOUNT_ROW_HEIGHT, MARGIN, VOICE_DOCK_DIVIDER_HEIGHT},
     appearance::{Panel, PRODUCT_NAME},
     server_icons::{action_icon, initial, ADD, JOIN, MAIL, PEOPLE, SETTINGS, SHIELD},
 };
@@ -82,7 +83,7 @@ impl Render for Workspace {
             .when_some(self.image_viewer.as_ref(), |root, open| {
                 root.child(deferred(open.view.clone()).with_priority(4))
             })
-            .when_some(self.media_player.as_ref(), |root, open| {
+            .when_some(self.media_player.as_ref().filter(|player| player.expanded), |root, open| {
                 root.child(deferred(open.view.clone()).with_priority(5))
             })
             .when(self.profile_popover.is_some(), |root| {
@@ -394,11 +395,7 @@ impl Workspace {
     }
 
     fn workspace(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let show_members = self.has_member_panel()
-            && crate::appearance::themes::ThemeLibrary::layout(cx)
-                .positions
-                .members_visible
-                .unwrap_or(window.viewport_size().width >= px(780.0));
+        let show_members = self.members_visible(window, cx);
         let left_panel = if self.server.is_some() {
             Panel::Channels
         } else {
@@ -585,7 +582,7 @@ impl Workspace {
                             ),
                     ),
             )
-            .child(self.workspace_columns(&layout, left_panel, show_members, cx))
+            .child(self.workspace_columns(&layout, left_panel, show_members, window, cx))
     }
 
     fn workspace_columns(
@@ -593,6 +590,7 @@ impl Workspace {
         layout: &PanelLayout,
         navigation: Panel,
         members: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         use crate::appearance::themes::{columns, Column, ThemeLibrary};
@@ -603,7 +601,9 @@ impl Workspace {
             .min_h(px(0.))
             .children(columns(positions, members).into_iter().map(|slot| {
                 match slot {
-                    Column::Navigation => self.left_navigation(layout.left, cx).into_any_element(),
+                    Column::Navigation => self
+                        .left_navigation(layout.left, window, cx)
+                        .into_any_element(),
                     Column::NavigationHandle => self
                         .panel_handle(navigation, layout.left, layout.limit(navigation), cx)
                         .into_any_element(),
@@ -637,7 +637,14 @@ impl Workspace {
             }))
     }
 
-    fn left_navigation(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn left_navigation(
+        &self,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        use crate::appearance::themes::{Side, ThemeLibrary};
+        let on_right = ThemeLibrary::layout(cx).positions.navigation == Side::Right;
         div()
             .flex()
             .flex_col()
@@ -653,13 +660,7 @@ impl Workspace {
                     .flex()
                     .flex_1()
                     .min_h(px(0.0))
-                    .when(
-                        crate::appearance::themes::ThemeLibrary::layout(cx)
-                            .positions
-                            .navigation
-                            == crate::appearance::themes::Side::Right,
-                        |row| row.flex_row_reverse(),
-                    )
+                    .when(on_right, |row| row.flex_row_reverse())
                     .child(self.server_rail(cx))
                     .child(if self.server.is_none() {
                         self.dm_sidebar(width, cx).into_any_element()
@@ -667,10 +668,9 @@ impl Workspace {
                         self.channel_sidebar(width, cx).into_any_element()
                     }),
             )
-            // Reserve the historical bottom space while the widget is in its
-            // default corner. Other positions give this space back to the list.
-            .when(self.layout_editor.account_is_default(), |nav| {
-                nav.child(div().h(px(crate::appearance::layout::ACCOUNT_HEIGHT)).flex_shrink_0())
+            .when(!on_right && self.layout_editor.account_is_default(), |nav| {
+                let (_, dock_height) = self.account_dock_size(window);
+                nav.child(div().h(px(dock_height + MARGIN)).flex_shrink_0())
             })
     }
 
@@ -711,11 +711,11 @@ impl Workspace {
                                 dock.child(self.voice_dock_section(cx))
                                     .child(div()
                                         .w_full()
-                                        .h(px(crate::appearance::layout::VOICE_DOCK_DIVIDER_HEIGHT))
+                                        .h(px(VOICE_DOCK_DIVIDER_HEIGHT))
                                         .flex_shrink_0()
                                         .bg(colors.border))
                             })
-                            .child(self.account_panel(cx, true))
+                            .child(self.account_panel(cx))
                     )
                     .when(self.layout_editor.editing(), |panel| {
                         panel.child(
@@ -735,10 +735,16 @@ impl Workspace {
                                     div()
                                         .px_2()
                                         .py_1()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
                                         .rounded(radius)
                                         .bg(colors.sidebar)
                                         .text_sm()
-                                        .child(crate::locale::tr("layout.drag_hint")),
+                                        .child(tr("layout.drag_hint"))
+                                        .child(div().text_xs().text_color(colors.muted_foreground).child(
+                                            crate::locale::tf!("layout.panel_width", width = crate::locale::number(width.round() as u64)),
+                                        )),
                                 )
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
@@ -747,11 +753,12 @@ impl Workspace {
                                     }),
                                 ),
                         )
+                        .child(self.account_resize_grips(cx))
                     }),
             )
     }
 
-    fn account_panel(&self, cx: &mut Context<Self>, unified: bool) -> impl IntoElement {
+    fn account_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let user = &self
             .session
             .as_ref()
@@ -759,7 +766,6 @@ impl Workspace {
             .user;
         let theme = Theme::global(cx);
         let colors = theme.colors;
-        let radius = theme.radius;
         let name = user.label().to_owned();
         let popup_surface = self.account_popup_surface.entity_id();
         let account_trigger = self.popover_triggers.account.clone();
@@ -791,138 +797,136 @@ impl Workspace {
                 .into_any_element()
         };
 
-        div().flex_shrink_0().p_2().child(
-            div()
-                .id("account-panel")
-                .flex()
-                .items_center()
-                .gap_1()
-                .p_1()
-                .rounded(radius)
-                .bg(colors.background)
-                .when(!unified, |panel| panel.border_1().border_color(colors.border))
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(
-                            Button::new("my-profile")
-                                .ghost()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .h(px(44.0))
-                                .px_2()
-                                .justify_start()
-                                // The account is labelled; no hover tooltip can linger after opening the profile.
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .min_w(px(0.0))
-                                        .gap_2()
-                                        .child(div().relative().flex_shrink_0().child(avatar))
-                                        .child(
-                                            div()
-                                                .min_w(px(0.0))
-                                                .flex()
-                                                .flex_col()
-                                                .items_start()
-                                                .child(
-                                                    div()
-                                                        .max_w_full()
-                                                        .truncate()
-                                                        .text_sm()
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .child(name),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .max_w_full()
-                                                        .truncate()
-                                                        .text_xs()
-                                                        .text_color(colors.muted_foreground)
-                                                        .child(format!("@{}", user.username)),
-                                                ),
-                                        ),
-                                )
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.dismiss_mini_profile_now(window, cx);
-                                    view.toggle_account_mini(cx);
-                                })),
-                        )
-                        .child(
-                            gpui::canvas(
-                                move |bounds, window, _| {
-                                    if let Ok(mut stored) = account_trigger.lock() {
-                                        if *stored != Some(bounds) {
-                                            *stored = Some(bounds);
-                                            window.on_next_frame(move |_, cx| {
-                                                cx.notify(popup_surface)
-                                            });
-                                        }
-                                    }
-                                },
-                                |_, _, _, _| {},
+        div()
+            .id("account-panel")
+            .w_full()
+            .h(px(ACCOUNT_ROW_HEIGHT))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        Button::new("my-profile")
+                            .ghost()
+                            .row()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .h(px(44.0))
+                            .px_1()
+                            .py_0()
+                            .justify_center()
+                            // The account is labelled; no hover tooltip can linger after opening the profile.
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .gap_2()
+                                    .child(div().relative().flex_shrink_0().child(avatar))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .flex_col()
+                                            .items_start()
+                                            .child(
+                                                div()
+                                                    .max_w_full()
+                                                    .truncate()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .child(name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .max_w_full()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(colors.muted_foreground)
+                                                    .child(format!("@{}", user.username)),
+                                            ),
+                                    ),
                             )
-                            .absolute()
-                            .inset_0(),
-                        ),
-                )
-                // Presence is managed only from the persistent account bar.
-                // Opening the mini-profile must never hide this control.
-                .child(
-                    div()
-                        .relative()
-                        .flex_shrink_0()
-                        .child(
-                            Button::new("my-presence")
-                                .ghost()
-                                .size(px(34.))
-                                .p_0()
-                                .child(super::people::presence_indicator(
-                                    self.own_presence_status(),
-                                    px(18.),
-                                    cx,
-                                ))
-                                .disabled(self.presence_pending)
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.dismiss_mini_profile_now(window, cx);
-                                    view.account_mini_open = false;
-                                    view.presence_menu_open = !view.presence_menu_open;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            gpui::canvas(
-                                move |bounds, window, _| {
-                                    if let Ok(mut stored) = presence_trigger.lock() {
-                                        if *stored != Some(bounds) {
-                                            *stored = Some(bounds);
-                                            window.on_next_frame(move |_, cx| {
-                                                cx.notify(popup_surface)
-                                            });
-                                        }
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.dismiss_mini_profile_now(window, cx);
+                                view.toggle_account_mini(cx);
+                            })),
+                    )
+                    .child(
+                        gpui::canvas(
+                            move |bounds, window, _| {
+                                if let Ok(mut stored) = account_trigger.lock() {
+                                    if *stored != Some(bounds) {
+                                        *stored = Some(bounds);
+                                        window.on_next_frame(move |_, cx| cx.notify(popup_surface));
                                     }
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .inset_0(),
-                        ),
-                )
-                .child(
-                    Button::new("settings")
-                        .ghost()
-                        .size(px(34.0))
-                        .p_0()
-                        .child(action_icon(SETTINGS).size(px(18.0)))
-                        // Avoid stale native tooltip when this button opens a modal.
-                        .on_click(
-                            cx.listener(|view, _, window, cx| view.show_settings(window, cx)),
-                        ),
-                ),
-        )
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    ),
+            )
+            // Presence is managed only from the persistent account bar.
+            // Opening the mini-profile must never hide this control.
+            .child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .child(
+                        Button::new("my-presence")
+                            .ghost()
+                            .size(px(30.))
+                            .p_0()
+                            .child(super::people::presence_indicator(
+                                self.own_presence_status(),
+                                px(18.),
+                                cx,
+                            ))
+                            .disabled(self.presence_pending)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.dismiss_mini_profile_now(window, cx);
+                                view.account_mini_open = false;
+                                view.presence_menu_open = !view.presence_menu_open;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        gpui::canvas(
+                            move |bounds, window, _| {
+                                if let Ok(mut stored) = presence_trigger.lock() {
+                                    if *stored != Some(bounds) {
+                                        *stored = Some(bounds);
+                                        window.on_next_frame(move |_, cx| cx.notify(popup_surface));
+                                    }
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    ),
+            )
+            .child(
+                Button::new("settings")
+                    .ghost()
+                    .size(px(30.0))
+                    .flex_shrink_0()
+                    .p_0()
+                    .child(action_icon(SETTINGS).size(px(18.0)))
+                    // Avoid stale native tooltip when this button opens a modal.
+                    .on_click(cx.listener(|view, _, window, cx| view.show_settings(window, cx))),
+            )
     }
 
     /// Toggle the single account popover. Switching channels or servers does

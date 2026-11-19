@@ -89,8 +89,9 @@ impl AppShell {
                     // Save the history position before the native window and its
                     // measured list geometry are destroyed.
                     if let Some(workspace) = workspace_on_close.borrow().clone() {
-                        let _ = workspace.update(cx, |workspace, _| {
+                        let _ = workspace.update(cx, |workspace, cx| {
                             workspace.persist_navigation();
+                            workspace.close_media_player_now(cx);
                         });
                     }
                     // Detach before the native window disappears, so a message

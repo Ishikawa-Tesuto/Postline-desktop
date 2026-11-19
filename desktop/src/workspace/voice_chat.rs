@@ -89,6 +89,7 @@ impl Workspace {
     pub(super) fn open_floating_voice_chat(&mut self, room: Channel, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = room.linked_text_channel_id.as_ref().filter(|id| !id.is_empty()).cloned() else { return; };
         if self.session.is_none() { return; }
+        self.close_media_on(super::media_player::Surface::VoiceChat, cx);
         self.voice_chat.stop();
         self.voice_chat.input.update(cx, |input, cx| input.set_value("", window, cx));
         self.voice_chat.open = true;
@@ -128,12 +129,18 @@ impl Workspace {
                             view.voice_chat.loading = false;
                             view.voice_chat.error = None;
                         }
-                        GatewayEvent::Delta(delta) => { view.voice_chat.messages.apply(delta); }
+                        GatewayEvent::Delta(delta) => {
+                            if matches!(&delta, postline_core::Delta::Delete(_)) {
+                                view.close_media_for_message(delta.id(), cx);
+                            }
+                            view.voice_chat.messages.apply(delta);
+                        }
                         GatewayEvent::Retrying(error) | GatewayEvent::Stopped(error) => {
                             view.voice_chat.loading = false;
                             view.voice_chat.error = Some(error);
                         }
                         GatewayEvent::ChannelUnavailable => {
+                            view.close_media_on(super::media_player::Surface::VoiceChat, cx);
                             view.voice_chat.error = Some(tr("channels.channel_is_no_longer_available").to_string());
                             view.voice_chat.loading = false;
                         }
@@ -151,6 +158,7 @@ impl Workspace {
     }
 
     pub(super) fn close_floating_voice_chat(&mut self, cx: &mut Context<Self>) {
+        self.close_media_on(super::media_player::Surface::VoiceChat, cx);
         self.voice_chat.stop();
         cx.notify();
     }
@@ -271,9 +279,17 @@ impl Workspace {
                         .when(!message.content.is_empty(), |row| {
                             row.child(div().text_sm().child(message.content.clone()))
                         })
-                        .children(message.media.iter().map(|media| {
+                        .children(message.media.iter().enumerate().map(|(index, media)| {
                             super::attachments::media_card(
-                                media, Some(message.id), cx.weak_entity(), self, cx,
+                                media,
+                                super::media_player::Location {
+                                    surface: super::media_player::Surface::VoiceChat,
+                                    message: message.id,
+                                    index,
+                                },
+                                cx.weak_entity(),
+                                self,
+                                cx,
                             )
                         }))
                 })))

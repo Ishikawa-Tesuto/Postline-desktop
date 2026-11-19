@@ -2,24 +2,52 @@ use super::{
     controls,
     media_player_backend::{Command, Phase, Status, Worker},
     media_player_format::{Format, Kind},
+    media_previews,
     motion::Motion,
     Workspace,
 };
 use crate::{appearance::AppearancePreferences, locale::tr, server_icons as icons};
 use gpui::{
-    div, img, prelude::*, px, Context, DismissEvent, Entity, FocusHandle, IntoElement, MouseButton,
-    Render, RenderImage, Subscription, Task, WeakEntity, Window,
+    canvas, div, prelude::*, px, App, Context, Corners, Div, Entity, FocusHandle, ObjectFit,
+    Pixels, Render, RenderImage, Subscription, Task, WeakEntity, Window,
 };
 use gpui_component::{
+    button::ButtonVariants,
     slider::{Slider, SliderEvent, SliderState, SliderValue},
     Disableable, Theme,
 };
 use std::{sync::Arc, time::Duration};
 
+pub(super) const CARD_WIDTH: f32 = 400.;
+const INLINE_VIDEO_MAX_HEIGHT: f32 = 320.;
+const INLINE_VIDEO_MIN_CONTROL_WIDTH: f32 = 180.;
+const DEFAULT_VIDEO_ASPECT: f32 = 16. / 9.;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Surface {
+    History,
+    Inbox,
+    VoiceChat,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Location {
+    pub surface: Surface,
+    pub message: u64,
+    pub index: usize,
+}
+
 pub(super) struct Opened {
     pub view: Entity<Player>,
-    _dismiss: Subscription,
-    restore: Option<FocusHandle>,
+    pub expanded: bool,
+    location: Location,
+    source: String,
+    _actions: Subscription,
+}
+
+enum Action {
+    Resize,
+    Close,
 }
 
 pub(super) struct Player {
@@ -28,6 +56,7 @@ pub(super) struct Player {
     workspace: WeakEntity<Workspace>,
     kind: Kind,
     focus: FocusHandle,
+    expanded: bool,
     motion: Motion,
     seek: Entity<SliderState>,
     volume: Entity<SliderState>,
@@ -37,113 +66,409 @@ pub(super) struct Player {
     status: Status,
     download_failed: bool,
     frame: Option<Arc<RenderImage>>,
+    poster: Option<Arc<RenderImage>>,
+    metadata_aspect: Option<f32>,
 }
 
-impl gpui::EventEmitter<DismissEvent> for Player {}
+impl gpui::EventEmitter<Action> for Player {}
 
 impl Workspace {
-    pub(super) fn open_media_player(
+    fn open_media_player(
         &mut self,
-        source: String,
-        name: String,
+        location: Location,
+        media: postline_core::Media,
         format: Format,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let source = media.source().to_owned();
         if self.session.is_none() || !self.api.can_play_attachment(&source) {
             return;
         }
         self.dismiss_context_menu_now(window, cx);
-        self.close_media_player_now(window, cx);
-        let restore = window.focused(cx);
-        let animated = cx.global::<AppearancePreferences>().options.animate_modals;
+        self.close_media_player_now(cx);
         let workspace = cx.weak_entity();
-        let view = cx.new(|cx| Player::new(name, source, workspace, format.kind, animated, cx));
+        let poster = self.attachments.video_previews.poster(&source);
+        let view = cx.new(|cx| Player::new(&media, workspace, format.kind, poster, cx));
         view.read(cx).focus.focus(window);
-        let dismiss = cx.subscribe_in(
-            &view,
-            window,
-            |workspace, player, _: &DismissEvent, window, cx| {
-                workspace.request_media_close(&player, window, cx);
-            },
-        );
+        let actions = cx.subscribe_in(&view, window, |workspace, player, action, window, cx| {
+            if !workspace
+                .media_player
+                .as_ref()
+                .is_some_and(|open| &open.view == player)
+            {
+                return;
+            }
+            match action {
+                Action::Resize => workspace.resize_media_player(window, cx),
+                Action::Close => workspace.close_media_player_now(cx),
+            }
+        });
         view.update(cx, |player, cx| {
             player.start(self.api.clone(), self.runtime.clone(), format, window, cx);
         });
         self.media_player = Some(Opened {
             view,
-            _dismiss: dismiss,
-            restore,
+            expanded: false,
+            location,
+            source,
+            _actions: actions,
         });
+        self.refresh_media_card(location);
         cx.notify();
     }
 
-    fn request_media_close(
-        &mut self,
-        player: &Entity<Player>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self
-            .media_player
-            .as_ref()
-            .is_some_and(|open| &open.view == player)
-            || player.read(cx).motion.closing()
-        {
+    fn resize_media_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.media_player else {
+            return;
+        };
+        let animated = cx.global::<AppearancePreferences>().options.animate_modals;
+        if !open.expanded {
+            open.expanded = true;
+            let location = open.location;
+            open.view.update(cx, |player, cx| {
+                player.expanded = true;
+                player.motion = Motion::new(animated, 140, 110);
+                player.focus.focus(window);
+                cx.notify();
+            });
+            self.refresh_media_card(location);
+            cx.notify();
             return;
         }
-        let animated = cx.global::<AppearancePreferences>().options.animate_modals;
-        let duration = player.update(cx, |player, cx| {
-            player.stop();
+
+        let id = open.view.entity_id();
+        if open.view.read(cx).motion.closing() {
+            return;
+        }
+        let duration = open.view.update(cx, |player, cx| {
             let duration = player.motion.close(animated);
             cx.notify();
             duration
         });
-        let Some(duration) = duration else {
-            self.close_media_player_now(window, cx);
-            return;
-        };
-        let id = player.entity_id();
-        let timer = cx.background_executor().timer(duration);
-        cx.spawn_in(window, async move |view, cx| {
-            timer.await;
-            let _ = view.update_in(cx, |view, window, cx| {
-                if view
-                    .media_player
-                    .as_ref()
-                    .is_some_and(|open| open.view.entity_id() == id)
-                {
-                    view.close_media_player_now(window, cx);
-                }
-            });
-        })
-        .detach();
+        if let Some(duration) = duration {
+            let timer = cx.background_executor().timer(duration);
+            cx.spawn_in(window, async move |view, cx| {
+                timer.await;
+                let _ = view.update_in(cx, |view, window, cx| {
+                    view.collapse_media_player(id, window, cx)
+                });
+            })
+            .detach();
+        } else {
+            self.collapse_media_player(id, window, cx);
+        }
     }
 
-    pub(super) fn close_media_player_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn collapse_media_player(
+        &mut self,
+        id: gpui::EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = self
+            .media_player
+            .as_mut()
+            .filter(|open| open.view.entity_id() == id)
+        else {
+            return;
+        };
+        open.expanded = false;
+        let location = open.location;
+        open.view.update(cx, |player, cx| {
+            player.expanded = false;
+            player.focus.focus(window);
+            cx.notify();
+        });
+        self.refresh_media_card(location);
+        cx.notify();
+    }
+
+    pub(super) fn close_media_on(&mut self, surface: Surface, cx: &mut Context<Self>) {
+        if self
+            .media_player
+            .as_ref()
+            .is_some_and(|open| open.location.surface == surface)
+        {
+            self.close_media_player_now(cx);
+        }
+    }
+
+    pub(super) fn close_media_for_message(&mut self, message: u64, cx: &mut Context<Self>) {
+        if self
+            .media_player
+            .as_ref()
+            .is_some_and(|open| open.location.message == message)
+        {
+            self.close_media_player_now(cx);
+        }
+    }
+
+    pub(crate) fn close_media_player_now(&mut self, cx: &mut Context<Self>) {
         let Some(open) = self.media_player.take() else {
             return;
         };
         open.view.update(cx, |player, cx| {
             player.stop();
             if let Some(frame) = player.frame.take() {
-                cx.drop_image(frame, Some(window));
+                // Release after any window update so its atlas is back in App.
+                cx.defer(move |cx| cx.drop_image(frame, None));
             }
+            cx.notify();
         });
-        if let Some(focus) = open.restore {
-            focus.focus(window);
-        }
+        self.refresh_media_card(open.location);
         cx.notify();
     }
+
+    pub(super) fn apply_video_poster(
+        &self,
+        source: &str,
+        poster: Arc<RenderImage>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(open) = self
+            .media_player
+            .as_ref()
+            .filter(|open| open.source == source)
+        {
+            open.view.update(cx, |player, cx| {
+                if player.frame.is_none() {
+                    player.poster = Some(poster);
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    fn refresh_media_card(&self, location: Location) {
+        if location.surface == Surface::History {
+            if let Some(index) = self
+                .timeline
+                .items()
+                .iter()
+                .position(|m| m.id == location.message)
+            {
+                self.refresh_message_row(index);
+            }
+        }
+    }
+}
+
+fn card_frame(cx: &App) -> Div {
+    let theme = Theme::global(cx);
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(theme.colors.sidebar)
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(theme.colors.border)
+}
+
+fn video_surface(aspect: Option<f32>, cx: &App) -> Div {
+    div()
+        .relative()
+        .w_full()
+        .flex_shrink_0()
+        .overflow_hidden()
+        .bg(gpui::rgb(0x121217))
+        .text_color(gpui::rgb(0xf5f5f8))
+        .map(|mut frame| {
+            frame.style().aspect_ratio = aspect;
+            frame
+        })
+        .rounded(Theme::global(cx).radius)
+}
+
+fn video_frame(frame: Arc<RenderImage>, radius: Pixels) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |viewport, (), window, _| {
+            if viewport.size.width <= px(0.) || viewport.size.height <= px(0.) {
+                return;
+            }
+            let bounds = ObjectFit::Contain.get_bounds(viewport, frame.size(0));
+            let corners = Corners::all(radius).clamp_radii_for_quad_size(bounds.size);
+            let _ = window.paint_image(bounds, corners, frame, 0, false);
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+fn video_aspect(frame: Option<&RenderImage>, metadata: Option<f32>) -> f32 {
+    frame.map_or_else(
+        || metadata.unwrap_or(DEFAULT_VIDEO_ASPECT),
+        |frame| {
+            let size = frame.size(0);
+            u32::from(size.width) as f32 / u32::from(size.height) as f32
+        },
+    )
+}
+
+fn metadata_aspect(media: &postline_core::Media) -> Option<f32> {
+    match (media.width, media.height) {
+        (Some(width), Some(height)) if width > 0 && height > 0 => {
+            Some(width as f32 / height as f32)
+        }
+        _ => None,
+    }
+}
+
+fn inline_video_width(aspect: f32) -> Pixels {
+    px((INLINE_VIDEO_MAX_HEIGHT * aspect).clamp(INLINE_VIDEO_MIN_CONTROL_WIDTH, CARD_WIDTH))
+}
+
+fn video_download(button: crate::ui::controls::Button, cx: &App) -> Div {
+    let theme = Theme::global(cx);
+    div()
+        .absolute()
+        .top(px(4.))
+        .right(px(4.))
+        .bg(theme.colors.sidebar.opacity(0.88))
+        .rounded(theme.radius)
+        .child(button.size(px(26.)).min_w(px(26.)))
+}
+
+fn save_button(
+    workspace: WeakEntity<Workspace>,
+    source: String,
+    name: String,
+) -> crate::ui::controls::Button {
+    controls::icon_action("media-save", tr("attachments.save"), icons::DOWNLOAD).on_click(
+        move |_, window, cx| {
+            cx.stop_propagation();
+            let _ = workspace.update(cx, |view, cx| {
+                view.save_source_file(source.clone(), name.clone(), window, cx);
+            });
+        },
+    )
+}
+
+fn title_row(name: String, kind: Kind) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .child(
+            icons::action_icon(match kind {
+                Kind::Video => icons::MONITOR,
+                Kind::Audio => icons::HEADPHONES,
+            })
+            .size(px(16.))
+            .flex_shrink_0(),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .text_sm()
+                .child(name),
+        )
+}
+
+pub(super) fn card(
+    location: Location,
+    media: &postline_core::Media,
+    format: Format,
+    view: WeakEntity<Workspace>,
+    workspace: &Workspace,
+    cx: &App,
+) -> impl IntoElement {
+    let source = media.source().to_owned();
+    let name = media.name().to_owned();
+    let active = workspace
+        .media_player
+        .as_ref()
+        .filter(|open| open.location == location && open.source == source);
+    let video = format.kind == Kind::Video;
+    let poster = workspace.attachments.video_previews.poster(&source);
+    let aspect = video_aspect(poster.as_deref(), metadata_aspect(media));
+    let revision = workspace.account_revision;
+    let channel_revision = workspace.channel_revision;
+    let open = {
+        let view = view.clone();
+        let media = media.clone();
+        move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+            cx.stop_propagation();
+            let _ = view.update(cx, |view, cx| {
+                if view.account_revision == revision && view.channel_revision == channel_revision {
+                    view.open_media_player(location, media.clone(), format, window, cx);
+                }
+            });
+        }
+    };
+    let label = if video {
+        tr("media_player.open_video")
+    } else {
+        tr("media_player.open_audio")
+    };
+    let save = save_button(view.clone(), source.clone(), name.clone());
+    div()
+        .id(gpui::SharedString::from(format!(
+            "media-card-{}-{}",
+            location.message, location.index
+        )))
+        .w(px(CARD_WIDTH))
+        .max_w_full()
+        .min_w(px(0.))
+        .map(|card| {
+            let surface = if let Some(open) = active.filter(|open| !open.expanded) {
+                open.view.clone().into_any_element()
+            } else {
+                let play = controls::icon_action("media-play", label, icons::PLAY)
+                    .on_click(open)
+                    .disabled(active.is_some());
+                if video {
+                    let theme = Theme::global(cx);
+                    let request =
+                        (active.is_none() && poster.is_none()).then(|| media_previews::Probe {
+                            source,
+                            format,
+                            workspace: view,
+                        });
+                    video_surface(Some(aspect), cx)
+                        .w(inline_video_width(aspect))
+                        .max_w_full()
+                        .max_h(px(INLINE_VIDEO_MAX_HEIGHT))
+                        .when_some(poster, |surface, frame| {
+                            surface.child(video_frame(frame, theme.radius))
+                        })
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(play.primary().size(px(40.))),
+                        )
+                        .child(video_download(save, cx))
+                        .children(request)
+                        .into_any_element()
+                } else {
+                    card_frame(cx)
+                        .child(title_row(name, format.kind).child(play).child(save))
+                        .into_any_element()
+                }
+            };
+            card.child(surface)
+        })
 }
 
 impl Player {
     fn new(
-        name: String,
-        source: String,
+        media: &postline_core::Media,
         workspace: WeakEntity<Workspace>,
         kind: Kind,
-        animated: bool,
+        poster: Option<Arc<RenderImage>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let seek = cx.new(|_| SliderState::new().step(0.1));
@@ -161,12 +486,13 @@ impl Player {
         })
         .detach();
         Self {
-            name,
-            source,
+            name: media.name().to_owned(),
+            source: media.source().to_owned(),
             workspace,
             kind,
             focus: cx.focus_handle(),
-            motion: Motion::new(animated, 140, 110),
+            expanded: false,
+            motion: Motion::new(false, 140, 110),
             seek,
             volume,
             download: None,
@@ -175,7 +501,17 @@ impl Player {
             status: Status::default(),
             download_failed: false,
             frame: None,
+            poster,
+            metadata_aspect: metadata_aspect(media),
         }
+    }
+
+    fn picture(&self) -> Option<&Arc<RenderImage>> {
+        self.frame.as_ref().or(self.poster.as_ref())
+    }
+
+    fn aspect(&self) -> f32 {
+        video_aspect(self.picture().map(Arc::as_ref), self.metadata_aspect)
     }
 
     fn start(
@@ -239,8 +575,22 @@ impl Player {
         }
         self.status = status;
         if let Some(frame) = frame {
+            let aspect_changed = self.aspect() != video_aspect(Some(&frame), self.metadata_aspect);
             if let Some(previous) = self.frame.replace(frame) {
                 cx.drop_image(previous, Some(window));
+            }
+            if aspect_changed && !self.expanded {
+                let player_id = cx.entity_id();
+                let _ = self.workspace.update(cx, |workspace, cx| {
+                    if let Some(open) = workspace
+                        .media_player
+                        .as_ref()
+                        .filter(|open| open.view.entity_id() == player_id)
+                    {
+                        workspace.refresh_media_card(open.location);
+                        cx.notify();
+                    }
+                });
             }
         }
         if changed {
@@ -285,8 +635,22 @@ impl Player {
         }
     }
 
+    fn status_label(&self) -> Option<&'static str> {
+        if self.download_failed {
+            return Some(tr("media_player.download_failed"));
+        }
+        match self.status.phase {
+            Phase::Loading => Some(tr("media_player.loading")),
+            Phase::Failed => Some(tr("media_player.playback_failed")),
+            Phase::MissingLibrary => Some(tr("media_player.engine_missing")),
+            Phase::Ready => None,
+        }
+    }
+
     fn controls(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = Theme::global(cx);
+        let video = self.kind == Kind::Video;
+        let compact = video && !self.expanded;
         let (label, icon) = match (self.status.ended, self.status.paused) {
             (true, _) => (tr("media_player.replay"), icons::PLAY),
             (false, true) => (tr("media_player.play"), icons::PLAY),
@@ -297,15 +661,55 @@ impl Player {
         } else {
             (tr("media_player.mute"), icons::HEADPHONES)
         };
-        let ready = self.status.phase == Phase::Ready && !self.motion.closing();
+        let ready = self.status.phase == Phase::Ready;
+        let resize_label = if self.expanded {
+            tr("media_player.collapse_video")
+        } else {
+            tr("media_player.expand_video")
+        };
         div()
             .w_full()
+            .flex_shrink_0()
             .flex()
-            .flex_col()
-            .gap_2()
+            .when(!video, |row| row.flex_wrap())
+            .when(video, |row| {
+                row.absolute()
+                    .bottom_0()
+                    .left_0()
+                    .bg(theme.colors.sidebar.opacity(0.9))
+            })
+            .items_center()
+            .when(!compact, |row| row.gap_x_2())
+            .when(compact, |row| row.gap_x_1())
+            .gap_y_1()
+            .when(!compact, |row| row.px_2().py_1())
+            .when(compact, |row| row.px_1())
+            .child(
+                controls::icon_action("media-toggle", label, icon)
+                    .when(compact, compact_media_button)
+                    .disabled(!ready)
+                    .on_click(cx.listener(|player, _, _, cx| {
+                        cx.stop_propagation();
+                        player.send(Command::TogglePause);
+                    })),
+            )
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .when(compact, |time| time.text_size(px(10.)))
+                    .when(!compact, |time| time.text_xs())
+                    .child(format!(
+                        "{} / {}",
+                        timestamp(self.status.time),
+                        timestamp(self.status.duration)
+                    )),
+            )
             .child(
                 div()
                     .id("playback-position")
+                    .flex_1()
+                    .min_w(px(if compact { 24. } else { 40. }))
                     .h(px(22.))
                     .flex()
                     .items_center()
@@ -325,49 +729,143 @@ impl Player {
             )
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        controls::icon_action("media-toggle", label, icon)
-                            .disabled(!ready)
-                            .on_click(
-                                cx.listener(|player, _, _, _| player.send(Command::TogglePause)),
-                            ),
-                    )
-                    .child(div().flex_1().text_xs().child(format!(
-                        "{} / {}",
-                        timestamp(self.status.time),
-                        timestamp(self.status.duration)
-                    )))
+                    .id("media-sound")
+                    .flex_shrink_0()
+                    .when(compact, |sound| {
+                        sound.on_scroll_wheel(cx.listener(
+                            |player, event: &gpui::ScrollWheelEvent, window, cx| {
+                                let delta = f32::from(event.delta.pixel_delta(px(16.)).y);
+                                if delta != 0. && player.status.phase == Phase::Ready {
+                                    player.adjust_volume(delta.signum() * 5., window, cx);
+                                    cx.stop_propagation();
+                                }
+                            },
+                        ))
+                    })
                     .child(
                         controls::icon_action("media-mute", mute_label, mute_icon)
-                            .disabled(!ready)
-                            .on_click(
-                                cx.listener(|player, _, _, _| player.send(Command::ToggleMute)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("media-volume")
-                            .w(px(72.))
-                            .h(px(22.))
-                            .flex()
-                            .items_center()
-                            .tooltip(|window, cx| {
-                                gpui_component::tooltip::Tooltip::new(tr("media_player.volume"))
-                                    .rounded(Theme::global(cx).radius)
-                                    .build(window, cx)
+                            .when(compact, |button| {
+                                compact_media_button(button).tooltip(format!(
+                                    "{} · {}",
+                                    mute_label,
+                                    tr("media_player.volume_wheel")
+                                ))
                             })
-                            .child(
-                                Slider::new(&self.volume)
-                                    .horizontal()
-                                    .rounded(theme.radius)
-                                    .disabled(!ready),
-                            ),
+                            .disabled(!ready)
+                            .on_click(cx.listener(|player, _, _, cx| {
+                                cx.stop_propagation();
+                                player.send(Command::ToggleMute);
+                            })),
                     ),
             )
+            .when(!compact, |row| {
+                row.child(
+                    div()
+                        .id("media-volume")
+                        .w(px(54.))
+                        .h(px(22.))
+                        .flex()
+                        .items_center()
+                        .tooltip(|window, cx| {
+                            gpui_component::tooltip::Tooltip::new(tr("media_player.volume"))
+                                .rounded(Theme::global(cx).radius)
+                                .build(window, cx)
+                        })
+                        .child(
+                            Slider::new(&self.volume)
+                                .horizontal()
+                                .rounded(theme.radius)
+                                .disabled(!ready),
+                        ),
+                )
+            })
+            .when(video, |row| {
+                row.child(
+                    controls::icon_action("media-resize", resize_label, icons::FIT)
+                        .when(compact, compact_media_button)
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(Action::Resize);
+                        })),
+                )
+            })
     }
+
+    fn adjust_volume(&self, delta: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let SliderValue::Single(current) = self.volume.read(cx).value() else {
+            return;
+        };
+        let value = (current + delta).clamp(0., 100.);
+        if current != value {
+            self.volume
+                .update(cx, |slider, cx| slider.set_value(value, window, cx));
+            self.send(Command::Volume(f64::from(value)));
+        }
+    }
+
+    fn panel(&self, cx: &Context<Self>) -> Div {
+        let theme = Theme::global(cx);
+        let save = save_button(
+            self.workspace.clone(),
+            self.source.clone(),
+            self.name.clone(),
+        );
+        let label = self.status_label();
+        if self.kind == Kind::Video {
+            return video_surface((!self.expanded).then(|| self.aspect()), cx)
+                .when(self.expanded, |surface| surface.size_full())
+                .when(!self.expanded, |surface| {
+                    surface.max_h(px(INLINE_VIDEO_MAX_HEIGHT))
+                })
+                .when_some(self.picture().cloned(), |surface, frame| {
+                    surface.child(video_frame(frame, theme.radius))
+                })
+                .when_some(label, |surface, label| {
+                    surface.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .p_2()
+                            .text_center()
+                            .text_sm()
+                            .child(label),
+                    )
+                })
+                .child(video_download(save, cx))
+                .child(self.controls(cx));
+        }
+
+        let stop = controls::icon_action("media-close", tr("common.close"), icons::CLOSE).on_click(
+            cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+                cx.emit(Action::Close);
+            }),
+        );
+        card_frame(cx)
+            .child(self.controls(cx))
+            .child(
+                title_row(self.name.clone(), self.kind)
+                    .child(save)
+                    .child(stop),
+            )
+            .when_some(label, |panel, label| {
+                panel.child(
+                    div()
+                        .px_2()
+                        .pb_2()
+                        .text_sm()
+                        .text_color(theme.colors.muted_foreground)
+                        .child(label),
+                )
+            })
+    }
+}
+
+fn compact_media_button(button: crate::ui::controls::Button) -> crate::ui::controls::Button {
+    button.size(px(24.)).min_w(px(24.)).p_0().flex_shrink_0()
 }
 
 impl Drop for Player {
@@ -378,54 +876,23 @@ impl Drop for Player {
 
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::global(cx);
-        let colors = theme.colors;
-        let progress = self.motion.frame(window, cx.entity_id());
-        let video = self.kind == Kind::Video;
-        let title = if video {
-            tr("media_player.video")
-        } else {
-            tr("media_player.audio")
-        };
-        let size = window.viewport_size();
-        let width = if video { 900. } else { 460. };
-        let width = (f32::from(size.width) - 32.).max(1.).min(width);
-        let picture_height = ((width - 26.) * 9. / 16.)
-            .min((f32::from(size.height) - 184.).max(1.))
-            .max(1.);
-        let status_label = if self.download_failed {
-            Some(tr("media_player.download_failed"))
-        } else {
-            match self.status.phase {
-                Phase::Loading => Some(tr("media_player.loading")),
-                Phase::Failed => Some(tr("media_player.playback_failed")),
-                Phase::MissingLibrary => Some(tr("media_player.engine_missing")),
-                Phase::Ready => None,
-            }
-        };
-        let frame = self.frame.clone();
-        let workspace = self.workspace.clone();
-        let source = self.source.clone();
-        let name = self.name.clone();
-        div()
+        let layer = div()
             .id("attachment-player")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
             .track_focus(&self.focus)
-            .tab_group()
             .key_context("PostlineAttachmentPlayer")
             .on_key_down(
                 cx.listener(|player, event: &gpui::KeyDownEvent, window, cx| {
                     let command = match event.keystroke.key.as_str() {
                         "escape" => {
-                            cx.emit(DismissEvent);
+                            cx.emit(if player.expanded {
+                                Action::Resize
+                            } else {
+                                Action::Close
+                            });
                             cx.stop_propagation();
                             return;
                         }
-                        "tab" => {
+                        "tab" if player.expanded => {
                             player.cycle_focus(event.keystroke.modifiers.shift, window, cx);
                             cx.stop_propagation();
                             return;
@@ -433,129 +900,43 @@ impl Render for Player {
                         "space" if player.focus.is_focused(window) => Command::TogglePause,
                         "left" => Command::SeekRelative(-5.),
                         "right" => Command::SeekRelative(5.),
+                        "up" | "down" if player.status.phase == Phase::Ready => {
+                            let step = if event.keystroke.key == "up" { 5. } else { -5. };
+                            player.adjust_volume(step, window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
                         _ => return,
                     };
                     player.send(command);
                     cx.stop_propagation();
                 }),
-            )
+            );
+
+        if !self.expanded {
+            return layer
+                .w_full()
+                .when(self.kind == Kind::Video, |layer| {
+                    layer.max_w(inline_video_width(self.aspect()))
+                })
+                .child(self.panel(cx))
+                .into_any_element();
+        }
+
+        let progress = self.motion.frame(window, cx.entity_id());
+        layer
+            .absolute()
+            .inset_0()
+            .occlude()
+            .tab_group()
             .child(
                 div()
-                    .id("attachment-player-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .bg(gpui::rgba(0x000000bb))
+                    .id("attachment-player-expanded")
+                    .size_full()
                     .opacity(progress)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _, _, cx| {
-                            cx.emit(DismissEvent);
-                            cx.stop_propagation();
-                        }),
-                    ),
+                    .child(self.panel(cx)),
             )
-            .child(
-                div()
-                    .id("attachment-player-panel")
-                    .relative()
-                    .occlude()
-                    .w(px(width))
-                    .max_h_full()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_3()
-                    .overflow_y_scroll()
-                    .rounded(theme.radius_lg)
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.background)
-                    .opacity(progress)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                icons::action_icon(if video {
-                                    icons::MONITOR
-                                } else {
-                                    icons::HEADPHONES
-                                })
-                                .size(px(20.))
-                                .flex_shrink_0(),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(colors.muted_foreground)
-                                            .child(title),
-                                    )
-                                    .child(div().truncate().text_sm().child(self.name.clone())),
-                            )
-                            .child(
-                                controls::icon_action(
-                                    "media-save",
-                                    tr("attachments.save"),
-                                    icons::DOWNLOAD,
-                                )
-                                .on_click(move |_, window, cx| {
-                                    let _ = workspace.update(cx, |view, cx| {
-                                        view.save_source_file(
-                                            source.clone(),
-                                            name.clone(),
-                                            window,
-                                            cx,
-                                        )
-                                    });
-                                }),
-                            )
-                            .child(
-                                controls::icon_action(
-                                    "media-close",
-                                    tr("common.close"),
-                                    icons::CLOSE,
-                                )
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
-                            ),
-                    )
-                    .when(video, |panel| {
-                        panel.child(
-                            div()
-                                .h(px(picture_height))
-                                .w_full()
-                                .flex_shrink_0()
-                                .relative()
-                                .overflow_hidden()
-                                .rounded(theme.radius)
-                                .bg(gpui::rgb(0x000000))
-                                .when_some(frame, |picture, frame| {
-                                    picture.child(
-                                        img(frame)
-                                            .size_full()
-                                            .object_fit(gpui::ObjectFit::Contain)
-                                            .rounded(theme.radius),
-                                    )
-                                }),
-                        )
-                    })
-                    .when_some(status_label, |panel, text| {
-                        panel.child(
-                            div()
-                                .text_sm()
-                                .text_color(colors.muted_foreground)
-                                .child(text),
-                        )
-                    })
-                    .child(self.controls(cx)),
-            )
+            .into_any_element()
     }
 }
 

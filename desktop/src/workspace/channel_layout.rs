@@ -151,6 +151,7 @@ impl Workspace {
                             .is_some_and(|channel| Some(channel.id.as_str()) == current);
                         view.channels = channels;
                         view.categories = categories;
+                        view.refresh_voice_roster(cx);
                         match chosen {
                             Some(channel) if channel.is_voice() => view.open_voice_room(channel, window, cx),
                             Some(channel) if same => view.channel = Some(channel),

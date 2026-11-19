@@ -67,7 +67,9 @@ impl Workspace {
         let modifiers = keys.modifiers;
         if self.channel.is_none()
             || self.image_viewer.is_some()
-            || self.media_player.is_some()
+            || self.media_player.as_ref().is_some_and(|player| player.expanded)
+            || (matches!(keys.key.as_str(), "space" | "left" | "right")
+                && event.context_stack.iter().any(|context| context.contains("PostlineAttachmentPlayer")))
             || self.mini_profile.is_some()
             || self.inbox.visible()
             || self.modal.is_some()
@@ -309,27 +311,16 @@ impl Workspace {
                                     .flex_grow().h(px(205.0))
                                     .flex().flex_col().items_center().justify_center().gap_3()
                                     .rounded(theme.radius).overflow_hidden()
-                                    .bg(if person.speaking { colors.list_active } else { colors.sidebar })
+                                    .bg(colors.sidebar)
                                     // Keep border width constant to avoid layout jumps while speaking.
                                     .border_2().border_color(if person.speaking { colors.ring } else { colors.border })
-                                    .child(div()
-                                        .rounded(super::people::portrait_radius(px(78.0), cx))
-                                        .border_2().border_color(if person.speaking {
-                                            colors.ring
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .child(self.person_avatar(
-                                            &person.name, portrait, px(78.0), cx.weak_entity(),
-                                        )))
+                                    .child(self.person_avatar(
+                                        &person.name, portrait, px(78.0), cx.weak_entity(),
+                                    ))
                                     .child(div().max_w_full().px_3().flex().items_center().gap_2()
                                         .child(div().min_w(px(0.0)).truncate().text_sm()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .child(person.name.clone()))
-                                        .when(person.speaking, |row| {
-                                            row.child(div().flex_shrink_0().text_color(colors.primary)
-                                                .child(action_icon(crate::server_icons::VOICE).size(px(16.0))))
-                                        })
                                         .when(is_self && self.voice.microphone_muted, |row| {
                                             row.child(div().flex_shrink_0()
                                                 .child(action_icon(MIC_OFF).size(px(15.0))))
@@ -339,7 +330,7 @@ impl Workspace {
                                                 .child(action_icon(HEADPHONES_OFF).size(px(15.0))))
                                         }))
                             }))
-                            .when(people.is_empty(), |grid| {
+                            .when(people.is_empty() && !connected, |grid| {
                                 grid.child(div().w_full().py_8().text_center().text_sm()
                                     .text_color(colors.muted_foreground)
                                     .child(if unavailable {
@@ -1266,8 +1257,18 @@ fn message_row(view: &Entity<Workspace>, message: &Message, index: usize, cx: &A
                     },
                 )
                 .when(selectable, |body| body.child(text))
-                .children(message.media.iter().map(|media| {
-                    super::attachments::media_card(media, Some(id), view.downgrade(), workspace, cx)
+                .children(message.media.iter().enumerate().map(|(index, media)| {
+                    super::attachments::media_card(
+                        media,
+                        super::media_player::Location {
+                            surface: super::media_player::Surface::History,
+                            message: id,
+                            index,
+                        },
+                        view.downgrade(),
+                        workspace,
+                        cx,
+                    )
                 }))
                 .children(message.embeds.iter().enumerate().map(|(index, embed)| {
                     super::embeds::render_embed(
