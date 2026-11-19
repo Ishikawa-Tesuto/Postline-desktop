@@ -1,17 +1,117 @@
 use crate::locale::tr;
-use crate::ui::menu::{Item as PopupMenuItem, Menu as PopupMenu};
+use crate::ui::{
+    menu::{Item as PopupMenuItem, Menu as PopupMenu},
+    navigation,
+};
 use gpui::prelude::*;
-use gpui::{div, px, Context, MouseButton, Pixels, Point, Render, SharedString, Window};
+use gpui::{
+    actions, div, point, px, App, Context, FocusHandle, KeyBinding, MouseButton, Pixels, Point, Render,
+    SharedString, Subscription, Window,
+};
 use gpui_component::Theme;
 use postline_core::{Category, Channel};
 
 use super::{
     channel_layout::LayoutAction,
     menus::MenuKind,
-    render::{channel_title, icon_button},
+    render::{channel_title, icon_button, sidebar},
+    smooth_scroll::VerticalRegion,
     Workspace,
 };
 use crate::server_icons::{ADD, CHAT, SETTINGS};
+
+const CHANNEL_LIST_CONTEXT: &str = "PostlineChannelList";
+const FIRST_ITEM: usize = 1; // The sidebar title is the first scroll child.
+
+actions!(channel_list, [PreviousChannelRow, NextChannelRow, ActivateChannelRow, ChannelRowMenu]);
+
+pub(super) fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("up", PreviousChannelRow, Some(CHANNEL_LIST_CONTEXT)),
+        KeyBinding::new("down", NextChannelRow, Some(CHANNEL_LIST_CONTEXT)),
+        KeyBinding::new("enter", ActivateChannelRow, Some(CHANNEL_LIST_CONTEXT)),
+        KeyBinding::new("shift-f10", ChannelRowMenu, Some(CHANNEL_LIST_CONTEXT)),
+    ]);
+}
+
+/// A single Tab stop follows the active row. Keeping the same handle lets
+/// menus return focus even if an update reordered the channels.
+pub(super) struct ChannelListFocus {
+    handle: FocusHandle,
+    channel: Option<String>,
+    _on_focus: Subscription,
+}
+
+impl ChannelListFocus {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let handle = cx.focus_handle().tab_stop(true);
+        let _on_focus = Self::subscribe(&handle, window, cx);
+        Self { handle, channel: None, _on_focus }
+    }
+
+    pub(super) fn reattach(&mut self, window: &mut Window, cx: &mut Context<Workspace>) {
+        self._on_focus = Self::subscribe(&self.handle, window, cx);
+    }
+
+    pub(super) fn reset(&mut self, window: &mut Window) {
+        self.channel = None;
+        if self.handle.is_focused(window) {
+            window.blur();
+        }
+    }
+
+    fn subscribe(handle: &FocusHandle, window: &mut Window, cx: &mut Context<Workspace>) -> Subscription {
+        cx.on_focus(handle, window, |view, _, cx| {
+            let items = view.channel_sidebar_items();
+            if let Some(target) = view.channel_list_target(&items) {
+                view.reveal_channel_row(target.scroll_index, cx);
+            }
+        })
+    }
+}
+
+enum SidebarItem<'a> {
+    Channel(&'a Channel),
+    Category(&'a Category),
+    DropEnd { key: String, parent: Option<String>, categories: bool },
+}
+
+#[derive(Clone, Copy)]
+struct ChannelRow<'a> {
+    channel: &'a Channel,
+    scroll_index: usize,
+}
+
+fn channel_rows<'a, 'items>(
+    items: &'items [SidebarItem<'a>],
+) -> impl DoubleEndedIterator<Item = ChannelRow<'a>> + 'items {
+    items.iter().enumerate().filter_map(|(index, item)| match item {
+        SidebarItem::Channel(channel) => Some(ChannelRow { channel, scroll_index: index + FIRST_ITEM }),
+        _ => None,
+    })
+}
+
+fn focus_target<'a>(
+    items: &[SidebarItem<'a>],
+    remembered: Option<&str>,
+    selected: Option<&str>,
+) -> Option<ChannelRow<'a>> {
+    [remembered, selected].into_iter().flatten()
+        .find_map(|id| channel_rows(items).find(|row| row.channel.id == id))
+        .or_else(|| channel_rows(items).next())
+}
+
+fn adjacent_row<'a>(
+    items: &[SidebarItem<'a>],
+    current: ChannelRow<'a>,
+    down: bool,
+) -> ChannelRow<'a> {
+    if down {
+        channel_rows(items).find(|row| row.scroll_index > current.scroll_index)
+    } else {
+        channel_rows(items).rev().find(|row| row.scroll_index < current.scroll_index)
+    }.unwrap_or(current)
+}
 
 #[derive(Clone)]
 struct LayoutItem {
@@ -40,29 +140,198 @@ impl Render for LayoutItem {
 enum ListAction {
     Open(LayoutAction),
     Notifications(Channel),
+    VoiceChat,
+    Rules,
     CreateIn(String),
     Move(Option<String>, Option<String>),
 }
 
 impl Workspace {
-    pub(super) fn channel_list_row(
-        &self,
-        channel: &Channel,
+    fn channel_sidebar_items(&self) -> Vec<SidebarItem<'_>> {
+        let manage = self.can_manage_channels();
+        let mut items = Vec::new();
+        let shown = self.channels.iter().filter(|channel| !self.is_linked_voice_chat(&channel.id));
+        items.extend(shown.clone().filter(|channel| {
+            channel.category_id.as_ref()
+                .is_none_or(|id| !self.categories.iter().any(|category| category.id == *id))
+        }).map(SidebarItem::Channel));
+        if manage {
+            items.push(SidebarItem::DropEnd { key: "root-drop".into(), parent: None, categories: false });
+        }
+        for category in &self.categories {
+            let channels = shown.clone()
+                .filter(|channel| channel.category_id.as_deref() == Some(category.id.as_str()));
+            if manage || channels.clone().next().is_some() {
+                items.push(SidebarItem::Category(category));
+                items.extend(channels.map(SidebarItem::Channel));
+                if manage {
+                    items.push(SidebarItem::DropEnd {
+                        key: format!("end-{}", category.id), parent: Some(category.id.clone()), categories: false,
+                    });
+                }
+            }
+        }
+        if manage && !self.categories.is_empty() {
+            items.push(SidebarItem::DropEnd { key: "categories-end".into(), parent: None, categories: true });
+        }
+        items
+    }
+
+    fn channel_list_target<'a>(&self, items: &[SidebarItem<'a>]) -> Option<ChannelRow<'a>> {
+        let selected = self.channel.as_ref().map(|channel| {
+            self.voice_room_for_chat(&channel.id).unwrap_or(channel).id.as_str()
+        }).or(self.voice.channel_id.as_deref());
+        focus_target(items, self.channel_list_focus.channel.as_deref(), selected)
+    }
+
+    pub(super) fn channel_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = self.server_header(width, cx);
+        let items = self.channel_sidebar_items();
+        let focus = self.channel_list_target(&items).map(|row| row.channel.id.as_str());
+        let channels = sidebar("channels", tr("app.channels"), width, cx)
+            .flex_1()
+            .children(items.into_iter().map(|entry| match entry {
+                SidebarItem::Channel(channel) => self.channel_list_row(
+                    channel,
+                    (focus == Some(channel.id.as_str())).then_some(&self.channel_list_focus.handle),
+                    cx,
+                ).into_any_element(),
+                SidebarItem::Category(category) => self.category_toolbar(category, cx).into_any_element(),
+                SidebarItem::DropEnd { key, parent, categories } => {
+                    self.layout_drop_end(key, parent, categories, cx).into_any_element()
+                }
+            }));
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w(px(width))
+            .min_h(px(0.0))
+            .bg(crate::appearance::themes::surface(
+                crate::appearance::themes::Surface::Panel,
+                cx,
+            ))
+            .children(header)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(channels.track_scroll(&self.channels_wheel.handle))
+                    .child(self.vertical_wheel_mask(VerticalRegion::Channels, cx)),
+            )
+    }
+
+    fn move_channel_focus(&mut self, down: bool, cx: &mut Context<Self>) {
+        let items = self.channel_sidebar_items();
+        let Some(current) = self.channel_list_target(&items) else { return; };
+        let target = adjacent_row(&items, current, down);
+        let index = target.scroll_index;
+        self.channel_list_focus.channel = Some(target.channel.id.clone());
+        self.reveal_channel_row(index, cx);
+    }
+
+    fn reveal_channel_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.channels_wheel.cancel();
+        let scroll = &self.channels_wheel.handle;
+        if let Some(bounds) = scroll.bounds_for_item(index) {
+            // Voice participants are rendered under the row in the same scroll
+            // child. Reveal the channel heading even if the roster is taller
+            // than the viewport.
+            let visible = scroll.bounds();
+            let row_top = bounds.top() + scroll.offset().y;
+            let row_bottom = row_top + bounds.size.height.min(px(32.0)).min(visible.size.height);
+            let shift = if row_top < visible.top() {
+                visible.top() - row_top
+            } else if row_bottom > visible.bottom() {
+                visible.bottom() - row_bottom
+            } else {
+                px(0.0)
+            };
+            let offset = (scroll.offset().y + shift).clamp(-scroll.max_offset().height, px(0.0));
+            scroll.set_offset(point(scroll.offset().x, offset));
+        } else {
+            scroll.scroll_to_item(index);
+        }
+        cx.notify();
+    }
+
+    fn open_focused_channel_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.channel_sidebar_items();
+        let Some(row) = self.channel_list_target(&items) else { return; };
+        let (channel, index) = (row.channel.clone(), row.scroll_index);
+        self.reveal_channel_row(index, cx);
+        let scroll = &self.channels_wheel.handle;
+        let viewport = scroll.bounds();
+        let y = scroll.bounds_for_item(index).map_or(viewport.top(), |bounds| {
+            bounds.top() + scroll.offset().y + bounds.size.height.min(px(26.0))
+        });
+        let position = point(viewport.left() + px(8.0), y.clamp(viewport.top(), viewport.bottom()));
+        self.open_channel_row_menu(channel, position, window, cx);
+    }
+
+    fn focus_channel_row(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.channel_list_focus.channel = Some(id.to_owned());
+        self.channel_list_focus.handle.focus(window);
+        cx.notify();
+    }
+
+    fn activate_channel_row(&mut self, channel: Channel, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_channel_row(&channel.id, window, cx);
+        if channel.is_rules() {
+            self.open_rules_channel(window, cx);
+        } else if channel.is_voice() {
+            self.open_voice_room(channel, window, cx);
+        } else {
+            self.select_channel(channel, window, cx);
+        }
+    }
+
+    fn open_channel_row_menu(
+        &mut self,
+        channel: Channel,
+        position: Point<Pixels>,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let item = LayoutItem {
+    ) {
+        if self.modal.is_some() { return; }
+        self.focus_channel_row(&channel.id, window, cx);
+        let item = self.channel_layout_item(&channel);
+        self.show_layout_menu(item, Some(channel), None, position, window, cx);
+    }
+
+    fn channel_layout_item(&self, channel: &Channel) -> LayoutItem {
+        LayoutItem {
             id: channel.id.clone(),
             name: channel.name.clone(),
             category: false,
             parent: channel.category_id.clone(),
             revision: self.server_revision,
-        };
+        }
+    }
+
+    fn has_voice_chat(&self, channel: &Channel) -> bool {
+        channel.is_voice() && channel.linked_text_channel_id.as_deref()
+            .is_some_and(|id| self.channels.iter().any(|chat| chat.id == id))
+    }
+
+    fn channel_list_row(
+        &self,
+        channel: &Channel,
+        focus: Option<&FocusHandle>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let item = self.channel_layout_item(channel);
         let selected = self
             .channel
             .as_ref()
             .is_some_and(|active| active.id == item.id)
             || (channel.is_voice() && (self.voice.channel_id.as_deref() == Some(item.id.as_str())
-                || (self.channel.as_ref().map(|c| c.id.as_str()) == channel.linked_text_channel_id.as_deref())));
+                || channel.linked_text_channel_id.as_ref().zip(self.channel.as_ref())
+                    .is_some_and(|(linked, active)| active.id == *linked)));
         let group = SharedString::from(format!("channel-row-{}", item.id));
         let manage = self.can_manage_channels() && !channel.is_rules();
         let settings = self.can_change_channel_access() && !channel.is_rules();
@@ -72,31 +341,41 @@ impl Workspace {
         let radius = theme.radius;
         let select = channel.clone();
         let voice_channel = channel.is_voice();
-        let rules_channel = channel.is_rules();
+        let unread_count = if voice_channel {
+            channel.linked_text_channel_id.as_deref()
+                .and_then(|id| self.channels.iter().find(|text| text.id == id))
+                .map_or(0, |text| text.unread_count)
+        } else {
+            channel.unread_count
+        };
         let participant_channel = channel.id.clone();
         let edit = channel.clone();
-        let has_voice_chat = voice_channel && channel.linked_text_channel_id.as_deref()
-            .is_some_and(|id| self.channels.iter().any(|chat| chat.id == id));
+        let has_voice_chat = self.has_voice_chat(channel);
         let chat_room = channel.clone();
         let menu_channel = channel.clone();
         let drag = item.clone();
         let target = item.clone();
-        let row = div()
-            .id(group.clone())
-            .group(group.clone())
-            .w_full()
-            .flex()
-            .items_center()
-            .rounded(radius)
+        let row = navigation::row(group.clone(), selected, focus, cx)
             .cursor_pointer()
-            .border_l_1()
-            .border_color(if selected {
-                accent
-            } else {
-                gpui::transparent_black()
+            .when(focus.is_some(), |row| {
+                row
+                    .key_context(CHANNEL_LIST_CONTEXT)
+                    .on_action(cx.listener(|view, _: &PreviousChannelRow, _, cx| {
+                        view.move_channel_focus(false, cx);
+                    }))
+                    .on_action(cx.listener(|view, _: &NextChannelRow, _, cx| {
+                        view.move_channel_focus(true, cx);
+                    }))
+                    .on_action(cx.listener(|view, _: &ActivateChannelRow, window, cx| {
+                        let items = view.channel_sidebar_items();
+                        if let Some(channel) = view.channel_list_target(&items).map(|row| row.channel.clone()) {
+                            view.activate_channel_row(channel, window, cx);
+                        }
+                    }))
+                    .on_action(cx.listener(|view, _: &ChannelRowMenu, window, cx| {
+                        view.open_focused_channel_menu(window, cx);
+                    }))
             })
-            .hover(move |row| row.bg(colors.list_hover))
-            .when(selected, |row| row.bg(colors.list_active))
             .when(manage, |row| {
                 row.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
                     .drag_over::<LayoutItem>({
@@ -126,15 +405,8 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-                    if menu_channel.is_rules() { return; }
-                    view.show_layout_menu(
-                        item.clone(),
-                        Some(menu_channel.clone()),
-                        None,
-                        event.position,
-                        window,
-                        cx,
-                    );
+                    cx.stop_propagation();
+                    view.open_channel_row_menu(menu_channel.clone(), event.position, window, cx);
                 }),
             )
             .child(
@@ -152,66 +424,52 @@ impl Workspace {
                             .justify_between()
                             .gap_2()
                             .child(channel_title(channel).flex_1().min_w(px(0.0)))
-                            .when(channel.unread_count > 0, |label| {
+                            .when(unread_count > 0, |label| {
                                 label.child(
                                     div()
                                         .px_2()
-                                        .rounded_full()
+                                        .rounded(radius)
                                         .bg(accent)
                                         .text_color(colors.background)
                                         .text_xs()
-                                        .child(channel.unread_count.min(999).to_string()),
+                                        .child(unread_count.min(999).to_string()),
                                 )
                             }),
                     )
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        if rules_channel {
-                            view.open_rules_channel(window, cx);
-                        } else if voice_channel {
-                            view.open_voice_room(select.clone(), window, cx);
-                        } else {
-                            view.select_channel(select.clone(), window, cx);
-                        }
+                        view.activate_channel_row(select.clone(), window, cx);
                     })),
             )
-            .when(has_voice_chat, |row| {
+            .when(has_voice_chat || settings || manage, |row| {
                 row.child(
-                    div()
-                        .id("voice-row-chat")
-                        .flex_shrink_0()
-                        .invisible()
-                        .group_hover(group.clone(), |button| button.visible())
-                        .child(
-                            icon_button("voice-row-open-chat", tr("voice.chat_popout"), CHAT)
-                                .size(px(24.0))
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.toggle_floating_voice_chat(chat_room.clone(), window, cx);
-                                })),
-                        ),
-                )
-            })
-            .when(settings || manage, |row| {
-                row.child(
-                    div()
-                        .id("channel-row-settings")
-                        .flex_shrink_0()
-                        .when(!selected, |button| {
-                            button
-                                .invisible()
-                                .group_hover(group, |button| button.visible())
+                    navigation::hover_actions(group)
+                        .when(has_voice_chat, |actions| {
+                            actions.child(
+                                icon_button("voice-row-open-chat", tr("voice.chat_toggle"), CHAT)
+                                    .tab_stop(false)
+                                    .size(px(24.0))
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.focus_channel_row(&chat_room.id, window, cx);
+                                        view.toggle_floating_voice_chat(chat_room.clone(), window, cx);
+                                    })),
+                            )
                         })
-                        .child(
-                            icon_button("edit-channel", tr("channels.channel_settings"), SETTINGS)
-                                .size(px(24.0))
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    let action = if view.can_manage_channels() {
-                                        LayoutAction::Channel(Some(edit.clone()))
-                                    } else {
-                                        LayoutAction::Access(edit.clone())
-                                    };
-                                    view.open_layout_editor(action, window, cx);
-                                })),
-                        ),
+                        .when(settings || manage, |actions| {
+                            actions.child(
+                                icon_button("edit-channel", tr("channels.channel_settings"), SETTINGS)
+                                    .tab_stop(false)
+                                    .size(px(24.0))
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.focus_channel_row(&edit.id, window, cx);
+                                        let action = if view.can_manage_channels() {
+                                            LayoutAction::Channel(Some(edit.clone()))
+                                        } else {
+                                            LayoutAction::Access(edit.clone())
+                                        };
+                                        view.open_layout_editor(action, window, cx);
+                                    })),
+                            )
+                        }),
                 )
             });
         div()
@@ -403,7 +661,8 @@ impl Workspace {
             self.close_context_menu(window, cx);
             return;
         }
-        let manage = self.can_manage_channels();
+        let rules = channel.as_ref().is_some_and(Channel::is_rules);
+        let manage = self.can_manage_channels() && !rules;
         let weak = cx.weak_entity();
         let make = |label: SharedString, action: ListAction| {
             let action = std::rc::Rc::new(action);
@@ -429,6 +688,15 @@ impl Workspace {
                                 window,
                                 cx,
                             ),
+                            ListAction::VoiceChat => {
+                                let room = view.channels.iter()
+                                    .find(|room| room.id == item.id && view.has_voice_chat(room))
+                                    .cloned();
+                                if let Some(room) = room {
+                                    view.toggle_floating_voice_chat(room, window, cx);
+                                }
+                            }
+                            ListAction::Rules => view.open_rules_channel(window, cx),
                             ListAction::Open(action) => {
                                 view.open_layout_editor(action.clone(), window, cx)
                             }
@@ -448,7 +716,15 @@ impl Workspace {
             })
         };
         let mut options = Vec::new();
-        if let Some(channel) = channel {
+        if rules {
+            options.push(make(tr("channels.open_rules").into(), ListAction::Rules));
+        } else if let Some(channel) = channel {
+            if self.has_voice_chat(&channel) {
+                options.push(make(
+                    tr("channels.open_voice_chat").into(),
+                    ListAction::VoiceChat,
+                ));
+            }
             options.push(make(
                 tr("common.notifications").into(),
                 ListAction::Notifications(channel.clone()),
@@ -538,5 +814,54 @@ impl Workspace {
             window,
             cx,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn channel(id: &str) -> Channel {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": id,
+            "type": "text",
+        })).unwrap()
+    }
+
+    #[test]
+    fn keyboard_order_skips_category_titles_and_drop_targets() {
+        let first = channel("general");
+        let second = channel("project");
+        let category = Category { id: "work".into(), name: "Work".into(), position: 0 };
+        let items = [
+            SidebarItem::Channel(&first),
+            SidebarItem::DropEnd { key: "root".into(), parent: None, categories: false },
+            SidebarItem::Category(&category),
+            SidebarItem::Channel(&second),
+        ];
+        let initial = focus_target(&items, None, None).unwrap();
+        assert_eq!(initial.scroll_index, 1);
+        assert_eq!(adjacent_row(&items, initial, false).channel.id, "general");
+        let next = adjacent_row(&items, initial, true);
+        assert_eq!(next.scroll_index, 4);
+        assert_eq!(adjacent_row(&items, next, true).channel.id, "project");
+        assert_eq!(adjacent_row(&items, next, false).channel.id, "general");
+    }
+
+    #[test]
+    fn focus_uses_the_same_channel_after_reordering_and_recovers_after_removal() {
+        let first = channel("general");
+        let second = channel("project");
+        let reordered = [SidebarItem::Channel(&second), SidebarItem::Channel(&first)];
+        let restored = focus_target(&reordered, Some("general"), Some("project")).unwrap();
+        assert_eq!(restored.channel.id, "general");
+        assert_eq!(restored.scroll_index, 2);
+        let remaining = [SidebarItem::Channel(&second)];
+        assert_eq!(
+            focus_target(&remaining, Some("general"), Some("project")).unwrap().channel.id,
+            "project",
+        );
+        assert!(focus_target(&[], Some("general"), None).is_none());
     }
 }

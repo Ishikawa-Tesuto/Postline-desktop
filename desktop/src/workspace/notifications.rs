@@ -194,14 +194,14 @@ impl Workspace {
                 self.notifications.seen.remove(&id);
             }
         }
-        let active = window.is_window_active()
-            && self
-                .channel
-                .as_ref()
-                .is_some_and(|c| c.id == event.message.channel_id)
-            && self.history_at_bottom
-            && !self.looking_at_history
-            && self.modal.is_none();
+        use super::history::HistoryView;
+        let active = [HistoryView::Main, HistoryView::VoiceChat].into_iter().any(|view| {
+            self.history_channel_id(view) == Some(event.message.channel_id.as_str())
+                && self.reads_visible_history(view, window)
+                && self.history(view).at_bottom
+                && !self.history(view).finding_unread
+                && !self.history(view).browsing_history()
+        });
         if active
             || self.presence_mode == "dnd"
             || !self.notifications.loaded
@@ -307,7 +307,7 @@ impl Workspace {
             body = body.child(
                 super::modals::settings_card(
                     target.label.clone(),
-                    tr("settings.notification_scope_hint"),
+                    None,
                     cx,
                 )
                 .child(controls::segmented_control(
@@ -331,7 +331,7 @@ impl Workspace {
             body = body.child(
                 super::modals::settings_card(
                     tr("notifications.mute_notifications"),
-                    tr("settings.notification_scope_hint"),
+                    None,
                     cx,
                 )
                 .child(controls::segmented_control(
@@ -384,7 +384,7 @@ impl Workspace {
             let global = &self.notifications.preferences.global;
             let mut desktop = super::modals::settings_card(
                 tr("settings.notification_delivery"),
-                tr("settings.notification_delivery_hint"),
+                None,
                 cx,
             );
             for (id, label, key, checked) in [
@@ -453,7 +453,7 @@ impl Workspace {
 
             let mut exceptions = super::modals::settings_card(
                 tr("settings.notification_overrides"),
-                tr("settings.notification_overrides_hint"),
+                None,
                 cx,
             )
             .child(

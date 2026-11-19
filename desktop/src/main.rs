@@ -25,6 +25,8 @@ use postline_core::{Api, Config};
 use tokio::runtime::Handle;
 use workspace::Workspace;
 
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Owns the window handle, but not the user's session. The latter lives in
 /// BackgroundGateway so closing/recreating this window cannot disconnect it.
 #[derive(Clone)]
@@ -147,13 +149,22 @@ impl AppShell {
 
 /// External desktop protocol entrypoint. Never execute any URL as a command;
 /// only a canonical Postline invite URI can reach the running session.
-fn requested_invite() -> Result<Option<String>> {
+fn launch_arguments() -> Result<Launch> {
     let mut args = std::env::args_os().skip(1);
-    let Some(link) = args.next() else { return Ok(None) };
-    ensure!(args.next().is_none(), "Postline accepts only one invitation link");
-    let link = link.into_string()
+    let Some(argument) = args.next() else { return Ok(Launch::Show) };
+    ensure!(args.next().is_none(), "Postline accepts one argument");
+    if argument == "--version" {
+        return Ok(Launch::Version);
+    }
+    let link = argument.into_string()
         .map_err(|_| anyhow::anyhow!("Invitation must be UTF-8"))?;
-    Ok(Some(parse_invite_argument(&link)?))
+    Ok(Launch::Invite(parse_invite_argument(&link)?))
+}
+
+enum Launch {
+    Show,
+    Invite(String),
+    Version,
 }
 
 fn parse_invite_argument(link: &str) -> Result<String> {
@@ -176,7 +187,14 @@ mod native_invite_03c_tests {
 }
 
 fn main() -> Result<()> {
-    let launch_invite = requested_invite()?;
+    let launch_invite = match launch_arguments()? {
+        Launch::Show => None,
+        Launch::Invite(identifier) => Some(identifier),
+        Launch::Version => {
+            println!("{VERSION}");
+            return Ok(());
+        }
+    };
     appearance::activate_saved_language();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

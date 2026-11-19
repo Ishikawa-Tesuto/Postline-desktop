@@ -141,7 +141,7 @@ impl Workspace {
         self.start_video_previews(cx);
         if let Some(poster) = poster {
             self.apply_video_poster(&source, poster, cx);
-            for (index, message) in self.timeline.items().iter().enumerate() {
+            for (index, message) in self.history.timeline.items().iter().enumerate() {
                 if message.media.iter().any(|media| media.source() == source) {
                     self.refresh_message_row(index);
                 }

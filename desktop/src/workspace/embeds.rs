@@ -180,7 +180,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_create_embeds_on(surface) || (surface == Surface::History && self.send_pending) {
+        if !self.can_create_embeds_on(surface) || self.edit_pending(surface)
+            || (message.is_none() && self.editing_on(surface).is_some())
+        {
             return;
         }
         let Some(channel) = self.channel_id_on_surface(surface).map(str::to_owned) else {
@@ -298,7 +300,7 @@ impl Workspace {
     ) -> impl IntoElement {
         let cards = self.embed_drafts.get(channel);
         let channel = channel.to_owned();
-        let sending = surface == Surface::History && self.send_pending;
+        let sending = self.edit_pending(surface);
         div()
             .flex()
             .gap_2()
@@ -620,13 +622,13 @@ pub(super) struct EmbedCard {
     card: Embed,
     key: String,
     view: gpui::WeakEntity<Workspace>,
-    message: Option<u64>,
+    message: Option<(Surface, u64)>,
 }
 pub(super) fn render_embed(
     card: &Embed,
     key: &str,
     view: gpui::WeakEntity<Workspace>,
-    message: Option<u64>,
+    message: Option<(Surface, u64)>,
 ) -> EmbedCard {
     // The same renderer is used by the editor and message history.
     EmbedCard {

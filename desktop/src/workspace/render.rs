@@ -1123,67 +1123,6 @@ impl Workspace {
         })
     }
 
-    fn channel_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let header = self.server_header(width, cx);
-        let mut channels = sidebar("channels", tr("app.channels"), width, cx).flex_1();
-        for channel in self.channels.iter().filter(|channel| {
-            !self.is_linked_voice_chat(&channel.id) && channel
-                .category_id
-                .as_ref()
-                .is_none_or(|id| !self.categories.iter().any(|category| category.id == *id))
-        }) {
-            channels = channels.child(self.channel_list_row(channel, cx));
-        }
-        if self.can_manage_channels() {
-            channels = channels.child(self.layout_drop_end("root-drop".into(), None, false, cx));
-        }
-        for category in &self.categories {
-            let contents = self
-                .channels
-                .iter()
-                .filter(|channel| !self.is_linked_voice_chat(&channel.id)
-                    && channel.category_id.as_deref() == Some(category.id.as_str()));
-            if self.can_manage_channels() || contents.clone().next().is_some() {
-                channels = channels
-                    .child(self.category_toolbar(category, cx))
-                    .children(contents.map(|channel| self.channel_list_row(channel, cx)));
-                if self.can_manage_channels() {
-                    channels = channels.child(self.layout_drop_end(
-                        format!("end-{}", category.id),
-                        Some(category.id.clone()),
-                        false,
-                        cx,
-                    ));
-                }
-            }
-        }
-        if self.can_manage_channels() && !self.categories.is_empty() {
-            channels =
-                channels.child(self.layout_drop_end("categories-end".into(), None, true, cx));
-        }
-        div()
-            .relative()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .w(px(width))
-            .min_h(px(0.0))
-            .bg(crate::appearance::themes::surface(
-                crate::appearance::themes::Surface::Panel,
-                cx,
-            ))
-            .children(header)
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .child(channels.track_scroll(&self.channels_wheel.handle))
-                    .child(self.vertical_wheel_mask(VerticalRegion::Channels, cx)),
-            )
-    }
 }
 
 pub(super) fn icon_button(

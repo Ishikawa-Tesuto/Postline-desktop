@@ -1,13 +1,13 @@
 use super::menus::MenuKind;
 use crate::ui::controls::Button;
 use crate::ui::menu::{Item as PopupMenuItem, Menu as PopupMenu};
-use std::time::Duration;
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use crate::locale::tr;
 use chrono::{DateTime, Local};
 use gpui::prelude::*;
 use gpui::{
-    actions, div, list, px, Animation, AnimationExt, AnyElement, AnyView, App, ClipboardItem,
+    actions, canvas, div, list, point, px, size, Bounds, Animation, AnimationExt, AnyElement, AnyView, App, ClipboardItem,
     Context, Entity, Focusable, KeyBinding, MouseButton, Pixels, Point, Window,
 };
 use gpui_component::scroll::ScrollableElement;
@@ -20,13 +20,15 @@ use gpui_component::{
 use postline_core::{Channel, Message};
 
 use super::{
+    history::HistoryView,
     media_player::Surface,
     modals::ModalContent,
+    profiles::ProfileTarget,
     render::{channel_title, icon_button, notice},
     selection::{self, CopyChatSelection},
     Workspace,
 };
-use crate::{appearance::AppearancePreferences, server_icons::{action_icon, HISTORY, MIC, MIC_OFF, HEADPHONES, HEADPHONES_OFF, CHAT, CALL_END}};
+use crate::{appearance::AppearancePreferences, server_icons::{action_icon, HISTORY, MIC_OFF, HEADPHONES_OFF}};
 
 const COMPOSER_CONTEXT: &str = "PostlineComposer";
 const GROUP_INTERVAL_MS: u64 = 5 * 60 * 1000;
@@ -62,8 +64,26 @@ pub(super) fn composer_key_context(cx: &App) -> gpui::KeyContext {
 }
 
 pub(super) struct EditingMessage {
-    pub(super) id: u64,
+    id: u64,
     input: Entity<InputState>,
+    pending: bool,
+    deleted: bool,
+    has_other_content: bool,
+    error: Option<String>,
+}
+
+impl EditingMessage {
+    fn can_save(&self, content: &str, live: bool, message: Option<&Message>) -> bool {
+        let has_other_content = message.map_or(self.has_other_content, |message| {
+            !message.media.is_empty() || !message.embeds.is_empty()
+        });
+        live && !self.pending && !self.deleted && valid_edit_content(content, has_other_content)
+    }
+}
+
+fn valid_edit_content(content: &str, has_other_content: bool) -> bool {
+    (has_other_content || !content.trim().is_empty())
+        && content.chars().count() <= super::MESSAGE_LIMIT
 }
 
 impl Workspace {
@@ -75,7 +95,16 @@ impl Workspace {
     ) {
         let keys = &event.keystroke;
         let modifiers = keys.modifiers;
-        if self.channel.is_none()
+        let surface = if self.voice_chat.open
+            && !self.layout_editor.editing()
+            && self.voice_chat.history_focus.is_focused(window)
+        {
+            Surface::VoiceChat
+        } else {
+            Surface::History
+        };
+        let Some(channel) = self.channel_id_on_surface(surface) else { return; };
+        if (surface == Surface::History && self.voice_room_for_chat(channel).is_some())
             || self.image_viewer.is_some()
             || self.media_player.as_ref().is_some_and(|player| player.expanded)
             || (matches!(keys.key.as_str(), "space" | "left" | "right")
@@ -88,7 +117,7 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|menu| !menu.closing())
             || self.panel_drag.is_some()
-            || (self.editing.is_some() && self.send_pending)
+            || self.edit_pending(surface)
             || event.action.is_some()
             || modifiers.control
             || modifiers.alt
@@ -108,7 +137,7 @@ impl Workspace {
         else {
             return;
         };
-        self.composer_input().update(cx, |input, cx| {
+        self.composer_input(surface).update(cx, |input, cx| {
             input.focus(window, cx);
             input.replace(text.to_owned(), window, cx);
         });
@@ -202,19 +231,6 @@ impl Workspace {
                     .items_center()
                     .flex_shrink_0()
                     .gap_2()
-                    .when(voice_room.is_some(), |tools| {
-                        tools.child(
-                            Button::new("voice-chat-popout")
-                                .compact()
-                                .label(tr("voice.chat_popout"))
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    if let Some(room) = view.channel.as_ref()
-                                        .and_then(|current| view.voice_room_for_chat(&current.id)).cloned() {
-                                        view.toggle_floating_voice_chat(room, window, cx);
-                                    }
-                                })),
-                        )
-                    })
                     .when(!self.live && !self.connection.is_empty(), |tools| {
                         tools.child(
                             div()
@@ -225,20 +241,8 @@ impl Workspace {
                                 .child(self.connection.render()),
                         )
                     })
-                    .when(self.before.is_some(), |tools| {
-                        tools.child(
-                            icon_button(
-                                "older",
-                                if self.older.is_some() {
-                                    tr("messages.loading_history")
-                                } else {
-                                    tr("messages.load_history")
-                                },
-                                HISTORY,
-                            )
-                            .disabled(self.older.is_some() || !self.live)
-                            .on_click(cx.listener(|view, _, _, cx| view.load_older(cx))),
-                        )
+                    .when(voice_room.is_none(), |tools| {
+                        tools.children(self.older_history_button(HistoryView::Main, self.live, cx))
                     }),
             );
 
@@ -252,7 +256,7 @@ impl Workspace {
         }
 
         area.child(header)
-            .when(self.live && self.timeline.items().is_empty(), |area| {
+            .when(self.live && self.history.timeline.items().is_empty(), |area| {
                 area.child(
                     div()
                         .p_4()
@@ -299,11 +303,7 @@ impl Workspace {
         let connecting = active_room && self.voice.phase == super::voice::Phase::Connecting;
         let unavailable = self.voice.unavailable_channel_id.as_deref() == Some(room.id.as_str());
         let people = if connected { self.voice.people.as_slice() } else { &[] };
-        let mic_icon = if self.voice.microphone_muted { MIC_OFF } else { MIC };
-        let sound_icon = if self.voice.deafened { HEADPHONES_OFF } else { HEADPHONES };
-        let chat_room = room.clone();
         let join_room = room.clone();
-        let has_chat = room.linked_text_channel_id.as_ref().is_some_and(|id| !id.is_empty());
 
         div().id("voice-stage").flex_1().min_h(px(0.0)).min_w(px(0.0))
             .flex().flex_col()
@@ -341,54 +341,27 @@ impl Workspace {
                                         }))
                             }))
                             .when(people.is_empty() && !connected, |grid| {
-                                grid.child(div().w_full().py_8().text_center().text_sm()
-                                    .text_color(colors.muted_foreground)
-                                    .child(if unavailable {
-                                        tr("voice.temporarily_unavailable")
-                                    } else if connecting {
-                                        tr("voice.connecting")
-                                    } else {
-                                        tr("voice.stage_empty")
-                                    }))
+                                grid.child(
+                                    div().w_full().py_8().flex().flex_col().items_center().gap_3()
+                                        .text_center().text_sm().text_color(colors.muted_foreground)
+                                        .child(if unavailable {
+                                            tr("voice.temporarily_unavailable")
+                                        } else if connecting {
+                                            tr("voice.connecting")
+                                        } else {
+                                            tr("voice.stage_empty")
+                                        })
+                                        .when(!connecting && !unavailable, |empty| {
+                                            empty.child(Button::new("voice-stage-connect").primary()
+                                                .label(tr("voice.join_channel"))
+                                                .on_click(cx.listener(move |view, _, window, cx| {
+                                                    view.join_voice_channel(join_room.clone(), window, cx);
+                                                })))
+                                        }),
+                                )
                             })
                     )
             )
-            .child(div().id("voice-stage-controls").flex_shrink_0()
-                .border_t_1().border_color(colors.border)
-                .py_3().px_4()
-                .flex().flex_wrap().items_center().justify_center().gap_2()
-                .when(!connected && !connecting && !unavailable, |bar| {
-                    bar.child(Button::new("voice-stage-connect").primary()
-                        .label(tr("voice.join_channel"))
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.join_voice_channel(join_room.clone(), window, cx);
-                        })))
-                })
-                .when(connected || connecting, |bar| {
-                    bar.child(Button::new("voice-stage-microphone").compact().ghost()
-                        .disabled(!connected)
-                        .tooltip(if self.voice.microphone_muted { tr("voice.microphone_off") } else { tr("voice.microphone_on") })
-                        .child(action_icon(mic_icon).size(px(20.0)))
-                        .on_click(cx.listener(|view, _, _, cx| view.toggle_voice_microphone(cx))))
-                    .child(Button::new("voice-stage-deafen").compact().ghost()
-                        .disabled(!connected)
-                        .tooltip(if self.voice.deafened { tr("voice.sound_off") } else { tr("voice.sound_on") })
-                        .child(action_icon(sound_icon).size(px(20.0)))
-                        .on_click(cx.listener(|view, _, _, cx| view.toggle_voice_deafen(cx))))
-                })
-                .child(Button::new("voice-stage-chat").compact().ghost()
-                    .disabled(!has_chat)
-                    .tooltip(tr("voice.chat_toggle"))
-                    .child(action_icon(CHAT).size(px(20.0)))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.toggle_floating_voice_chat(chat_room.clone(), window, cx);
-                    })))
-                .when(connected || connecting, |bar| {
-                    bar.child(Button::new("voice-stage-disconnect").compact().ghost()
-                        .tooltip(tr("voice.disconnect"))
-                        .child(action_icon(CALL_END).size(px(20.0)))
-                        .on_click(cx.listener(|view, _, _, cx| view.leave_voice(cx))))
-                }))
     }
 
     /// Show unacknowledged messages above the composer. The outbox is sized
@@ -532,94 +505,186 @@ impl Workspace {
     }
 
     pub(super) fn chat_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = cx.entity().downgrade();
-        let timeline = list(self.list.clone(), move |index, _, cx| {
-            view.upgrade()
-                .and_then(|handle| {
-                    let message = handle.read(cx).timeline.items().get(index)?;
-                    Some(message_row(&handle, message, index, Surface::History, cx))
-                })
-                .unwrap_or_else(|| div().into_any_element())
-        })
-        .flex_1()
-        .w_full();
-
         div()
             .id("chat-history")
-            .key_context(selection::CONTEXT)
-            .track_focus(&self.chat_focus)
             .flex()
             .flex_col()
             .flex_1()
             .min_h(px(0.0))
-            .on_action(cx.listener(|view, _: &CopyChatSelection, _, cx| view.copy_selection(cx)))
+            .relative()
+            // Let GPUI's virtualized ListState handle the wheel directly.
+            // Its scrollbar range is initially estimated from measured rows;
+            // intercepting the first wheel ticks using that range consumed
+            // input or jumped when more items became measured.
+            .child(self.history_list(HistoryView::Main, cx))
+            .when(
+                self.history.browsing_history() || self.new_messages_away > 0,
+                |history| {
+                    history.child(self.latest_history_button(HistoryView::Main, cx))
+                },
+            )
+    }
+
+    pub(super) fn history_list(&self, history_view: HistoryView, cx: &mut Context<Self>) -> impl IntoElement {
+        let history = self.history(history_view);
+        let surface = match history_view {
+            HistoryView::Main => Surface::History,
+            HistoryView::VoiceChat => Surface::VoiceChat,
+        };
+        let revision = history.viewport_revision;
+        let account = self.account_revision;
+        let unread = self.unread_divider(history_view);
+        let visible = Rc::new(Cell::new(None));
+        let row_sample = visible.clone();
+        let view = cx.weak_entity();
+        let row_view = view.clone();
+        let state = history.list.clone();
+        let bottom_state = state.clone();
+        let timeline = list(state, move |index, _, cx| {
+            row_view.upgrade().and_then(|handle| {
+                let workspace = handle.read(cx);
+                let message = workspace.history(history_view).timeline.items().get(index)?;
+                let id = message.id;
+                Some(message_row(&handle, message, index, surface, unread == Some(id), row_sample.clone(), cx))
+            }).unwrap_or_else(|| div().into_any_element())
+        }).flex_1().w_full();
+
+        div().relative().flex().flex_col().flex_1().min_h(px(0.0)).w_full()
+            .id(match history_view {
+                HistoryView::Main => "main-history-list",
+                HistoryView::VoiceChat => "voice-history-list",
+            })
+            .key_context(selection::CONTEXT)
+            .track_focus(self.selection_focus(history_view))
+            .on_action(cx.listener(move |view, _: &CopyChatSelection, window, cx| {
+                if view.selection_focus(history_view).is_focused(window) {
+                    view.copy_selection(history_view, cx);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|view, _, _, cx| {
-                    if view.selection.take().is_some() {
+                cx.listener(move |view, _, _, cx| {
+                    if view.history_mut(history_view).selection.take().is_some() {
                         cx.notify();
                     }
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|view, _, _, _| {
-                    if let Some(selection) = &mut view.selection {
-                        selection.dragging = false;
-                    }
-                }),
+                cx.listener(move |view, _, _, _| view.finish_selection_drag(history_view)),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|view, _, _, _| {
-                    if let Some(selection) = &mut view.selection {
-                        selection.dragging = false;
-                    }
-                }),
+                cx.listener(move |view, _, _, _| view.finish_selection_drag(history_view)),
             )
-            .relative()
-            // Let GPUI's virtualized ListState handle the wheel directly.
-            // Its scrollbar range is initially estimated from measured rows;
-            // intercepting the first wheel ticks using that range consumed
-            // input or jumped when more items became measured.
             .child(timeline)
-            .when(
-                self.looking_at_history || self.new_messages_away > 0,
-                |history| {
-                    let label = if self.looking_at_history {
-                        tr("messages.back_to_latest_messages").to_owned()
-                    } else {
-                        crate::locale::plural(
-                            "messages.new_messages",
-                            self.new_messages_away as u64,
-                        )
-                    };
-                    history.child(
-                        div()
-                            .absolute()
-                            .bottom_3()
-                            .left_4()
-                            .right_4()
-                            .flex()
-                            .justify_center()
-                            .child(
-                                Button::new("jump-to-latest")
-                                    .primary()
-                                    .label(label)
-                                    .disabled(self.jump_pending)
-                                    .on_click(
-                                        cx.listener(|view, _, _, cx| view.return_to_latest(cx)),
-                                    ),
-                            ),
-                    )
-                },
+            .child(canvas(|_, _, _| {}, move |_, _, window, cx| {
+                let visible = visible.take();
+                let Some(handle) = view.upgrade() else { return; };
+                let workspace = handle.read(cx);
+                let history = workspace.history(history_view);
+                if workspace.account_revision != account || history.viewport_revision != revision {
+                    return;
+                }
+                let at_bottom = bottom_state.logical_scroll_top().item_ix >= bottom_state.item_count();
+                let read = visible.filter(|id| workspace.reads_visible_history(history_view, window)
+                    && workspace.should_record_visible_read(history_view, *id));
+                if read.is_none() && history.at_bottom == at_bottom {
+                    return;
+                }
+                let view = view.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = view.update(cx, |workspace, cx| {
+                        if workspace.account_revision != account
+                            || workspace.history(history_view).viewport_revision != revision
+                        {
+                            return;
+                        }
+                        let history = workspace.history_mut(history_view);
+                        if history.at_bottom != at_bottom {
+                            history.at_bottom = at_bottom;
+                            if at_bottom && history_view == HistoryView::Main {
+                                workspace.new_messages_away = 0;
+                            }
+                            cx.notify();
+                        }
+                        if let Some(id) = read {
+                            if workspace.reads_visible_history(history_view, window)
+                                && workspace.history(history_view).timeline.items()
+                                    .binary_search_by_key(&id, |message| message.id).is_ok()
+                            {
+                                workspace.record_visible_read(history_view, id, cx);
+                            }
+                        }
+                    });
+                });
+            }).absolute().inset_0())
+    }
+
+    pub(super) fn older_history_button(
+        &self,
+        view: HistoryView,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Button> {
+        let history = self.history(view);
+        history.has_older().then(|| {
+            icon_button(
+                "older",
+                if history.loading_older() { tr("messages.loading_history") } else { tr("messages.load_history") },
+                HISTORY,
+            )
+            .disabled(history.busy() || !live)
+            .on_click(cx.listener(move |workspace, _, _, cx| workspace.load_older(view, cx)))
+        })
+    }
+
+    pub(super) fn latest_history_button(&self, view: HistoryView, cx: &mut Context<Self>) -> impl IntoElement {
+        let history = self.history(view);
+        let label = if history.browsing_history() {
+            tr("messages.back_to_latest_messages").to_owned()
+        } else {
+            crate::locale::plural("messages.new_messages", self.new_messages_away as u64)
+        };
+        div()
+            .absolute()
+            .bottom_3()
+            .left_4()
+            .right_4()
+            .flex()
+            .justify_center()
+            .child(
+                Button::new("jump-to-latest")
+                    .primary()
+                    .label(label)
+                    .disabled(history.busy())
+                    .on_click(cx.listener(move |workspace, _, _, cx| workspace.return_to_latest(view, cx))),
             )
     }
 
-    pub(super) fn composer_input(&self) -> &Entity<InputState> {
-        self.editing
-            .as_ref()
-            .map_or(&self.draft, |edit| &edit.input)
+    pub(super) fn editing_on(&self, surface: Surface) -> Option<&EditingMessage> {
+        self.message_edits.get(self.channel_id_on_surface(surface)?)
+    }
+
+    pub(super) fn edit_pending(&self, surface: Surface) -> bool {
+        self.editing_on(surface).is_some_and(|edit| edit.pending)
+    }
+
+    pub(super) fn chat_live(&self, surface: Surface) -> bool {
+        match surface {
+            Surface::History => self.live,
+            Surface::VoiceChat => self.voice_chat.live,
+            Surface::Inbox => false,
+        }
+    }
+
+    pub(super) fn draft_input(&self, surface: Surface) -> &Entity<InputState> {
+        if surface == Surface::VoiceChat { &self.voice_chat.input } else { &self.draft }
+    }
+
+    fn composer_input(&self, surface: Surface) -> &Entity<InputState> {
+        self.editing_on(surface)
+            .map_or_else(|| self.draft_input(surface), |edit| &edit.input)
     }
 
     pub(super) fn composer(
@@ -629,10 +694,22 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
-        let main = surface == Surface::History;
-        let editing = main && self.editing.is_some();
-        let input = if main { self.composer_input() } else { &self.voice_chat.input };
-        let count = input.read(cx).value().chars().count();
+        let edit = self.editing_on(surface);
+        let editing = edit.is_some();
+        let pending = edit.is_some_and(|edit| edit.pending);
+        let input = self.composer_input(surface);
+        let content = input.read(cx).value();
+        let count = content.chars().count();
+        let can_save = edit.is_some_and(|edit| {
+            edit.can_save(&content, self.chat_live(surface), self.message_on_surface(edit.id, surface))
+        });
+        let error = edit.and_then(|edit| {
+            if edit.deleted {
+                Some(tr("app.this_message_can_no_longer_be_edited").into())
+            } else {
+                edit.error.as_ref().map(|error| crate::locale::tf!("messages.save_edit_error", error = error))
+            }
+        });
         let reply = self.drafts.get(channel).and_then(|draft| draft.reply_to);
         let reply_channel = channel.to_owned();
         let limit = super::MESSAGE_LIMIT;
@@ -641,16 +718,12 @@ impl Workspace {
             .id("chat-composer")
             .key_context(composer_key_context(cx))
             .on_action(cx.listener(move |view, _: &SubmitChat, window, cx| {
-                if main {
-                    view.send(window, cx);
-                } else {
-                    view.send_floating_voice_message(window, cx);
-                }
+                view.submit_composer(surface, window, cx);
                 cx.stop_propagation();
             }))
             .when(editing, |composer| {
-                composer.on_action(cx.listener(|view, _: &CancelEdit, window, cx| {
-                    view.finish_edit(window, cx);
+                composer.on_action(cx.listener(move |view, _: &CancelEdit, window, cx| {
+                    view.cancel_message_edit(surface, window, cx);
                     cx.stop_propagation();
                 }))
             })
@@ -675,19 +748,22 @@ impl Workspace {
                                 .ghost()
                                 .compact()
                                 .label(tr("common.cancel"))
-                                .disabled(self.send_pending)
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.finish_edit(window, cx);
+                                .disabled(pending)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.cancel_message_edit(surface, window, cx);
                                 })),
                         ),
                 )
+            })
+            .when_some(error, |composer, error| {
+                composer.child(div().text_sm().text_color(colors.danger).child(error))
             })
             .when(!editing, |composer| {
                 if let Some(reply_id) = reply {
                     let description = self
                         .message_on_surface(reply_id, surface)
                         .map(|target| {
-                            let author = author_name(self, target);
+                            let author = author_name(self, target, surface, cx);
                             let preview: String = target.content.chars().take(85).collect();
                             format!("{author}: {preview}")
                         })
@@ -757,19 +833,21 @@ impl Workspace {
                         )
                     })
                     .child(div().flex_1().min_w(px(0.)).child(
-                        Input::new(input).disabled(editing && self.send_pending),
+                        Input::new(input).disabled(pending),
                     ))
                     .when(editing, |row| {
                         row.child(
                             Button::new("save-message-edit")
                                 .primary()
-                                .label(if self.send_pending {
+                                .label(if pending {
                                     tr("common.saving")
                                 } else {
                                     tr("common.save")
                                 })
-                                .disabled(self.send_pending || !self.live || over_limit)
-                                .on_click(cx.listener(|view, _, window, cx| view.send(window, cx))),
+                                .disabled(!can_save)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.save_message_edit(surface, window, cx);
+                                })),
                         )
                     }),
             )
@@ -788,7 +866,7 @@ impl Workspace {
     }
 
     pub(super) fn message(&self, id: u64) -> Option<&Message> {
-        let items = self.timeline.items();
+        let items = self.history.timeline.items();
         let index = items.binary_search_by_key(&id, |message| message.id).ok()?;
         let message = &items[index];
         let channel = self.channel.as_ref()?;
@@ -867,20 +945,20 @@ impl Workspace {
         })
     }
 
-    pub(super) fn open_message_menu_with_image(
+    pub(super) fn try_open_message_menu_with_image(
         &mut self,
         id: u64,
-        image: Option<super::image_viewer::Source>,
+        surface: Surface,
+        image: &super::image_viewer::Source,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let surface = if self.voice_chat.message(id).is_some() {
-            Surface::VoiceChat
-        } else {
-            Surface::History
-        };
-        self.open_message_menu(id, surface, image, position, window, cx);
+    ) -> bool {
+        if self.message_on_surface(id, surface).is_none() {
+            return false;
+        }
+        self.open_message_menu(id, surface, Some(image.clone()), position, window, cx);
+        true
     }
 
     fn open_message_menu(
@@ -906,16 +984,21 @@ impl Workspace {
         }
         let Some(message) = self.message_on_surface(id, surface) else { return; };
         let content = message.content.clone();
-        let main = surface == Surface::History;
+        let history_view = match surface {
+            Surface::History => HistoryView::Main,
+            Surface::VoiceChat => HistoryView::VoiceChat,
+            Surface::Inbox => return,
+        };
+        let main = history_view == HistoryView::Main;
         let own = self.session.as_ref().is_some_and(|session| session.user.id == message.author_id);
-        let can_edit = main && own && message.kind == "text";
+        let can_edit = self.can_edit_message_text(message);
         let can_delete = self.can_delete_message(message, surface);
         let delete_enabled = self.can_delete_now(id);
         let has_embeds = !message.embeds.is_empty();
         let can_embed = self.can_create_embeds();
-        let can_write = self.live && !self.send_pending;
-        let has_selection = main && self.has_selection();
-        let can_start_edit = can_write && self.editing.is_none();
+        let can_write = self.chat_live(surface) && !self.edit_pending(surface);
+        let has_selection = self.has_selection(history_view);
+        let can_start_edit = can_write && self.editing_on(surface).is_none();
         let revision = self.channel_revision;
         let account_revision = self.account_revision;
         let view = cx.entity().downgrade();
@@ -953,8 +1036,13 @@ impl Workspace {
                 })
                 .when(has_selection, |menu| {
                     menu.item(
-                        item(tr("messages.copy_selection"), |view, _, _, cx| {
-                            view.copy_selection(cx)
+                        item(tr("messages.copy_selection"), match history_view {
+                            HistoryView::Main => |view, _, _, cx| {
+                                view.copy_selection(HistoryView::Main, cx)
+                            },
+                            HistoryView::VoiceChat => |view, _, _, cx| {
+                                view.copy_selection(HistoryView::VoiceChat, cx)
+                            },
                         })
                         .shortcut("Ctrl+C"),
                     )
@@ -978,16 +1066,20 @@ impl Workspace {
                     Self::start_reply_to_message
                 } else {
                     Self::start_voice_reply
-                }).disabled(if main { !can_write } else { !self.voice_chat.live }))
+                }).disabled(!can_start_edit))
                 .item(item(
                     tr("messages.author_profile"),
-                    Self::show_message_author,
+                    if main { Self::show_main_message_author } else { Self::show_voice_message_author },
                 ))
                 .when(can_edit || can_delete, |menu| {
                     menu.separator()
                         .when(can_edit, |menu| {
                             menu.item(
-                                item(tr("common.edit"), Self::start_edit).disabled(!can_start_edit),
+                                item(tr("common.edit"), if main {
+                                    Self::start_main_edit
+                                } else {
+                                    Self::start_voice_edit
+                                }).disabled(!can_start_edit),
                             )
                         })
                         .when(can_delete, |menu| {
@@ -1002,28 +1094,51 @@ impl Workspace {
     }
 
     fn start_reply_to_message(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.message(id).is_some() && self.live {
+        if self.live && self.editing_on(Surface::History).is_none() && self.message(id).is_some() {
             self.reply_to_message(id, window, cx);
         }
     }
 
-    fn show_message_author(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(message) = self.message(id).or_else(|| self.voice_chat.message(id)) {
-            self.show_profile(message.author_id.clone(), window, cx);
+    fn message_profile_target(&self, id: u64, surface: Surface) -> Option<ProfileTarget> {
+        let message = self.message_on_surface(id, surface)?;
+        Some(ProfileTarget::new(message.author_id.clone(), self.server_id_on_surface(surface)))
+    }
+
+    fn show_main_message_author(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = self.message_profile_target(id, Surface::History) {
+            self.show_profile(target, window, cx);
         }
     }
 
-    fn start_edit(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.live || self.send_pending || self.editing.is_some() {
+    fn show_voice_message_author(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = self.message_profile_target(id, Surface::VoiceChat) {
+            self.show_profile(target, window, cx);
+        }
+    }
+
+    fn start_main_edit(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_message_edit(Surface::History, id, window, cx);
+    }
+
+    fn start_voice_edit(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_message_edit(Surface::VoiceChat, id, window, cx);
+    }
+
+    fn start_message_edit(&mut self, surface: Surface, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.chat_live(surface) || self.editing_on(surface).is_some() {
             return;
         }
-        let Some(message) = self
-            .own_message(id)
-            .filter(|message| message.kind == "text")
+        let (Some(channel), Some(message)) = (
+            self.channel_id_on_surface(surface),
+            self.message_on_surface(id, surface)
+                .filter(|message| self.can_edit_message_text(message)),
+        )
         else {
             return;
         };
+        let channel = channel.to_owned();
         let content = message.content.clone();
+        let has_other_content = !message.embeds.is_empty() || !message.media.is_empty();
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(content)
@@ -1039,16 +1154,119 @@ impl Workspace {
         )
         .detach();
         input.focus_handle(cx).focus(window);
-        self.editing = Some(EditingMessage { id, input });
-        self.notice = None;
+        self.message_edits.insert(channel, EditingMessage {
+            id,
+            input,
+            pending: false,
+            deleted: false,
+            has_other_content,
+            error: None,
+        });
+        if surface == Surface::History {
+            self.notice = None;
+        }
         cx.notify();
     }
 
-    pub(super) fn finish_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.send_pending && self.editing.take().is_some() {
-            self.draft.focus_handle(cx).focus(window);
-            self.notice = None;
+    fn can_edit_message_text(&self, message: &Message) -> bool {
+        message.kind == "text" && self.session.as_ref()
+            .is_some_and(|session| session.user.id == message.author_id)
+    }
+
+    fn cancel_message_edit(&mut self, surface: Surface, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(channel) = self.channel_id_on_surface(surface).map(str::to_owned) else { return; };
+        if self.edit_pending(surface) {
+            return;
+        }
+        if self.message_edits.remove(&channel).is_some() {
+            self.draft_input(surface).focus_handle(cx).focus(window);
             cx.notify();
+        }
+    }
+
+    fn submit_composer(&mut self, surface: Surface, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_on(surface).is_some() {
+            self.save_message_edit(surface, window, cx);
+        } else {
+            self.send_message(surface, window, cx);
+        }
+    }
+
+    fn save_message_edit(&mut self, surface: Surface, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(session), Some(channel), Some(edit)) = (
+            self.session.clone(),
+            self.channel_id_on_surface(surface),
+            self.editing_on(surface),
+        ) else {
+            return;
+        };
+        let content = edit.input.read(cx).value();
+        let message = self.message_on_surface(edit.id, surface);
+        if !edit.can_save(&content, self.chat_live(surface), message) {
+            return;
+        }
+        let channel = channel.to_owned();
+        let id = edit.id;
+        let input_id = edit.input.entity_id();
+        let content = content.to_string();
+        edit.input.focus_handle(cx).focus(window);
+        let edit = self.message_edits.get_mut(&channel).expect("edit was just read");
+        edit.pending = true;
+        edit.error = None;
+        let api = self.api.clone();
+        let account = self.account_revision;
+        let window = window.window_handle();
+        let request = self.runtime.spawn(async move {
+            api.edit_message(&session, id, &content).await
+        });
+        // Saving belongs to the conversation even if its window is destroyed.
+        cx.spawn(async move |this, cx| {
+            let result = match request.await {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let focus = this.update(cx, |view, cx| {
+                if view.account_revision != account {
+                    return None;
+                }
+                let Some(edit) = view.message_edits.get_mut(&channel)
+                    .filter(|edit| edit.input.entity_id() == input_id && edit.pending)
+                else {
+                    return None;
+                };
+                let focus = match result {
+                    Ok(()) => {
+                        let editor_focus = edit.input.focus_handle(cx);
+                        view.message_edits.remove(&channel);
+                        (view.channel_id_on_surface(surface) == Some(channel.as_str()))
+                            .then(|| (editor_focus, view.draft_input(surface).focus_handle(cx)))
+                    }
+                    Err(error) => {
+                        edit.pending = false;
+                        edit.error = Some(error);
+                        None
+                    }
+                };
+                cx.notify();
+                focus
+            });
+            if let Ok(Some((editor, draft))) = focus {
+                let _ = window.update(cx, |_, window, _| {
+                    if editor.is_focused(window) {
+                        draft.focus(window);
+                    }
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn mark_edit_deleted(&mut self, channel: &str, id: u64) {
+        if let Some(edit) = self.message_edits.get_mut(channel).filter(|edit| edit.id == id) {
+            edit.deleted = true;
+            edit.pending = false;
+            edit.error = None;
         }
     }
 
@@ -1095,9 +1313,6 @@ impl Workspace {
                 match result {
                     Ok(Ok(())) => {
                         view.close_modal(window, cx);
-                        if view.editing.as_ref().is_some_and(|edit| edit.id == id) {
-                            view.finish_edit(window, cx);
-                        }
                     }
                     Ok(Err(error)) => {
                         view.delete_error =
@@ -1157,18 +1372,22 @@ impl Workspace {
     }
 }
 
-pub(super) fn message_row(
+fn message_row(
     view: &Entity<Workspace>,
     message: &Message,
     index: usize,
     surface: Surface,
+    is_first_unread: bool,
+    visible: Rc<Cell<Option<u64>>>,
     cx: &App,
 ) -> AnyElement {
     let theme = Theme::global(cx);
     let colors = theme.colors;
     let workspace = view.read(cx);
     let main = surface == Surface::History;
-    let items = if main { workspace.timeline.items() } else { workspace.voice_chat.messages.items() };
+    let history_view = if main { HistoryView::Main } else { HistoryView::VoiceChat };
+    let history = workspace.history(history_view);
+    let items = history.timeline.items();
     let previous = index.checked_sub(1).and_then(|index| items.get(index));
     let time = message_time(message);
     let grouped = previous.is_some_and(|previous| {
@@ -1185,19 +1404,7 @@ pub(super) fn message_row(
                 .zip(time)
                 .is_some_and(|(previous, current)| previous.date_naive() == current.date_naive())
     });
-    let last_read = workspace
-        .channel
-        .as_ref()
-        .and_then(|channel| channel.last_read_message_id.as_deref())
-        .and_then(|id| id.parse::<u64>().ok())
-        .unwrap_or(0);
-    let own_id = workspace.session.as_ref().map(|session| session.user.id.as_str()).unwrap_or("");
-    let is_first_unread = main && message.id > last_read && message.author_id != own_id
-        && (index > 0 || workspace.before.is_none())
-        && !workspace.timeline.items()[..index].iter().any(|earlier|
-            earlier.id > last_read && earlier.author_id != own_id
-        );
-    let name = author_name(workspace, message);
+    let name = author_name(workspace, message, surface, cx);
     let selectable = !message.content.is_empty();
     let replied_to = message
         .reply_to_id
@@ -1207,23 +1414,36 @@ pub(super) fn message_row(
         workspace
             .message_on_surface(target_id, surface)
             .map(|target| {
-                let author = author_name(workspace, target);
+                let author = author_name(workspace, target, surface, cx);
                 let snippet: String = target.content.chars().take(100).collect();
                 format!("{author}: {snippet}")
             })
             .unwrap_or_else(|| format!("#{}", target_id))
     });
-    let (text, text_layout) = selection::message_text(view, message, main, cx);
+    let revision = history.viewport_revision;
+    let (text, text_layout) = selection::message_text(view, message, history_view, cx);
     let drag_view = view.downgrade();
     let id = message.id;
-    let author_id = message.author_id.clone();
+    let visibility_view = view.downgrade();
     let menu_view = view.downgrade();
     let row_view = menu_view.clone();
     let jump_view = menu_view.clone();
     let profile_view = menu_view.clone();
-    let avatar_view = menu_view.clone();
-    let avatar_author = author_id.clone();
-    let active = workspace.editing.as_ref().is_some_and(|edit| edit.id == id);
+    let open_author = move |event: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+        let _ = profile_view.update(cx, |view, cx| {
+            if let Some(target) = view.message_profile_target(id, surface) {
+                view.show_mini_profile(target, super::controls::menu_position(event), window, cx);
+            }
+        });
+    };
+    let author_color = workspace.server_id_on_surface(surface).and_then(|id| {
+        if workspace.server.as_ref().is_some_and(|active| active.id == id) {
+            workspace.author_colors.get(&message.author_id)
+        } else {
+            workspace.server_cache.entries.get(id)?.author_colors.get(&message.author_id)
+        }
+    }).copied();
+    let active = workspace.editing_on(surface).is_some_and(|edit| edit.id == id);
     let timestamp = time.map(|time| {
         let format = if time.date_naive() == Local::now().date_naive() {
             crate::locale::DateStyle::Time
@@ -1253,10 +1473,12 @@ pub(super) fn message_row(
                 view.open_message_menu(id, surface, None, event.position, window, cx);
             });
         })
-        .when(main && selectable, |row| {
+        .when(selectable, |row| {
             row.on_mouse_move(move |event, _, cx| {
                 let _ = drag_view.update(cx, |view, cx| {
-                    selection::extend_selection(view, id, &text_layout, event, cx)
+                    if view.history(history_view).viewport_revision == revision {
+                        selection::extend_selection(view, history_view, id, &text_layout, event, cx);
+                    }
                 });
             })
         })
@@ -1268,16 +1490,7 @@ pub(super) fn message_row(
                 .when(!grouped, |avatar| {
                     avatar
                         .cursor_pointer()
-                        .on_click(move |event, window, cx| {
-                            let _ = avatar_view.update(cx, |view, cx| {
-                                view.show_mini_profile(
-                                    avatar_author.clone(),
-                                    super::controls::menu_position(event),
-                                    window,
-                                    cx,
-                                );
-                            });
-                        })
+                        .on_click(open_author.clone())
                         .child(workspace.person_avatar(
                             name,
                             workspace.author_avatar_source(
@@ -1310,26 +1523,11 @@ pub(super) fn message_row(
                                         div()
                                             .min_w(px(0.0))
                                             .truncate()
-                                            .when_some(
-                                                workspace
-                                                    .author_colors
-                                                    .get(&message.author_id)
-                                                    .copied(),
-                                                |name, color| name.text_color(color),
-                                            )
+                                            .when_some(author_color, |name, color| name.text_color(color))
                                             .child(name.to_owned()),
                                     )
                                     .tooltip(tr("common.profile"))
-                                    .on_click(move |event, window, cx| {
-                                        let _ = profile_view.update(cx, |view, cx| {
-                                            view.show_mini_profile(
-                                                author_id.clone(),
-                                                super::controls::menu_position(event),
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    }),
+                                    .on_click(open_author),
                             )
                             .children(timestamp.map(|time| {
                                 div()
@@ -1359,11 +1557,7 @@ pub(super) fn message_row(
                                 )
                                 .on_click(move |_, _, cx| {
                                     let _ = jump_view.update(cx, |view, cx| {
-                                        if main {
-                                            view.jump_to_message(target_id, cx);
-                                        } else {
-                                            view.scroll_voice_chat_to(target_id, cx);
-                                        }
+                                        view.jump_in_history(history_view, target_id, cx);
                                     });
                                 }),
                         )
@@ -1388,7 +1582,7 @@ pub(super) fn message_row(
                         embed,
                         &format!("message-{id}-{index}"),
                         view.downgrade(),
-                        Some(id),
+                        Some((surface, id)),
                     )
                 }))
                 .when(message.edited_at.is_some(), |body| {
@@ -1400,7 +1594,30 @@ pub(super) fn message_row(
                     )
                 }),
         )
-        .child(message_toolbar(workspace, message, surface, menu_view, cx));
+        .child(message_toolbar(workspace, message, surface, menu_view, cx))
+        .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| {
+            let viewport = window.content_mask().bounds;
+            if !super::read_state::row_is_readable(bounds, viewport) {
+                return;
+            }
+            if main {
+                let Some(handle) = visibility_view.upgrade() else { return; };
+                let workspace = handle.read(cx);
+                if workspace.voice_chat.open && !workspace.layout_editor.editing() {
+                    let popup = workspace.voice_chat_bounds(window);
+                    let popup = Bounds::new(point(px(popup.x), px(popup.y)), size(px(popup.width), px(popup.height)));
+                    // A partially covered conversation can still be read.
+                    // Test its text column, excluding the avatar and action padding.
+                    let mut reading = bounds.intersect(&viewport);
+                    reading.origin.x += px(56.0);
+                    reading.size.width = (reading.size.width - px(56.0)).clamp(px(0.0), px(160.0));
+                    if popup.intersects(&reading) {
+                        return;
+                    }
+                }
+            }
+            visible.set(Some(visible.get().map_or(id, |previous| previous.max(id))));
+        }).absolute().inset_0());
     // GPUI ListState sizes each item from its root element. Ensure the root
     // takes the whole chat width, not the intrinsic width of the message text.
     div()
@@ -1428,33 +1645,19 @@ pub(super) fn message_row(
         .into_any_element()
 }
 
-pub(super) fn author_name<'a>(workspace: &'a Workspace, message: &'a Message) -> &'a str {
-    workspace
-        .authors
-        .get(&message.author_id)
-        .map(String::as_str)
-        .or_else(|| {
-            workspace
-                .session
-                .as_ref()
-                .filter(|session| session.user.id == message.author_id)
-                .map(|session| session.user.label())
-        })
-        .or_else(|| {
-            workspace
-                .active_group()?
-                .recipients
-                .iter()
-                .find(|recipient| recipient.id == message.author_id)
-                .map(|recipient| recipient.label())
-        })
-        .or_else(|| {
-            workspace
-                .authors
-                .get(&message.author_id)
-                .map(String::as_str)
-        })
-        .unwrap_or(&message.author_id)
+pub(super) fn author_name<'a>(
+    workspace: &'a Workspace,
+    message: &'a Message,
+    surface: Surface,
+    cx: &'a App,
+) -> &'a str {
+    let user = &message.author_id;
+    let scoped = match workspace.server_id_on_surface(surface) {
+        Some(server) => workspace.server_author_name(server, user),
+        None if surface == Surface::History => workspace.authors.get(user).map(String::as_str),
+        None => None,
+    };
+    scoped.or_else(|| workspace.global_author_name(user, cx)).unwrap_or(user)
 }
 
 fn message_toolbar(
@@ -1470,7 +1673,8 @@ fn message_toolbar(
     let account_revision = workspace.account_revision;
     let main = surface == Surface::History;
     let own = main && workspace.own_message(id).is_some();
-    let writable = workspace.live && !workspace.send_pending;
+    let writable = workspace.chat_live(surface) && !workspace.edit_pending(surface);
+    let can_start_edit = writable && workspace.editing_on(surface).is_none();
     let colors = Theme::global(cx).colors;
     let action =
         |key: &'static str,
@@ -1537,22 +1741,22 @@ fn message_toolbar(
             tr("messages.reply_2"),
             icons::REPLY,
             if main { Workspace::start_reply_to_message } else { Workspace::start_voice_reply },
-        ).disabled(if main { !writable } else { !workspace.voice_chat.live }))
+        ).disabled(!can_start_edit))
         .child(action(
             "message-author",
             tr("messages.author_profile"),
             icons::PEOPLE,
-            Workspace::show_message_author,
+            if main { Workspace::show_main_message_author } else { Workspace::show_voice_message_author },
         ))
-        .when(own && message.kind == "text", |bar| {
+        .when(workspace.can_edit_message_text(message), |bar| {
             bar.child(
                 action(
                     "message-edit",
                     tr("common.edit"),
                     icons::EDIT,
-                    Workspace::start_edit,
+                    if main { Workspace::start_main_edit } else { Workspace::start_voice_edit },
                 )
-                .disabled(!writable || workspace.editing.is_some()),
+                .disabled(!can_start_edit),
             )
         })
         .when(
@@ -1585,4 +1789,19 @@ fn message_toolbar(
 pub(super) fn message_time(message: &Message) -> Option<DateTime<Local>> {
     let ts = i64::try_from(message.ts?).ok()?;
     DateTime::from_timestamp_millis(ts).map(|time| time.with_timezone(&Local))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_edit_content;
+    use crate::workspace::MESSAGE_LIMIT;
+
+    #[test]
+    fn text_edits_count_characters_and_can_leave_existing_attachments_or_embeds() {
+        let content = "я".repeat(MESSAGE_LIMIT);
+        assert!(valid_edit_content(&content, false));
+        assert!(!valid_edit_content(&format!("{content}я"), true));
+        assert!(valid_edit_content(" \n", true));
+        assert!(!valid_edit_content(" \n", false));
+    }
 }

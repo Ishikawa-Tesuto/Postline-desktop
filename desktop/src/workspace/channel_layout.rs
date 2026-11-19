@@ -125,19 +125,16 @@ impl Workspace {
                 view.layout_refreshing = false;
                 let refresh_queued = std::mem::take(&mut view.layout_refresh_queued);
                 match result {
-                    Ok(Ok((channels, categories))) => {
-                        if view.search_jump_target.as_ref().is_some_and(|(id, _)| {
-                            !channels.iter().any(|channel| channel.id == *id)
-                        }) {
-                            view.search_jump_target = None;
-                            view.notice =
-                                Some(tr("channels.channel_is_no_longer_available").into());
-                        }
+                    Ok(Ok((mut channels, categories))) => {
+                        view.preserve_layout_read_progress(&mut channels);
+                        let jump = view.take_layout_message_jump();
+                        let destination = jump.as_ref().and_then(|target| target.destination(&channels));
+                        let main_destination = destination.as_ref().filter(|channel| !channel.is_voice());
                         let current = view.channel.as_ref().map(|channel| channel.id.as_str());
-                        let chosen = preferred
-                            .as_deref()
-                            .or_else(|| view.search_jump_target.as_ref().map(|(id, _)| id.as_str()))
-                            .and_then(|id| channels.iter().find(|channel| channel.id == id))
+                        let chosen = main_destination
+                            .or_else(|| preferred.as_deref()
+                                .filter(|_| jump.is_none())
+                                .and_then(|id| channels.iter().find(|channel| channel.id == id)))
                             .or_else(|| {
                                 current
                                     .and_then(|id| channels.iter().find(|channel| channel.id == id))
@@ -152,6 +149,8 @@ impl Workspace {
                         view.channels = channels;
                         view.categories = categories;
                         view.refresh_voice_roster(cx);
+                        // Background layout reconciliation is not a new navigation intent.
+                        let resolving_jump = view.take_resolving_message_jump();
                         match chosen {
                             Some(channel) if channel.is_voice() => view.open_voice_room(channel, window, cx),
                             Some(channel) if same => view.channel = Some(channel),
@@ -159,11 +158,27 @@ impl Workspace {
                             None if view.channel.is_some() => view.clear_channel(window, cx),
                             None => {}
                         }
+                        if resolving_jump.is_some() {
+                            view.pending_message_jump = resolving_jump;
+                        }
+                        if let Some(target) = jump {
+                            if let Some(channel) = destination {
+                                view.open_resolved_server_message(target, channel, window, cx);
+                            } else {
+                                view.notice = Some(tr("channels.channel_is_no_longer_available").into());
+                            }
+                        }
                     }
                     Ok(Err(error)) => {
+                        if !refresh_queued {
+                            view.take_layout_message_jump();
+                        }
                         view.notice = Some(crate::locale::tf!("channels.channels", error = error))
                     }
                     Err(error) => {
+                        if !refresh_queued {
+                            view.take_layout_message_jump();
+                        }
                         view.notice = Some(crate::locale::tf!("channels.channels", error = error))
                     }
                 }

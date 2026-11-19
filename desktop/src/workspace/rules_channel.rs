@@ -12,6 +12,7 @@ impl Workspace {
         let Some(server) = self.server.as_ref() else { return; };
         let server_id = server.id.clone();
         if self.session.is_none() || !self.channels.iter().any(|ch| ch.is_rules()) { return; }
+        self.pending_message_jump = None;
         self.rules_channel_content = None;
         self.rules_channel_error = None;
         self.rules_channel_server_id = Some(server_id);

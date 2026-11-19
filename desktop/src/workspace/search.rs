@@ -10,7 +10,7 @@ use gpui_component::{
 };
 use postline_core::{SearchFilters, SearchHit};
 
-use super::{chat::message_time, modals::ModalContent, Workspace};
+use super::{chat::message_time, message_jump::MessageTarget, modals::ModalContent, Workspace};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SearchScope {
@@ -423,96 +423,6 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn open_search_result(
-        &mut self,
-        hit: SearchHit,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let target_channel = hit.message.channel_id.clone();
-        let target_id = hit.message.id;
-        self.search.quick_open = false;
-        self.dismiss_modal_now(window, cx);
-        if self
-            .channel
-            .as_ref()
-            .is_some_and(|channel| channel.id == target_channel)
-        {
-            self.jump_to_message(target_id, cx);
-            return;
-        }
-        if hit.is_dm {
-            if let Some(dm) = self.home.find_dm(&target_channel) {
-                self.search_jump_target = Some((target_channel, target_id));
-                self.select_dm(dm, window, cx);
-            } else if let Some(session) = self.session.clone() {
-                let api = self.api.clone();
-                let revision = self.account_revision;
-                let task = self
-                    .runtime
-                    .spawn(async move { api.direct_messages(&session).await });
-                cx.spawn_in(window, async move |view, cx| {
-                    let result = task.await;
-                    let _ = view.update_in(cx, |view, window, cx| {
-                        if view.account_revision != revision {
-                            return;
-                        }
-                        match result {
-                            Ok(Ok(dms)) => {
-                                let found = dms.iter().find(|dm| dm.id == target_channel).cloned();
-                                view.home.replace_dms(dms);
-                                if let Some(dm) = found {
-                                    view.search_jump_target =
-                                        Some((target_channel.clone(), target_id));
-                                    view.select_dm(dm, window, cx);
-                                } else {
-                                    view.notice = Some(
-                                        tr("search.conversation_is_no_longer_available").into(),
-                                    );
-                                }
-                            }
-                            Ok(Err(error)) => view.notice = Some(error.to_string()),
-                            Err(error) => view.notice = Some(error.to_string()),
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
-            }
-        } else if let Some(server_id) = hit.server_id {
-            if let Some(server) = self
-                .servers
-                .iter()
-                .find(|server| server.id == server_id)
-                .cloned()
-            {
-                self.search_jump_target = Some((target_channel.clone(), target_id));
-                if self
-                    .server
-                    .as_ref()
-                    .is_some_and(|current| current.id == server_id)
-                {
-                    if let Some(channel) = self
-                        .channels
-                        .iter()
-                        .find(|item| item.id == target_channel)
-                        .cloned()
-                    {
-                        self.select_channel(channel, window, cx);
-                    } else {
-                        self.reload_layout(Some(target_channel), window, cx);
-                    }
-                } else {
-                    self.select_server(server, window, cx);
-                }
-            } else {
-                self.notice =
-                    Some(tr("search.server_not_found_in_your_list_refresh_servers").into());
-            }
-        }
-        cx.notify();
-    }
-
     pub(super) fn quick_search_layer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let scope = self.search.scope;
@@ -678,7 +588,7 @@ impl Workspace {
                                 .flex_col()
                                 .gap_1()
                                 .children(self.search.results.iter().take(5).map(|hit| {
-                                    let target = hit.clone();
+                                    let target = MessageTarget::from_hit(hit);
                                     let place = if hit.is_dm {
                                         tr("common.direct_messages").to_owned()
                                     } else {
@@ -686,6 +596,7 @@ impl Workspace {
                                     };
                                     Button::new(("quick-search-hit", hit.message.id))
                                         .ghost()
+                                        .disabled(target.is_none())
                                         .w_full()
                                         .h_auto()
                                         .justify_start()
@@ -732,7 +643,9 @@ impl Workspace {
                                                 )),
                                         )
                                         .on_click(cx.listener(move |view, _, window, cx| {
-                                            view.open_search_result(target.clone(), window, cx);
+                                            if let Some(target) = target.clone() {
+                                                view.open_message_target(target, window, cx);
+                                            }
                                         }))
                                 }))
                                 .when(
@@ -931,7 +844,7 @@ impl Workspace {
                             .gap_2()
                             .pr_2()
                             .children(self.search.results.iter().map(|hit| {
-                                let target = hit.clone();
+                                let target = MessageTarget::from_hit(hit);
                                 let place = if hit.is_dm {
                                     format!(
                                         "{} · {}",
@@ -955,6 +868,7 @@ impl Workspace {
                                     .unwrap_or_default();
                                 Button::new(("search-result", hit.message.id))
                                     .ghost()
+                                    .disabled(target.is_none())
                                     .w_full()
                                     .h_auto()
                                     .p_3()
@@ -1002,7 +916,9 @@ impl Workspace {
                                             )),
                                     )
                                     .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.open_search_result(target.clone(), window, cx);
+                                        if let Some(target) = target.clone() {
+                                            view.open_message_target(target, window, cx);
+                                        }
                                     }))
                             }))
                             .when(

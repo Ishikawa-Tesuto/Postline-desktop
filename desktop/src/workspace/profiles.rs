@@ -19,6 +19,31 @@ use gpui::{div, px, Context, Div, Entity, SharedString, Window};
 use gpui_component::{button::ButtonVariants, input::InputState, Disableable, Theme};
 use postline_core::{Profile, Role, ServerProfile};
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ProfileTarget {
+    pub(super) user: String,
+    server_id: Option<String>,
+}
+
+impl ProfileTarget {
+    pub(super) fn new(user: String, server_id: Option<&str>) -> Self {
+        Self { user, server_id: server_id.map(str::to_owned) }
+    }
+
+    fn server_context(
+        &self,
+        current: Option<&postline_core::Server>,
+        servers: &[postline_core::Server],
+    ) -> Option<(String, String)> {
+        let id = self.server_id.as_deref()?;
+        let name = current.into_iter().chain(servers)
+            .find(|server| server.id == id)
+            .map(|server| server.name.clone())
+            .unwrap_or_else(|| tr("notifications.server").to_owned());
+        Some((id.to_owned(), name))
+    }
+}
+
 pub(super) struct ProfileScope {
     pub(super) server: Option<(String, String)>,
     pub(super) selected: bool,
@@ -99,6 +124,55 @@ enum EditResult {
 }
 
 impl Workspace {
+    pub(super) fn profile_server_context(&self, target: &ProfileTarget) -> Option<(String, String)> {
+        target.server_context(self.server.as_ref(), &self.servers)
+    }
+
+    pub(super) fn server_author_name(&self, server: &str, user: &str) -> Option<&str> {
+        let names = if self.server.as_ref().is_some_and(|active| active.id == server) {
+            &self.authors
+        } else {
+            &self.server_cache.entries.get(server)?.authors
+        };
+        names.get(user).map(String::as_str)
+    }
+
+    pub(super) fn global_author_name<'a>(&'a self, user: &str, cx: &'a gpui::App) -> Option<&'a str> {
+        self.session.as_ref()
+            .filter(|session| session.user.id == user)
+            .map(|session| session.user.label())
+            .or_else(|| self.profile_cards.get(user)
+                .and_then(|card| card.read(cx).result.as_ref()?.as_ref().ok())
+                .map(|profile| profile.global_name.as_deref().unwrap_or(&profile.username)))
+    }
+
+    pub(super) fn profile_card_for(
+        &mut self,
+        target: &ProfileTarget,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Entity<ProfileCard> {
+        let user = &target.user;
+        let fallback = self.global_author_name(user, cx)
+            .or_else(|| self.home.known_user_name(user))
+            .unwrap_or(user)
+            .to_owned();
+        let nickname = target.server_id.as_deref()
+            .filter(|_| compact)
+            .and_then(|server| self.server_author_name(server, user))
+            .map(str::to_owned);
+        if self.profile_cards.len() >= 64 && !self.profile_cards.contains_key(user) {
+            self.profile_cards.clear();
+        }
+        let card = self.profile_cards.entry(user.clone())
+            .or_insert_with(|| cx.new(|_| ProfileCard::new(fallback.clone())))
+            .clone();
+        card.update(cx, |card, cx| {
+            card.prepare(fallback, nickname, compact.then(|| user.clone()), cx);
+        });
+        card
+    }
+
     pub(super) fn profile_busy(&self) -> bool {
         self.profile_editor
             .as_ref()
@@ -419,7 +493,7 @@ impl Workspace {
                 });
             }
         }
-        for index in 0..self.timeline.items().len() {
+        for index in 0..self.history.timeline.items().len() {
             self.refresh_message_row(index);
         }
         cx.notify();
@@ -748,4 +822,42 @@ fn role_badge(role: &Role, cx: &gpui::App) -> Div {
                 .truncate()
                 .child(role.name.clone()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProfileTarget;
+    use postline_core::Server;
+
+    fn server(id: &str, name: &str) -> Server {
+        Server {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            owner_id: None,
+            icon: None,
+            banner_url: None,
+        }
+    }
+
+    #[test]
+    fn profile_uses_the_chat_server_when_the_main_view_is_elsewhere() {
+        let active = server("current", "Current server");
+        let servers = [server("voice", "Voice server")];
+        let target = ProfileTarget::new("user".into(), Some("voice"));
+        let expected = Some(("voice".into(), "Voice server".into()));
+        assert_eq!(target.server_context(Some(&active), &servers), expected);
+        assert_eq!(target.server_context(None, &servers), expected);
+        let uncached = target.server_context(Some(&active), &[]).unwrap();
+        assert_eq!(uncached.0, "voice");
+    }
+
+    #[test]
+    fn global_and_server_popovers_for_the_same_user_are_distinct() {
+        let active = server("current", "Current server");
+        let global = ProfileTarget::new("user".into(), None);
+        let current = ProfileTarget::new("user".into(), Some("current"));
+        let voice = ProfileTarget::new("user".into(), Some("voice"));
+        assert_eq!(global.server_context(Some(&active), &[]), None);
+        assert!(global != current && current != voice && voice != global);
+    }
 }

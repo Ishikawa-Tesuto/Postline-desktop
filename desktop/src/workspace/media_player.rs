@@ -253,7 +253,7 @@ impl Workspace {
     fn refresh_media_card(&self, location: Location) {
         if location.surface == Surface::History {
             if let Some(index) = self
-                .timeline
+                .history.timeline
                 .items()
                 .iter()
                 .position(|m| m.id == location.message)

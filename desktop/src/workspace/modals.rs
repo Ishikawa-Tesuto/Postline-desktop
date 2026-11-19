@@ -40,6 +40,7 @@ pub(crate) fn init(cx: &mut App) {
     super::profiles::init(cx);
     super::account_popover::init(cx);
     super::home::init(cx);
+    super::channel_list::init(cx);
     super::profiles::init_mini(cx);
     super::inbox::init(cx);
     cx.bind_keys([
@@ -86,37 +87,44 @@ pub(super) enum SettingsTab {
     Appearance,
     Language,
     Chat,
+    VoiceVideo,
     Network,
     Notifications,
     Account,
     Security,
+    About,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 7] = [
+    const PREFERENCES: [Self; 6] = [
         Self::Appearance,
         Self::Language,
         Self::Chat,
+        Self::VoiceVideo,
         Self::Network,
         Self::Notifications,
-        Self::Account,
-        Self::Security,
     ];
+    const ACCOUNT: [Self; 2] = [Self::Account, Self::Security];
 
     pub(super) fn id(self) -> &'static str {
         match self {
             Self::Appearance => "settings-appearance",
             Self::Language => "settings-language",
             Self::Chat => "settings-chat",
+            Self::VoiceVideo => "settings-voice-video",
             Self::Network => "settings-network",
             Self::Notifications => "settings-notifications",
             Self::Account => "settings-account",
             Self::Security => "settings-security",
+            Self::About => "settings-about",
         }
     }
 
     pub(super) fn from_nav_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|tab| tab.id() == id)
+        Self::PREFERENCES.into_iter()
+            .chain(Self::ACCOUNT)
+            .chain([Self::About])
+            .find(|tab| tab.id() == id)
     }
 
     fn icon(self) -> &'static str {
@@ -124,22 +132,12 @@ impl SettingsTab {
             Self::Appearance => IMAGE,
             Self::Language => crate::server_icons::LANGUAGE,
             Self::Chat => CHAT,
+            Self::VoiceVideo => crate::server_icons::VOICE,
             Self::Network => crate::server_icons::SHIELD,
             Self::Notifications => BELL,
             Self::Account => PEOPLE,
             Self::Security => MONITOR,
-        }
-    }
-
-    fn description(self) -> &'static str {
-        match self {
-            Self::Appearance => tr("settings.appearance_description"),
-            Self::Language => tr("settings.language_description"),
-            Self::Chat => tr("settings.chat_description"),
-            Self::Network => tr("proxy.description"),
-            Self::Notifications => tr("settings.notifications_description"),
-            Self::Account => tr("settings.account_description"),
-            Self::Security => tr("settings.security_description"),
+            Self::About => crate::server_icons::MAIL,
         }
     }
 
@@ -148,10 +146,12 @@ impl SettingsTab {
             Self::Appearance => tr("common.appearance"),
             Self::Language => tr("common.language"),
             Self::Chat => tr("settings.chat"),
+            Self::VoiceVideo => tr("voice.settings_title"),
             Self::Network => tr("proxy.network"),
             Self::Notifications => tr("common.notifications"),
             Self::Account => tr("settings.account"),
             Self::Security => tr("settings.security"),
+            Self::About => tr("settings.about"),
         }
     }
 }
@@ -212,6 +212,9 @@ fn user_settings_nav_button(
                     return;
                 }
                 *active = tab;
+                if view.context_menu.as_ref().is_some_and(|menu| menu.kind == super::menus::MenuKind::VoiceDevices) {
+                    view.dismiss_context_menu_now(window, cx);
+                }
                 if tab == SettingsTab::Notifications {
                     view.notifications.selected = None;
                     if !view.notifications.loaded {
@@ -241,7 +244,7 @@ fn settings_nav_heading(label: &'static str, cx: &App) -> impl IntoElement {
 
 pub(super) fn settings_page_intro(
     title: impl Into<gpui::SharedString>,
-    description: &'static str,
+    description: impl Into<Option<&'static str>>,
     cx: &App,
 ) -> gpui::Div {
     div()
@@ -256,17 +259,17 @@ pub(super) fn settings_page_intro(
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(title.into()),
         )
-        .child(
+        .when_some(description.into(), |intro, description| intro.child(
             div()
                 .text_sm()
                 .text_color(Theme::global(cx).colors.muted_foreground)
                 .child(description),
-        )
+        ))
 }
 
 pub(super) fn settings_card(
     title: impl Into<gpui::SharedString>,
-    description: &'static str,
+    description: impl Into<Option<&'static str>>,
     cx: &App,
 ) -> gpui::Div {
     let theme = Theme::global(cx);
@@ -292,12 +295,12 @@ pub(super) fn settings_card(
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .child(title.into()),
                 )
-                .child(
+                .when_some(description.into(), |header, description| header.child(
                     div()
                         .text_sm()
                         .text_color(theme.colors.muted_foreground)
                         .child(description),
-                ),
+                )),
         )
 }
 
@@ -487,6 +490,9 @@ impl Workspace {
     // NOT navigate back into Settings.
     pub(super) fn dismiss_modal_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(modal) = self.modal.take() {
+            if self.context_menu.as_ref().is_some_and(|menu| menu.kind == super::menus::MenuKind::VoiceDevices) {
+                self.dismiss_context_menu_now(window, cx);
+            }
             if matches!(&modal.content, ModalContent::ThemeWorkshop) {
                 crate::appearance::themes::ThemeLibrary::end_preview(window, cx);
             }
@@ -985,9 +991,8 @@ impl Workspace {
                         cx,
                     ))
                     .children(
-                        SettingsTab::ALL[..5]
-                            .iter()
-                            .copied()
+                        SettingsTab::PREFERENCES
+                            .into_iter()
                             .map(|tab| user_settings_nav_button(tab, selected, busy, cx)),
                     ),
             )
@@ -998,12 +1003,12 @@ impl Workspace {
                     .gap_1()
                     .child(settings_nav_heading(tr("settings.category_account"), cx))
                     .children(
-                        SettingsTab::ALL[5..]
-                            .iter()
-                            .copied()
+                        SettingsTab::ACCOUNT
+                            .into_iter()
                             .map(|tab| user_settings_nav_button(tab, selected, busy, cx)),
                     ),
-            );
+            )
+            .child(user_settings_nav_button(SettingsTab::About, selected, busy, cx));
 
         let preferences = cx.global::<AppearancePreferences>();
         let options = preferences.options;
@@ -1013,14 +1018,10 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_4()
-            .child(settings_page_intro(
-                selected.label(),
-                selected.description(),
-                cx,
-            ));
+            .child(settings_page_intro(selected.label(), None, cx));
         let content = match selected {
             SettingsTab::Language => content
-                .child(settings_card(tr("settings.language_list"), tr("settings.language_hint"), cx)
+                .child(settings_card(tr("settings.language_list"), None, cx)
                     .children(crate::locale::Language::ALL.iter().copied().enumerate().map(|(index, language)| {
                         let current = language == options.language;
                         super::controls::row_button(("setting-language", index))
@@ -1033,7 +1034,7 @@ impl Workspace {
                     }))),
             SettingsTab::Appearance => content
                 .child(
-                    settings_card(tr("settings.app_theme"), tr("settings.theme_hint"), cx)
+                    settings_card(tr("settings.app_theme"), None, cx)
                         .child(super::controls::segmented_control(
                             "settings-theme",
                             ThemeChoice::ALL
@@ -1052,7 +1053,7 @@ impl Workspace {
                 .child(
                     settings_card(
                         tr("settings.interface_section"),
-                        tr("settings.motion_hint"),
+                        None,
                         cx,
                     )
                     .child(
@@ -1071,7 +1072,7 @@ impl Workspace {
                     ),
                 ),
             SettingsTab::Chat => content.child(
-                settings_card(tr("settings.input"), tr("settings.input_hint"), cx)
+                settings_card(tr("settings.input"), None, cx)
                     .child(
                         settings_toggle(
                             "enter-sends",
@@ -1095,9 +1096,11 @@ impl Workspace {
                     )),
             ),
             SettingsTab::Notifications => content.child(self.notifications_body(cx)),
+            SettingsTab::VoiceVideo => content.child(self.voice_video_body(cx)),
             SettingsTab::Network => content.child(self.proxy_body(cx)),
             SettingsTab::Security => content.child(self.security_body(cx)),
             SettingsTab::Account => content.child(self.account_settings_body(cx)),
+            SettingsTab::About => content.child(self.about_body(cx)),
         };
 
         let result = entity_settings(
@@ -1297,44 +1300,29 @@ impl Workspace {
             }))
     }
 
-    pub(super) fn show_profile(
-        &mut self,
-        user_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.show_profile_scoped(user_id, false, window, cx);
-    }
-
     pub(super) fn show_global_profile(
         &mut self,
         user_id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_profile_scoped(user_id, true, window, cx);
+        let server = self.server.as_ref().map(|server| server.id.as_str());
+        self.open_profile(super::profiles::ProfileTarget::new(user_id, server), false, window, cx);
     }
 
-    fn show_profile_scoped(
+    pub(super) fn show_profile(
         &mut self,
-        user_id: String,
-        force_global: bool,
+        target: super::profiles::ProfileTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let server = self
-            .server
-            .as_ref()
-            .map(|server| (server.id.clone(), server.name.clone()));
-        let selected = server.is_some() && !force_global;
-        self.show_profile_context(user_id, server, selected, window, cx);
+        self.open_profile(target, true, window, cx);
     }
 
-    pub(super) fn show_profile_context(
+    fn open_profile(
         &mut self,
-        user_id: String,
-        server: Option<(String, String)>,
-        selected: bool,
+        target: super::profiles::ProfileTarget,
+        prefer_server: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1350,32 +1338,12 @@ impl Workspace {
         let Some(session) = self.session.clone() else {
             return;
         };
-        let own = user_id == session.user.id;
-        let fallback = if own {
-            session.user.label().to_owned()
-        } else {
-            self.authors
-                .get(&user_id)
-                .cloned()
-                .unwrap_or_else(|| user_id.clone())
-        };
+        let own = target.user == session.user.id;
+        let server = self.profile_server_context(&target);
+        let selected = prefer_server && server.is_some();
         self.clear_social_feedback();
-        let card = match self.profile_cards.get(&user_id) {
-            Some(card) => card.clone(),
-            None => {
-                if self.profile_cards.len() >= 64 {
-                    self.profile_cards.clear();
-                }
-                let card = cx.new(|_| ProfileCard::new(fallback));
-                self.profile_cards.insert(user_id.clone(), card.clone());
-                card
-            }
-        };
-        card.update(cx, |card, cx| {
-            card.name_override = None;
-            card.compact_user = None;
-            cx.notify();
-        });
+        let card = self.profile_card_for(&target, false, cx);
+        let user_id = target.user;
         self.open_modal(
             ModalContent::Profile {
                 card: card.clone(),
@@ -1494,6 +1462,19 @@ pub(super) struct ProfileCard {
 }
 
 impl ProfileCard {
+    pub(super) fn prepare(
+        &mut self,
+        name: String,
+        name_override: Option<String>,
+        compact_user: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.name = name;
+        self.name_override = name_override;
+        self.compact_user = compact_user;
+        cx.notify();
+    }
+
     pub(super) fn set_artwork(
         &mut self,
         avatar: bool,

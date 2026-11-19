@@ -34,10 +34,10 @@ impl Workspace {
         self.security.error = None;
         self.clear_social_feedback();
         // Re-measure translated rows in one operation, retaining the reader's anchor.
-        let anchor = self.list.logical_scroll_top();
-        let count = self.list.item_count();
-        self.list.splice(0..count, count);
-        self.list.scroll_to(anchor);
+        let anchor = self.history.list.logical_scroll_top();
+        let count = self.history.list.item_count();
+        self.history.list.splice(0..count, count);
+        self.history.list.scroll_to(anchor);
         cx.notify();
     }
 }

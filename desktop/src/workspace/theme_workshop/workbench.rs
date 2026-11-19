@@ -116,6 +116,41 @@ impl Workspace {
             return div().into_any_element();
         };
         let colors = Theme::global(cx).colors;
+        let section = self.theme_workshop.section;
+        if section == Section::Menus {
+            return div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_2()
+                .child(ui::Button::new("bench-menu-toggle")
+                    .ghost()
+                    .label(tr("themes.try_the_menu"))
+                    .selected(bench.menu_open)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.theme_workshop.bench.menu_open = !view.theme_workshop.bench.menu_open;
+                        if view.theme_workshop.bench.menu_open {
+                            if let Some(assets) = &view.theme_workshop.bench.assets {
+                                assets.menu.focus_handle(cx).focus(window);
+                            }
+                        }
+                        cx.notify();
+                    })))
+                .when(bench.menu_open, |preview| preview.child(assets.menu.clone()))
+                .into_any_element();
+        }
+        if section == Section::Popovers {
+            let popup = Style::get(Kind::Popover, cx);
+            return popup.shell("bench-profile")
+                .debug_selector(|| "bench-profile".into())
+                .flex_shrink_0()
+                .w(px(super::super::profiles::PROFILE_WIDTH))
+                .max_w_full()
+                .overflow_hidden()
+                .child(assets.profile.clone())
+                .child(div().p(popup.padding).text_sm().child(tr("themes.about_me_sample_profile")))
+                .into_any_element();
+        }
         let state = bench.state;
         let sample = |id, label| ui::Button::new(id).label(label).preview(state);
         let count = bench.clicks;
@@ -123,7 +158,6 @@ impl Workspace {
             view.theme_workshop.bench.clicks += 1;
             cx.notify();
         });
-        let popup = Style::get(Kind::Popover, cx);
         let invalid = assets.fields[0].read(cx).value().chars().count() > 24;
         let cases = [
             (State::Normal, tr("themes.normal")),
@@ -136,8 +170,6 @@ impl Workspace {
         // Samples share a narrow preview pane. Zero-basis flex columns can
         // collapse beside the profile, so retain full widths and natural heights.
         div().debug_selector(||"control-workbench".into()).min_w(px(0.)).w_full().flex_shrink_0().flex().flex_col().gap_4()
-            .child(div().text_lg().child(tr("themes.component_workbench")))
-            .child(div().text_sm().text_color(colors.muted_foreground).child(tr("themes.these_are_the_same_controls_used_in_the_client_sample_actions_never_send_me")))
             .child(controls::segmented_control("bench-states",cases.map(|(case,label)|(label,case==state)),cx,|index,button|button.on_click(cx.listener(move|view,_,_,cx|{view.theme_workshop.bench.state=cases[index].0;cx.notify();}))))
             .child(div().flex().flex_wrap().gap_2().items_center()
                 .child(sample("bench-primary",tr("common.save")).primary().debug_selector(||"bench-primary".into()).on_click(increment))
@@ -154,24 +186,88 @@ impl Workspace {
                     .when(invalid,|field|field.error(tr("themes.use_at_most_24_characters")))))
                 .child(div().w_full().min_w(px(0.)).flex_shrink_0().child(Field::new(&assets.fields[1]).label(tr("themes.disabled_field")).disabled(true)))
                 .child(div().w_full().min_w(px(0.)).flex_shrink_0().child(Field::new(&assets.fields[2]).label(tr("themes.validation")).error(tr("themes.example_validation_message")))))
-            .child(div().w_full().min_w(px(0.)).flex_shrink_0().flex().flex_col().items_start().gap_4()
-                .child(div().w_full().min_w(px(0.)).flex_shrink_0().flex().flex_col().items_start().gap_2()
-                    .child(ui::Button::new("bench-menu-toggle")
-                        .ghost().border_1().border_color(colors.border).px_3()
-                        .label(tr("themes.try_the_menu")).selected(bench.menu_open).on_click(cx.listener(|view,_,window,cx|{
-                        view.theme_workshop.bench.menu_open=!view.theme_workshop.bench.menu_open;
-                        if view.theme_workshop.bench.menu_open {if let Some(assets)=&view.theme_workshop.bench.assets {assets.menu.focus_handle(cx).focus(window);}}
-                        cx.notify();
-                    })))
-                    .when(bench.menu_open,|body|body.child(assets.menu.clone()))
-                    .child(div().w_full().min_w(px(0.)).flex_shrink_0().p_3().rounded(Theme::global(cx).radius).bg(colors.sidebar).flex().items_start().gap_2()
-                        .child(div().flex_shrink_0().child(super::super::people::portrait("Postline",px(32.),None,cx)))
-                        .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap_1()
-                            .child(div().flex().items_center().gap_2().child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child("Postline")).child(super::super::people::owner_badge(cx)))
-                            .child(div().text_sm().child(tr("themes.sample_message_check_text_readability_spacing_and_colors"))))))
-                .child(popup.shell("bench-profile").debug_selector(||"bench-profile".into()).flex_shrink_0().w(px(super::super::profiles::PROFILE_WIDTH)).max_w_full().overflow_hidden()
-                    .child(assets.profile.clone())
-                    .child(div().p(popup.padding).text_sm().child(tr("themes.about_me_sample_profile")))))
             .into_any_element()
+    }
+
+    pub(super) fn theme_layout_preview(
+        &self,
+        document: &Document,
+        dark: bool,
+        viewport_width: f32,
+    ) -> gpui::Div {
+        use crate::appearance::themes::{columns, Column};
+        use crate::workspace::panels::{PanelLayout, RAIL_WIDTH};
+
+        let palette = document.palette(dark);
+        let positions = document.layout.positions;
+        let radius = px(document.geometry.radius.into());
+        let lines = || {
+            [0.7, 0.5].map(|width| {
+                div().h(px(4.)).w(gpui::relative(width)).rounded(radius).bg(palette.color("highlight"))
+            })
+        };
+        let panel = |kind: Panel, width: f32| {
+            div()
+                .w(gpui::relative(width / viewport_width.max(1.)))
+                .flex_shrink_0()
+                .p_1()
+                .rounded(radius)
+                .bg(palette.color("panel"))
+                .text_color(palette.color("text"))
+                .text_size(px(11.))
+                .child(div().truncate().child(panel_label(kind)))
+        };
+        let preview = |label, navigation, members, center_label, show_friends| {
+            let widths = PanelLayout::for_window(viewport_width, document.layout.widths, navigation, members);
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_sm().child(label))
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .min_h(px(80.))
+                        .p_1()
+                        .rounded(radius)
+                        .border_1()
+                        .border_color(palette.color("border"))
+                        .bg(palette.color("background"))
+                        .children(columns(positions, members).into_iter().filter_map(|column| {
+                            Some(match column {
+                                Column::Navigation => panel(navigation, widths.left + RAIL_WIDTH),
+                                Column::Members => panel(Panel::Members, widths.right),
+                                Column::Center => div().flex_1().min_w(px(0.)).p_1().flex().flex_col().gap_1()
+                                    .child(div().truncate().text_xs().text_color(palette.color("text")).child(center_label))
+                                    .when(show_friends, |center| {
+                                        center.children(lines().map(|line| {
+                                            div().flex().gap_1().items_center().min_w(px(0.))
+                                                .child(div().size(px(8.)).flex_shrink_0()
+                                                    .rounded(radius.min(px(4.))).bg(palette.color("accent")))
+                                                .child(line)
+                                        }))
+                                    })
+                                    .when(!show_friends, |center| center.children(lines())),
+                                Column::NavigationHandle | Column::MembersHandle => return None,
+                            })
+                        })),
+                )
+        };
+        div().flex().flex_col().gap_4()
+            .child(preview(
+                tr("themes.preview_server_layout"),
+                Panel::Channels,
+                positions.members_at_width(viewport_width),
+                tr("themes.message_preview"),
+                false,
+            ))
+            .child(preview(
+                tr("themes.preview_home_layout"),
+                Panel::Conversations,
+                false,
+                tr("home.friends"),
+                true,
+            ))
     }
 }

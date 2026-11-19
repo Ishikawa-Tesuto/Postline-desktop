@@ -2,8 +2,8 @@
 # Builds the client, bundles a portable ZIP, and writes its SHA-256 checksum.
 [CmdletBinding()]
 param(
-    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]*$')]
-    [string]$Version = '0.1.0-alpha.1',
+    [ValidatePattern('^[0-9][A-Za-z0-9.+-]*$')]
+    [string]$Version,
     [ValidateSet('x86_64-pc-windows-msvc')]
     [string]$TargetTriple = 'x86_64-pc-windows-msvc',
     [switch]$SkipBuild
@@ -43,10 +43,14 @@ function Find-Fxc {
 
 Push-Location $Root
 try {
-    $env:GPUI_FXC_PATH = Find-Fxc
-    Write-Host "GPUI shader compiler: $env:GPUI_FXC_PATH"
+    $cargoVersion = & (Join-Path $PSScriptRoot 'windows/Get-PostlineVersion.ps1')
+    if ($Version -and $Version -cne $cargoVersion) {
+        throw "Expected version '$Version' does not match the Cargo version '$cargoVersion'."
+    }
 
     if (-not $SkipBuild) {
+        $env:GPUI_FXC_PATH = Find-Fxc
+        Write-Host "GPUI shader compiler: $env:GPUI_FXC_PATH"
         & cargo build --release --locked --target $TargetTriple -p postline-desktop
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
     }
@@ -57,8 +61,12 @@ try {
     if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
         throw "Windows Release executable was not found: $binary"
     }
+    $builtVersion = @(& $binary --version)
+    if ($LASTEXITCODE -ne 0 -or $builtVersion.Count -ne 1 -or $builtVersion[0] -cne $cargoVersion) {
+        throw "Postline.exe did not report the Cargo version '$cargoVersion'. Rebuild the client before packaging."
+    }
 
-    $name = "Postline-$Version-windows-x64"
+    $name = "Postline-$cargoVersion-windows-x64"
     $dist = Join-Path $Root 'dist'
     $staging = Join-Path $dist $name
     New-Item -Path $dist -ItemType Directory -Force | Out-Null

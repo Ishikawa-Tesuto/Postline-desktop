@@ -148,7 +148,7 @@ impl Workspace {
         let custom = matches!(self.proxy.mode, ProxyMode::Http | ProxyMode::Socks5);
         div()
             .flex().flex_col().gap_4().min_w(px(0.))
-            .child(super::modals::settings_card(tr("proxy.mode"), tr("proxy.mode_hint"), cx)
+            .child(super::modals::settings_card(tr("proxy.mode"), None, cx)
                 .child(super::controls::segmented_control(
                     "proxy-mode",
                     [
@@ -170,7 +170,6 @@ impl Workspace {
                         .child(div().w(px(105.))
                             .child(div().text_xs().text_color(colors.muted_foreground).child(tr("proxy.port")))
                             .child(Input::new(&self.proxy.port))))
-                    .child(div().text_xs().text_color(colors.muted_foreground).child(tr("proxy.credentials_hint")))
                     .child(div().flex().gap_2()
                         .child(div().flex_1().min_w(px(0.))
                             .child(div().text_xs().text_color(colors.muted_foreground).child(tr("proxy.username")))

@@ -949,6 +949,13 @@ pub struct ServerProfile {
 }
 
 impl Api {
+    pub async fn check_for_updates(
+        &self,
+        running_version: &str,
+    ) -> Result<crate::UpdateStatus, crate::UpdateCheckError> {
+        crate::updates::check(&self.client, running_version).await
+    }
+
     pub fn new(config: Config) -> Result<Self> {
         let endpoint = config.proxy.endpoint(&config.gateway)?;
         let builder = Client::builder()

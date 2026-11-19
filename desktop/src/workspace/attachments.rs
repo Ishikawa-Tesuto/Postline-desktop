@@ -53,10 +53,6 @@ impl Workspace {
             .as_ref()
             .is_some_and(|c| self.attachments.busy.contains(&c.id))
     }
-    pub(super) fn current_attachment_pending(&self) -> bool {
-        self.channel.as_ref().is_some_and(|channel| self.attachment_pending(&channel.id))
-    }
-
     pub(super) fn attachment_pending(&self, channel: &str) -> bool {
         self.attachments.busy.contains(channel)
             || self.attachments.pending.get(channel).is_some_and(|pending| !pending.is_empty())
@@ -364,19 +360,17 @@ impl Workspace {
             return;
         }
         let main = surface == super::media_player::Surface::History;
-        if self.modal.is_some() || (main && self.editing.is_some()) {
+        if self.modal.is_some() || self.editing_on(surface).is_some() {
             return;
         }
         let account = self.account_revision;
         let revision = self.channel_revision;
         let weak = cx.weak_entity();
         let upload = weak.clone();
-        let sending = main && self.send_pending;
         let disabled = self.attachments.busy.contains(&channel)
-            || self.attachment_count(&channel) >= ATTACHMENT_COUNT_LIMIT
-            || sending;
+            || self.attachment_count(&channel) >= ATTACHMENT_COUNT_LIMIT;
         let can_embed = self.can_create_embeds_on(surface);
-        let embed_disabled = sending || if main { !self.live } else { !self.voice_chat.live };
+        let embed_disabled = !self.chat_live(surface);
         let upload_channel = channel.clone();
         let menu = Menu::build(window, cx, move |menu, _, _| {
             menu.item(
@@ -391,6 +385,7 @@ impl Workspace {
                                 if view.account_revision == account
                                     && (!main || view.channel_revision == revision)
                                     && view.channel_id_on_surface(surface) == Some(channel.as_str())
+                                    && view.editing_on(surface).is_none()
                                 {
                                     view.dismiss_context_menu_now(window, cx);
                                     view.choose_attachment(channel, window, cx);
@@ -700,9 +695,9 @@ fn reveal_media_spoiler(
     cx.stop_propagation();
     let _ = view.update(cx, |view, cx| {
         view.attachments.revealed.insert(key);
-        for (index, m) in view.timeline.items().iter().enumerate() {
+        for (index, m) in view.history.timeline.items().iter().enumerate() {
             if Some(m.id) == message {
-                view.list.splice(index..index + 1, 1);
+                view.history.list.splice(index..index + 1, 1);
                 break;
             }
         }
@@ -840,7 +835,7 @@ pub(super) fn media_card(
                 inspect: Some(super::image_viewer::Source::new(
                     media.source(),
                     media.name(),
-                    message,
+                    Some((location.surface, location.message)),
                 )),
             })
         })

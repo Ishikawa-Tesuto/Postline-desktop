@@ -9,12 +9,14 @@ pub(crate) mod chat;
 mod controls;
 mod drafts;
 mod embeds;
+mod history;
 mod home;
 mod image_viewer;
 mod media_player;
 mod media_player_backend;
 mod media_player_format;
 mod media_previews;
+mod message_jump;
 mod inbox;
 mod localization;
 mod layout_editor;
@@ -26,6 +28,7 @@ mod notifications;
 mod panels;
 mod people;
 mod profiles;
+mod read_state;
 mod proxy;
 mod render;
 mod rules_channel;
@@ -35,6 +38,7 @@ mod selection;
 mod server_settings;
 mod smooth_scroll;
 mod theme_workshop;
+mod updates;
 mod voice;
 mod voice_chat;
 
@@ -45,13 +49,13 @@ use std::{
 };
 
 use gpui::{
-    px, AppContext, ClipboardItem, Context, Entity, ListAlignment, ListOffset, ListScrollEvent,
-    ListState, RenderImage, Window,
+    px, AppContext, ClipboardItem, Context, Entity, ListOffset,
+    RenderImage, Window,
 };
 use gpui_component::input::InputState;
 use postline_core::{
-    Api, Category, Channel, Delta, GatewayEvent, History, Member,
-    PresenceEvent, Server, ServerAccess, Session, Timeline, TimelineChange, InvitePreview, InviteRules, ServerRules, PAGE_SIZE,
+    Api, Category, Channel, Delta, GatewayEvent, Member,
+    PresenceEvent, Server, ServerAccess, Session, InvitePreview, InviteRules, ServerRules,
 };
 use tokio::{
     runtime::Handle,
@@ -99,11 +103,6 @@ fn bookmark_message_index(
         }
     }
     Some(left.min(item_count - 1))
-}
-
-struct PendingPage {
-    before: u64,
-    replay: Vec<Delta>,
 }
 
 /// In-memory projection for servers not currently visible. The UI can render
@@ -228,7 +227,7 @@ pub struct Workspace {
     profile_menu_surface: Entity<render::WorkspaceSurface>,
     mini_profile_surface: Entity<render::WorkspaceSurface>,
     mini_profile: Option<profiles::MiniProfile>,
-    last_mini_outside_close: Option<(String, Instant)>,
+    last_mini_outside_close: Option<(profiles::ProfileTarget, Instant)>,
     mini_profile_sequence: u64,
     account_popup_surface: Entity<render::WorkspaceSurface>,
     account_popup: Option<account_popover::AccountPopup>,
@@ -255,6 +254,7 @@ pub struct Workspace {
     notifications: notifications::Notifications,
     inbox: inbox::Inbox,
     theme_workshop: theme_workshop::Workshop,
+    update_check: updates::UpdateCheck,
     draft_revision: u64,
     draft_writer: Arc<drafts::DraftWriter>,
     embed_drafts: HashMap<String, Vec<postline_core::Embed>>,
@@ -263,10 +263,9 @@ pub struct Workspace {
     // Bounded Home projections of *inactive* accounts. Never persisted to disk.
     cached_account_homes: VecDeque<(String, home::HomeSnapshot)>,
     search: search::SearchState,
-    search_jump_target: Option<(String, u64)>,
+    pending_message_jump: Option<message_jump::PendingMessageJump>,
     chat_focus: gpui::FocusHandle,
-    selection: Option<selection::Selection>,
-    editing: Option<chat::EditingMessage>,
+    message_edits: HashMap<String, chat::EditingMessage>,
     context_menu: Option<menus::ContextMenu>,
     image_viewer: Option<image_viewer::Opened>,
     media_player: Option<media_player::Opened>,
@@ -332,27 +331,22 @@ pub struct Workspace {
     layout_editor: layout_editor::LayoutEditor,
     voice: voice::Voice,
     voice_chat: voice_chat::VoiceChat,
-    timeline: Timeline,
-    list: ListState,
+    history: history::ChatHistory,
     // The keystroke observer must follow the actual native window.
     window_keystrokes: Option<gpui::Subscription>,
+    read_window_activation: gpui::Subscription,
     // Independent scroll positions/momentum for each visible vertical surface.
     dm_wheel: smooth_scroll::VerticalWheel,
     friends_wheel: smooth_scroll::VerticalWheel,
     rail_wheel: smooth_scroll::VerticalWheel,
     channels_wheel: smooth_scroll::VerticalWheel,
-    history_at_bottom: bool,
+    channel_list_focus: channel_list::ChannelListFocus,
     new_messages_away: usize,
-    looking_at_history: bool,
-    jump_to_unread: bool,
-    jump_pending: bool,
-    history_replay: Option<Vec<Delta>>,
-    read_request_up_to: u64,
+    read_state: read_state::ReadState,
     positions: HashMap<String, HistoryScrollBookmark>,
     pending_dm_restore: Option<String>,
     server_revision: u64,
     channel_revision: u64,
-    stream_revision: u64,
     presence_activity: Option<watch::Sender<bool>>,
     last_ui_activity: Instant,
     presence_mode: String,
@@ -368,10 +362,7 @@ pub struct Workspace {
     channels_pending: bool,
     layout_refreshing: bool,
     layout_refresh_queued: bool,
-    send_pending: bool,
     live: bool,
-    before: Option<u64>,
-    older: Option<PendingPage>,
     connection: postline_core::locale::Text,
     attachments: attachments::State,
     notice: Option<String>,
@@ -440,34 +431,10 @@ impl Workspace {
             },
         )
         .detach();
-        let list = ListState::new(0, ListAlignment::Bottom, px(480.0));
-        let scroll_view = workspace.downgrade();
-        list.set_scroll_handler(move |event: &ListScrollEvent, _, cx| {
-            let _ = scroll_view.update(cx, |view, cx| {
-                // Ignore stale events after channel changes and list resets.
-                if event.count == view.timeline.items().len() && view.channel.is_some() {
-                    let at_bottom = !event.is_scrolled;
-                    if view.history_at_bottom != at_bottom
-                        || (at_bottom && view.new_messages_away > 0)
-                    {
-                        view.history_at_bottom = at_bottom;
-                        if at_bottom {
-                            view.new_messages_away = 0;
-                        }
-                        cx.notify();
-                    }
-                    if !view.looking_at_history && view.session.is_some() {
-                        if at_bottom {
-                            view.mark_current_read(cx);
-                        } else {
-                            // A message becomes read when it enters the visible
-                            // viewport, not only when scrolling to the bottom.
-                            view.mark_visible_read(event.visible_range.end, cx);
-                        }
-                    }
-                }
-            });
-        });
+        let history = history::ChatHistory::new(px(480.0));
+        history.watch_manual_scroll(history::HistoryView::Main, cx);
+        let read_window_activation =
+            cx.observe_window_activation(window, |_, _, cx| cx.notify());
         Self {
             base_surface: cx.new(|cx| {
                 // Animation surfaces notify themselves, leaving this sibling clean.
@@ -556,10 +523,9 @@ impl Workspace {
             home: home::Home::new(window, cx),
             cached_account_homes: VecDeque::new(),
             search,
-            search_jump_target: None,
+            pending_message_jump: None,
             chat_focus: cx.focus_handle(),
-            selection: None,
-            editing: None,
+            message_edits: HashMap::new(),
             context_menu: None,
             image_viewer: None,
             media_player: None,
@@ -621,27 +587,23 @@ impl Workspace {
             members_loading: false,
             panel_drag: None,
             layout_editor: layout_editor::LayoutEditor::new(),
-            voice: voice::Voice::default(),
+            voice: voice::Voice::new(),
+            update_check: updates::UpdateCheck::default(),
             voice_chat: voice_chat::VoiceChat::new(window, cx),
-            timeline: Timeline::default(),
-            list,
+            history,
             window_keystrokes: Some(window_keystrokes),
+            read_window_activation,
             dm_wheel: smooth_scroll::VerticalWheel::default(),
             friends_wheel: smooth_scroll::VerticalWheel::default(),
             rail_wheel: smooth_scroll::VerticalWheel::default(),
             channels_wheel: smooth_scroll::VerticalWheel::default(),
-            history_at_bottom: true,
+            channel_list_focus: channel_list::ChannelListFocus::new(window, cx),
             new_messages_away: 0,
-            looking_at_history: false,
-            jump_to_unread: false,
-            jump_pending: false,
-            history_replay: None,
-            read_request_up_to: 0,
+            read_state: Default::default(),
             positions: HashMap::new(),
             pending_dm_restore: None,
             server_revision: 0,
             channel_revision: 0,
-            stream_revision: 0,
             presence_activity: None,
             last_ui_activity: Instant::now(),
             presence_mode: "online".into(),
@@ -655,10 +617,7 @@ impl Workspace {
             channels_pending: false,
             layout_refreshing: false,
             layout_refresh_queued: false,
-            send_pending: false,
             live: false,
-            before: None,
-            older: None,
             connection: Default::default(),
             attachments: Default::default(),
             notice: None,
@@ -671,6 +630,9 @@ impl Workspace {
     /// Window-scoped GPUI tasks must be restarted: they refer to a destroyed
     /// native window and otherwise stop receiving server notifications.
     pub(crate) fn reattach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.channel_list_focus.reattach(window, cx);
+        self.read_window_activation =
+            cx.observe_window_activation(window, |_, _, cx| cx.notify());
         let handle = window.window_handle();
         self.window_keystrokes = Some(cx.observe_keystrokes(move |view, event, window, cx| {
             if window.window_handle() == handle {
@@ -690,7 +652,7 @@ impl Workspace {
                 self.remember_active_scroll();
             }
             let bookmark = self.positions.get(&channel_id).copied();
-            self.list.reset(self.timeline.items().len());
+            self.history.list.reset(self.history.timeline.items().len());
             if let Some(bookmark) = bookmark {
                 self.restore_history_scroll(bookmark);
             }
@@ -737,7 +699,6 @@ impl Workspace {
             self.restore_pending = false;
             self.restore_login(window, cx);
         }
-        self.send_pending = false;
         self.voice_chat.dragging = None;
         cx.notify();
     }
@@ -1508,6 +1469,7 @@ impl Workspace {
         self.stash_selected_server();
         self.server_revision += 1;
         self.dismiss_context_menu_now(window, cx);
+        self.channel_list_focus.reset(window);
         self.invite_pending = false;
         self.invite_result = None;
         self.server = None;
@@ -1533,12 +1495,12 @@ impl Workspace {
         let Some(channel_id) = self.channel.as_ref().map(|channel| channel.id.clone()) else {
             return;
         };
-        let messages = self.timeline.items();
+        let messages = self.history.timeline.items();
         if messages.is_empty() {
             return;
         }
-        let offset = self.list.logical_scroll_top();
-        let bookmark = if (self.history_at_bottom && !self.looking_at_history)
+        let offset = self.history.list.logical_scroll_top();
+        let bookmark = if (self.history.at_bottom && !self.history.browsing_history())
             || offset.item_ix >= messages.len()
         {
             HistoryScrollBookmark::Bottom
@@ -1552,7 +1514,7 @@ impl Workspace {
     }
 
     fn restore_history_scroll(&mut self, bookmark: HistoryScrollBookmark) {
-        let messages = self.timeline.items();
+        let messages = self.history.timeline.items();
         let count = messages.len();
         let offset = match bookmark {
             HistoryScrollBookmark::Bottom => None,
@@ -1570,13 +1532,13 @@ impl Workspace {
             }
         };
         if let Some(offset) = offset {
-            self.history_at_bottom = false;
-            self.list.scroll_to(offset);
+            self.history.at_bottom = false;
+            self.history.list.scroll_to(offset);
         } else {
             // The original message may have left the bounded background cache.
             // The safest fallback is the latest page, not an unrelated top row.
-            self.history_at_bottom = true;
-            self.list.scroll_to(ListOffset { item_ix: count, offset_in_item: px(0.) });
+            self.history.at_bottom = true;
+            self.history.list.scroll_to(ListOffset { item_ix: count, offset_in_item: px(0.) });
         }
     }
 
@@ -1654,24 +1616,17 @@ impl Workspace {
     }
 
     fn clear_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_message_jump = None;
         self.capture_composer_draft(cx);
         self.remember_active_scroll();
-        self.history_at_bottom = true;
+        self.history.at_bottom = true;
         self.new_messages_away = 0;
-        self.looking_at_history = false;
-        self.jump_to_unread = false;
-        self.jump_pending = false;
-        self.history_replay = None;
-        self.read_request_up_to = 0;
         if let Some(channel) = self.channel.as_ref() {
             self.background.detach_channel(&channel.id, crate::background::ChannelView::Main);
         }
         self.channel_revision += 1;
         self.channel = None;
         self.live = false;
-        self.send_pending = false;
-        self.editing = None;
-        self.selection = None;
         if self
             .context_menu
             .as_ref()
@@ -1683,10 +1638,7 @@ impl Workspace {
         if self.deleting_message().is_some() {
             self.dismiss_modal_now(window, cx);
         }
-        self.before = None;
-        self.older = None;
-        self.timeline.replace(Vec::new());
-        self.list.reset(0);
+        self.history.clear();
         self.connection.clear();
         if self.image_viewer.is_some() {
             self.close_image_viewer(window, cx);
@@ -1698,11 +1650,23 @@ impl Workspace {
     }
 
     fn select_server(&mut self, server: Server, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_message_jump = None;
         self.select_server_preferring(server, None, window, cx);
     }
 
     fn select_server_preferring(&mut self, server: Server, preferred: Option<String>,
         window: &mut Window, cx: &mut Context<Self>) {
+        self.select_server_view(server, preferred, true, window, cx);
+    }
+
+    fn select_server_view(
+        &mut self,
+        server: Server,
+        preferred: Option<String>,
+        restore_cached_channel: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.session.is_none() { return; }
         // Clicking the selected rail icon must not destroy an active chat.
         if self.server.as_ref().is_some_and(|active| active.id == server.id) { return; }
@@ -1724,9 +1688,11 @@ impl Workspace {
             self.server_banner = if cached.banner_url == self.server.as_ref().and_then(|server| server.banner_url.clone()) {
                 cached.banner
             } else { None };
-            if let Some(channel) = preferred.as_deref().or(cached.last_channel.as_deref())
-                .and_then(|id| self.channels.iter().find(|channel| channel.id == id && !channel.is_voice() && !channel.is_rules()).cloned()) {
-                self.select_channel(channel, window, cx);
+            if restore_cached_channel {
+                if let Some(channel) = preferred.as_deref().or(cached.last_channel.as_deref())
+                    .and_then(|id| self.channels.iter().find(|channel| channel.id == id && !channel.is_voice() && !channel.is_rules()).cloned()) {
+                    self.select_channel(channel, window, cx);
+                }
             }
         }
         if self.server_banner.is_none() { self.load_server_banner(cx); }
@@ -1751,6 +1717,7 @@ impl Workspace {
     }
 
     pub(super) fn open_voice_room(&mut self, channel: Channel, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_message_jump = None;
         if let Some(chat_id) = channel.linked_text_channel_id.as_deref() {
             if let Some(chat) = self.channels.iter().find(|item| item.id == chat_id).cloned() {
                 if self.channel.as_ref().map(|current| current.id.as_str()) != Some(chat_id) {
@@ -1798,6 +1765,7 @@ impl Workspace {
                         return false;
                     }
                     if matches!(event, GatewayEvent::ChannelUnavailable) {
+                        let resolving_jump = view.take_resolving_message_jump();
                         view.background.forget_channel(&watched_id);
                         if view.server.is_some() {
                             view.clear_channel(window, cx);
@@ -1805,6 +1773,9 @@ impl Workspace {
                         } else {
                             view.show_home(window, cx);
                         }
+                        view.pending_message_jump = resolving_jump;
+                        view.notice = Some(tr("channels.channel_is_no_longer_available").into());
+                        cx.notify();
                         return false;
                     }
                     view.receive(event, cx);
@@ -1823,51 +1794,34 @@ impl Workspace {
     fn receive(&mut self, event: GatewayEvent, cx: &mut Context<Self>) {
         match event {
             GatewayEvent::Snapshot(history) => {
-                self.history_replay = None;
-                self.stream_revision += 1;
-                self.older = None;
-                self.before = page_cursor(&history);
+                self.remember_interrupted_main_jump();
                 self.reconcile_outbox_history(&history.items, cx);
-                self.timeline.replace(history.items);
-                self.list.reset(self.timeline.items().len());
+                self.history.reset(history);
                 // Loading unread history may request an earlier page immediately.
                 // The channel must be considered live before that request starts.
                 self.connection = postline_core::locale::Text::key("common.online");
                 self.live = true;
-                self.history_at_bottom = true;
-                self.looking_at_history = false;
-                self.jump_pending = false;
+                self.history.at_bottom = true;
                 self.new_messages_away = 0;
-                if let Some((target_channel, target_id)) = self.search_jump_target.clone() {
-                    if self
-                        .channel
-                        .as_ref()
-                        .is_some_and(|channel| channel.id == target_channel)
-                    {
-                        self.search_jump_target = None;
-                        self.jump_to_message(target_id, cx);
-                        return;
-                    }
+                if let Some(target_id) = self.take_main_history_message_jump() {
+                    self.jump_in_history(history::HistoryView::Main, target_id, cx);
+                    return;
                 }
                 if let Some(channel) = self.channel.as_ref() {
                     let channel_id = channel.id.clone();
-                    let unread_count = channel.unread_count;
-                    if let Some(bookmark) = self.positions.remove(&channel_id) {
+                    if let Some(bookmark @ HistoryScrollBookmark::Message { .. }) = self.positions.remove(&channel_id) {
                         self.restore_history_scroll(bookmark);
-                    } else if unread_count > 0 {
-                        self.jump_to_unread = true;
-                        self.go_to_first_unread(cx);
+                    } else {
+                        self.jump_to_unread_on_open(history::HistoryView::Main, cx);
                     }
                 }
             }
             GatewayEvent::Delta(delta) => {
-                if matches!(&delta, Delta::Delete(_)) {
-                    self.close_media_for_message(delta.id(), cx);
+                if let Delta::Delete(message) = &delta {
+                    self.close_media_for_message(message.id, cx);
+                    self.mark_edit_deleted(&message.channel_id, message.id);
                 }
                 self.invalidate_inbox(cx);
-                if let Some(replay) = &mut self.history_replay {
-                    replay.push(delta.clone());
-                }
                 if let Delta::Create(message) = &delta {
                     self.reconcile_outbox_message(message, cx);
                     if self.server.is_none() {
@@ -1876,50 +1830,22 @@ impl Workspace {
                 }
                 if let Delta::Create(message) = &delta {
                     let own = self.session.as_ref().is_some_and(|session| message.author_id == session.user.id);
-                    if !own && !self.history_at_bottom {
+                    if !own && !self.history.at_bottom {
                         self.new_messages_away = self.new_messages_away.saturating_add(1);
                     }
                 }
-                if let Some(pending) = &mut self.older {
-                    if delta.id() < pending.before {
-                        pending.replay.push(delta.clone());
-                    }
-                }
-                if let Some(change) = self.timeline.apply(delta) {
-                    let next = match change {
-                        TimelineChange::Insert(index) => {
-                            self.list.splice(index..index, 1);
-                            index + 1
-                        }
-                        TimelineChange::Update(index) => {
-                            self.list.splice(index..index + 1, 1);
-                            index + 1
-                        }
-                        TimelineChange::Remove(index) => {
-                            self.list.splice(index..index + 1, 0);
-                            index
-                        }
-                    };
-                    self.refresh_message_row(next);
-                }
-                if self.history_at_bottom && !self.looking_at_history {
-                    self.mark_current_read(cx);
-                }
+                self.history.apply_delta(delta);
             }
             GatewayEvent::Retrying(reason) => {
-                self.stream_revision += 1;
-                self.older = None;
-                self.history_replay = None;
-                self.jump_pending = false;
+                self.remember_interrupted_main_jump();
+                self.history.cancel_request();
                 self.connection =
                     postline_core::locale::Text::with("app.reconnecting", vec![("reason", reason)]);
                 self.live = false;
             }
             GatewayEvent::Stopped(reason) => {
-                self.stream_revision += 1;
-                self.older = None;
-                self.history_replay = None;
-                self.jump_pending = false;
+                self.history.cancel_request();
+                self.take_main_history_message_jump();
                 self.connection = reason.into();
                 self.live = false;
             }
@@ -1929,305 +1855,8 @@ impl Workspace {
         }
     }
 
-    fn load_older(&mut self, cx: &mut Context<Self>) {
-        let (Some(session), Some(channel), Some(before)) =
-            (self.session.clone(), self.channel.as_ref(), self.before)
-        else {
-            return;
-        };
-        if self.older.is_some() || !self.live || self.jump_pending {
-            return;
-        }
-        self.older = Some(PendingPage {
-            before,
-            replay: Vec::new(),
-        });
-        self.notice = None;
-        cx.notify();
-
-        let api = self.api.clone();
-        let id = channel.id.clone();
-        let revision = (self.channel_revision, self.stream_revision);
-        let request = self
-            .runtime
-            .spawn(async move { api.history(&session, &id, Some(before)).await });
-        cx.spawn(async move |this, cx| {
-            let result = request.await;
-            let _ = this.update(cx, |view, cx| {
-                if revision != (view.channel_revision, view.stream_revision) {
-                    return;
-                }
-                let Some(pending) = view.older.take() else {
-                    return;
-                };
-                match result {
-                    Ok(Ok(history)) => {
-                        view.before = page_cursor(&history).filter(|cursor| *cursor < before);
-                        let mut next = None;
-                        for index in view.timeline.prepend(history.items, before, pending.replay) {
-                            if let Some(previous) = next.filter(|previous| *previous != index) {
-                                view.refresh_message_row(previous);
-                            }
-                            view.list.splice(index..index, 1);
-                            next = Some(index + 1);
-                        }
-                        if let Some(index) = next {
-                            view.refresh_message_row(index);
-                        }
-                        if view.jump_to_unread {
-                            view.go_to_first_unread(cx);
-                        }
-                    }
-                    Ok(Err(error)) => {
-                        view.notice = Some(crate::locale::tf!("app.history", error = error))
-                    }
-                    Err(error) => {
-                        view.notice = Some(crate::locale::tf!(
-                            "app.loading_history_was_interrupted",
-                            error = error
-                        ))
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Open the first unread message even if it requires loading earlier pages.
-    fn go_to_first_unread(&mut self, cx: &mut Context<Self>) {
-        self.history_at_bottom = false;
-        let Some(channel) = self.channel.as_ref() else {
-            return;
-        };
-        if self.timeline.items().is_empty() {
-            self.jump_to_unread = false;
-            return;
-        }
-        let last_read = channel
-            .last_read_message_id
-            .as_deref()
-            .and_then(|id| id.parse::<u64>().ok())
-            .unwrap_or(0);
-        if self.timeline.items()[0].id > last_read && self.before.is_some() {
-            self.jump_to_unread = true;
-            self.load_older(cx);
-            return;
-        }
-        self.jump_to_unread = false;
-        let me = self.session.as_ref().map(|session| session.user.id.as_str()).unwrap_or("");
-        let index = self.timeline.items().iter().position(|message|
-            message.id > last_read && message.author_id != me
-        );
-        if let Some(index) = index {
-            self.history_at_bottom = false;
-            self.list.scroll_to_reveal_item(index);
-            // The target is the first unread message: opening it acknowledges
-            // that message, not messages later in the timeline.
-            let id = self.timeline.items()[index].id;
-            self.mark_read_up_to(id, cx);
-            cx.notify();
-        }
-    }
-
-    fn mark_current_read(&mut self, cx: &mut Context<Self>) {
-        if !self.history_at_bottom || self.looking_at_history { return; }
-        if let Some(last) = self.timeline.items().last() {
-            self.mark_read_up_to(last.id, cx);
-        }
-    }
-
-    fn mark_visible_read(&mut self, visible_end: usize, cx: &mut Context<Self>) {
-        if self.looking_at_history || visible_end == 0 { return; }
-        if let Some(message) = self.timeline.items().get(visible_end.saturating_sub(1)) {
-            self.mark_read_up_to(message.id, cx);
-        }
-    }
-
-    /// Only acknowledge a concrete message ID the user has navigated to.
-    /// Never ask the API to mark the whole channel by omitting messageId.
-    fn mark_read_up_to(&mut self, id: u64, cx: &mut Context<Self>) {
-        let (Some(session), Some(channel)) = (self.session.clone(), self.channel.as_ref()) else {
-            return;
-        };
-        let previous = channel
-            .last_read_message_id
-            .as_deref()
-            .and_then(|id| id.parse::<u64>().ok())
-            .unwrap_or(0);
-        if id <= previous || id <= self.read_request_up_to {
-            return;
-        }
-        let channel_id = channel.id.clone();
-        let revision = self.channel_revision;
-        self.read_request_up_to = id;
-        let api = self.api.clone();
-        let own_user_id = session.user.id.clone();
-        let request = self
-            .runtime
-            .spawn(async move { api.mark_read(&session, &channel_id, id).await });
-        cx.spawn(async move |view, cx| {
-            let result = request.await;
-            let _ = view.update(cx, |view, cx| {
-                if revision != view.channel_revision {
-                    return;
-                }
-                match result {
-                    Ok(Ok(())) => {
-                        if let Some(channel) = &mut view.channel {
-                            let current = channel.last_read_message_id.as_deref()
-                                .and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
-                            if id <= current { return; }
-                            channel.last_read_message_id = Some(id.to_string());
-                            // Do not clear every unread on a partial scroll.
-                            // The server will recompute the exact remaining total.
-                            let remaining = view.timeline.items().iter()
-                                .filter(|message| message.id > id && message.author_id != own_user_id)
-                                .count() as u64;
-                            channel.unread_count = remaining;
-                            for item in &mut view.channels {
-                                if item.id == channel.id {
-                                    item.last_read_message_id = Some(id.to_string());
-                                    item.unread_count = remaining;
-                                }
-                            }
-                            if remaining == 0 { view.home.mark_dm_read(&channel.id, id); }
-                            view.inbox.read_through(&channel.id, id);
-                        }
-                        // The authoritative unread count also includes messages
-                        // outside the currently loaded history window.
-                        view.refresh_inbox_badges(cx);
-                        cx.notify();
-                    }
-                    _ => {
-                        view.read_request_up_to = 0;
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn begin_history_reload(&mut self) {
-        // Any earlier pagination request belongs to the old timeline basis.
-        self.stream_revision += 1;
-        self.older = None;
-        self.jump_to_unread = false;
-        self.jump_pending = true;
-        self.history_replay = Some(Vec::new());
-    }
-
-    /// Jump to a reply target, including targets older than the loaded page.
-    pub(super) fn jump_to_message(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.jump_pending {
-            return;
-        }
-        if let Ok(index) = self
-            .timeline
-            .items()
-            .binary_search_by_key(&id, |message| message.id)
-        {
-            self.history_at_bottom = false;
-            self.list.scroll_to_reveal_item(index);
-            cx.notify();
-            return;
-        }
-        let (Some(session), Some(channel)) = (self.session.clone(), self.channel.as_ref()) else {
-            return;
-        };
-        let channel_id = channel.id.clone();
-        self.begin_history_reload();
-        let revision = (self.channel_revision, self.stream_revision);
-        let api = self.api.clone();
-        let request = self
-            .runtime
-            .spawn(async move { api.history_through(&session, &channel_id, id).await });
-        cx.spawn(async move |view, cx| {
-            let result = request.await;
-            let _ = view.update(cx, |view, cx| {
-                if revision != (view.channel_revision, view.stream_revision) {
-                    return;
-                }
-                let Some(replay) = view.history_replay.take() else {
-                    return;
-                };
-                view.jump_pending = false;
-                match result {
-                    Ok(Ok(history)) => {
-                        let before = page_cursor(&history);
-                        let mut timeline = Timeline::default();
-                        timeline.replace_and_replay(history.items, replay);
-                        if let Ok(index) = timeline.items().binary_search_by_key(&id, |m| m.id) {
-                            view.before = before;
-                            view.timeline = timeline;
-                            view.list.reset(view.timeline.items().len());
-                            view.looking_at_history = true;
-                            view.history_at_bottom = false;
-                            view.list.scroll_to_reveal_item(index);
-                        } else {
-                            view.notice = Some(tr("app.original_message_was_deleted").into());
-                        }
-                    }
-                    Ok(Err(error)) => view.notice = Some(error.to_string()),
-                    Err(error) => view.notice = Some(error.to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn return_to_latest(&mut self, cx: &mut Context<Self>) {
-        let (Some(session), Some(channel)) = (self.session.clone(), self.channel.as_ref()) else {
-            return;
-        };
-        if self.jump_pending {
-            return;
-        }
-        let channel_id = channel.id.clone();
-        self.begin_history_reload();
-        let revision = (self.channel_revision, self.stream_revision);
-        let api = self.api.clone();
-        let request = self
-            .runtime
-            .spawn(async move { api.history(&session, &channel_id, None).await });
-        cx.spawn(async move |view, cx| {
-            let result = request.await;
-            let _ = view.update(cx, |view, cx| {
-                if revision != (view.channel_revision, view.stream_revision) {
-                    return;
-                }
-                let Some(replay) = view.history_replay.take() else {
-                    return;
-                };
-                view.jump_pending = false;
-                match result {
-                    Ok(Ok(history)) => {
-                        view.before = page_cursor(&history);
-                        view.timeline.replace_and_replay(history.items, replay);
-                        view.list.reset(view.timeline.items().len());
-                        view.looking_at_history = false;
-                        view.history_at_bottom = true;
-                        view.new_messages_away = 0;
-                        view.list.scroll_to(ListOffset {
-                            item_ix: view.timeline.items().len(),
-                            offset_in_item: px(0.),
-                        });
-                        view.mark_current_read(cx);
-                    }
-                    Ok(Err(error)) => view.notice = Some(error.to_string()),
-                    Err(error) => view.notice = Some(error.to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     fn refresh_message_row(&self, index: usize) {
-        if index < self.list.item_count() {
-            self.list.splice(index..index + 1, 1);
-        }
+        self.history.refresh_row(index);
     }
 
     /// A failed request can be retried with the original nonce. It is never
@@ -2329,7 +1958,7 @@ impl Workspace {
             OutgoingResult::Sent { channel_id, message, .. } => {
                 self.reconcile_outbox_message(&message, cx);
                 if self.channel.as_ref().is_some_and(|ch| ch.id == channel_id)
-                    && !self.looking_at_history
+                    && !self.history.browsing_history()
                 {
                     self.receive(GatewayEvent::Delta(Delta::Create(message)), cx);
                 }
@@ -2397,112 +2026,59 @@ impl Workspace {
         cx.notify();
     }
 
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(session), Some(channel)) = (self.session.clone(), self.channel.as_ref()) else {
+    fn send_message(
+        &mut self,
+        surface: media_player::Surface,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let main = surface == media_player::Surface::History;
+        let (Some(session), Some(channel)) = (
+            self.session.clone(),
+            self.channel_id_on_surface(surface).map(str::to_owned),
+        ) else {
             return;
         };
-        if self.send_pending {
+        // The main chat can queue a draft while it reconnects.
+        if (!main && !self.chat_live(surface)) || self.attachment_pending(&channel) {
             return;
         }
-        let edit_id = self.editing.as_ref().map(|edit| edit.id);
-        if edit_id.is_some() && !self.live {
+        let input = self.draft_input(surface).clone();
+        let content = input.read(cx).value().to_string();
+        let draft = self.drafts.get(&channel);
+        let media = draft.map(|draft| draft.media.clone()).unwrap_or_default();
+        let embeds = self.embed_drafts.get(&channel).cloned().unwrap_or_default();
+        if content.trim().is_empty() && media.is_empty() && embeds.is_empty() {
             return;
         }
-        if let Some(id) = edit_id {
-            if !self
-                .own_message(id)
-                .is_some_and(|message| message.kind == "text")
-            {
-                self.notice = Some(tr("app.this_message_can_no_longer_be_edited").into());
+        if content.chars().count() > MESSAGE_LIMIT {
+            if main {
+                self.notice = Some(crate::locale::tf!(
+                    "app.messages_can_be_up_to_characters",
+                    limit = crate::locale::number(MESSAGE_LIMIT as u64)
+                ));
                 cx.notify();
-                return;
             }
+            return;
         }
-        let input = self.composer_input().clone();
-        let draft = input.read(cx).value().to_string();
-        let cards = match edit_id {
-            None => self
-                .embed_drafts
-                .get(&channel.id)
-                .cloned()
-                .unwrap_or_default(),
-            Some(id) => self
-                .own_message(id)
-                .map(|m| m.embeds.clone())
-                .unwrap_or_default(),
+        if main {
+            self.notice = None;
+        }
+        let outgoing = drafts::Outgoing {
+            nonce: drafts::next_nonce(),
+            content,
+            embeds,
+            media,
+            reply_to: draft.and_then(|draft| draft.reply_to),
+            sending: true,
+            error: None,
         };
-        let media = if edit_id.is_none() {
-            self.drafts
-                .get(&channel.id)
-                .map(|draft| draft.media.clone())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        if edit_id.is_none() && self.current_attachment_pending() {
-            return;
-        }
-        if draft.trim().is_empty() && cards.is_empty() && media.is_empty() {
-            return;
-        }
-        if draft.chars().count() > MESSAGE_LIMIT {
-            self.notice = Some(crate::locale::tf!(
-                "app.messages_can_be_up_to_characters",
-                limit = crate::locale::number(MESSAGE_LIMIT as u64)
-            ));
-            cx.notify();
-            return;
-        }
-        self.notice = None;
-        let channel_id = channel.id.clone();
-        if edit_id.is_none() {
-            let outgoing = drafts::Outgoing {
-                nonce: drafts::next_nonce(),
-                content: draft,
-                embeds: cards,
-                media,
-                reply_to: self.reply_target(),
-                sending: true,
-                error: None,
-            };
-            self.outbox
-                .entry(channel_id.clone())
-                .or_default()
-                .push(outgoing.clone());
-            self.clear_attachment_preview(&channel_id);
-            self.embed_drafts.remove(&channel_id);
-            self.drafts.remove(&channel_id);
-            input.update(cx, |input, cx| input.set_value("", window, cx));
-            self.start_outgoing_request(session, channel_id, outgoing, cx);
-            return;
-        }
-        // Edits retain their existing request lifecycle and do not create a
-        // second logical message. The draft stays intact on failure.
-        let id = edit_id.expect("checked above");
-        self.send_pending = true;
-        let api = self.api.clone();
-        let revision = self.channel_revision;
-        let account_revision = self.account_revision;
-        let request = self
-            .runtime
-            .spawn(async move { api.edit_message(&session, id, &draft).await });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = request.await;
-            let _ = this.update_in(cx, |view, window, cx| {
-                if view.account_revision != account_revision || view.channel_revision != revision {
-                    return;
-                }
-                view.send_pending = false;
-                match result {
-                    Ok(Ok(())) => view.finish_edit(window, cx),
-                    Ok(Err(error)) => view.notice = Some(format!("{}: {error}", tr("app.editing"))),
-                    Err(error) => view.notice = Some(format!("{}: {error}", tr("app.editing"))),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        self.outbox.entry(channel.clone()).or_default().push(outgoing.clone());
+        self.clear_attachment_preview(&channel);
+        self.embed_drafts.remove(&channel);
+        input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.drafts.remove(&channel);
+        self.start_outgoing_request(session, channel, outgoing, cx);
     }
 }
 
@@ -2512,13 +2088,6 @@ impl Drop for Workspace {
         // Channel worker belongs to BackgroundGateway; the Workspace may
         // disappear while the account continues to run without a window.
     }
-}
-
-fn page_cursor(history: &History) -> Option<u64> {
-    if history.items.len() < PAGE_SIZE {
-        return None;
-    }
-    history.items.iter().map(|message| message.id).min()
 }
 
 #[cfg(test)]

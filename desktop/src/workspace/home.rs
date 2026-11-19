@@ -3,6 +3,7 @@ use crate::ui::controls::Button;
 use crate::ui::menu::{Item, Menu};
 use chrono::{DateTime, Local};
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -131,6 +132,19 @@ pub(super) struct Home {
 }
 
 impl Home {
+    pub(super) fn known_user_name(&self, user: &str) -> Option<&str> {
+        self.friends.iter().find(|friend| friend.user_id == user).map(Relationship::label)
+            .or_else(|| self.dms.iter().find_map(|dm| {
+                if dm.recipient_id.as_deref() == Some(user) {
+                    if let Some(name) = dm.recipient_display_name.as_deref().or(dm.recipient_username.as_deref()) {
+                        return Some(name);
+                    }
+                }
+                dm.recipients.iter().find(|recipient| recipient.id == user)
+                    .map(|recipient| recipient.label())
+            }))
+    }
+
     pub(super) fn snapshot(&self) -> Option<HomeSnapshot> {
         if self.last_refresh.is_none()
             && self.friends.is_empty()
@@ -174,7 +188,18 @@ impl Home {
         self.dms.iter().find(|dm| dm.id == channel_id).cloned()
     }
 
-    pub(super) fn replace_dms(&mut self, dms: Vec<DirectMessage>) {
+    pub(super) fn replace_dms(&mut self, mut dms: Vec<DirectMessage>) {
+        let old: HashMap<_, _> = self.dms.iter().map(|dm| (dm.id.as_str(), dm)).collect();
+        for dm in &mut dms {
+            if let Some(previous) = old.get(dm.id.as_str()) {
+                if super::read_state::parse_read_id(dm.last_read_message_id.as_deref())
+                    < super::read_state::parse_read_id(previous.last_read_message_id.as_deref())
+                {
+                    dm.last_read_message_id.clone_from(&previous.last_read_message_id);
+                    dm.unread_count = previous.unread_count;
+                }
+            }
+        }
         self.dms = dms;
         self.sort_dms();
     }
@@ -189,7 +214,7 @@ impl Home {
         });
     }
 
-    pub(super) fn mark_dm_read(&mut self, channel_id: &str, up_to: u64) {
+    pub(super) fn mark_dm_read(&mut self, channel_id: &str, up_to: u64, remaining: Option<u64>) {
         for dm in &mut self.dms {
             if dm.id == channel_id {
                 let current = dm
@@ -199,7 +224,9 @@ impl Home {
                     .unwrap_or(0);
                 if up_to > current {
                     dm.last_read_message_id = Some(up_to.to_string());
-                    dm.unread_count = 0;
+                    if let Some(remaining) = remaining {
+                        dm.unread_count = remaining;
+                    }
                 }
             }
         }
@@ -968,7 +995,7 @@ impl Workspace {
         if self.authors != names || self.author_avatars != avatars {
             self.authors = names;
             self.author_avatars = avatars;
-            for index in 0..self.timeline.items().len() {
+            for index in 0..self.history.timeline.items().len() {
                 self.refresh_message_row(index);
             }
         }
@@ -2114,7 +2141,7 @@ impl Workspace {
                                     )
                                     .on_click(cx.listener(move |view, event, window, cx| {
                                         view.show_mini_profile(
-                                            profile.clone(),
+                                            super::profiles::ProfileTarget::new(profile.clone(), None),
                                             super::controls::menu_position(event),
                                             window,
                                             cx,

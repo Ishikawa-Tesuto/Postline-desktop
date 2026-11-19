@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, io::Write, path::PathBuf};
 
+pub(crate) mod floating;
+
 pub(crate) const MARGIN: f32 = 12.0;
 pub(crate) const ACCOUNT_WIDTH: f32 = 240.0;
 pub(crate) const ACCOUNT_MIN_WIDTH: f32 = 200.0;
@@ -144,13 +146,15 @@ pub(crate) struct WorkspaceLayout {
     pub(crate) widgets: BTreeMap<WidgetId, Placement>,
     #[serde(default = "default_account_width", rename = "accountPanelWidth")]
     account_width: f32,
+    #[serde(default, rename = "voiceChat", skip_serializing_if = "Option::is_none")]
+    pub(crate) voice_chat: Option<floating::FloatingBounds>,
 }
 
 impl Default for WorkspaceLayout {
     fn default() -> Self {
         let mut widgets = BTreeMap::new();
         for widget in WidgetId::ALL { widgets.insert(widget, Placement::default()); }
-        Self { version: version(), widgets, account_width: ACCOUNT_WIDTH }
+        Self { version: version(), widgets, account_width: ACCOUNT_WIDTH, voice_chat: None }
     }
 }
 
@@ -264,6 +268,9 @@ mod tests {
     fn layout_round_trip() {
         let mut layout = WorkspaceLayout::default();
         layout.set_account_width(312.);
+        layout.voice_chat = Some(floating::FloatingBounds {
+            x: 300.0, y: 180.0, width: 550.0, height: 480.0,
+        });
         let json = serde_json::to_string(&layout).unwrap();
         let loaded: WorkspaceLayout = serde_json::from_str(&json).unwrap();
         assert_eq!(layout, loaded);
@@ -280,5 +287,6 @@ mod tests {
             Placement::Free { x: 0.7, y: 0.4 }
         );
         assert_eq!(layout.account_width(), ACCOUNT_WIDTH);
+        assert_eq!(layout.voice_chat, None);
     }
 }

@@ -2,7 +2,7 @@
 //! draft. Only Save writes layout.json; Cancel leaves the disk untouched.
 use crate::{
     appearance::layout::{
-        account_dock_dimensions, Corner, LayoutStore, Placement, WidgetId, WorkspaceLayout,
+        account_dock_dimensions, floating::FloatingBounds, Corner, LayoutStore, Placement, WidgetId, WorkspaceLayout,
         ACCOUNT_MAX_WIDTH, ACCOUNT_MIN_WIDTH, ACCOUNT_WIDTH, MARGIN,
     },
     locale::tr,
@@ -97,6 +97,15 @@ impl LayoutEditor {
 
     fn current(&self) -> &WorkspaceLayout {
         self.draft.as_ref().unwrap_or(&self.saved)
+    }
+
+    pub(super) fn voice_chat_bounds(&self) -> Option<FloatingBounds> {
+        self.saved.voice_chat
+    }
+
+    pub(super) fn save_voice_chat_bounds(&mut self, bounds: FloatingBounds) -> std::io::Result<()> {
+        self.saved.voice_chat = Some(bounds);
+        self.store.save(&self.saved)
     }
 
     fn placement(&self, widget: WidgetId) -> Placement {

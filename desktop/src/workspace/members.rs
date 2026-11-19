@@ -63,13 +63,12 @@ impl Workspace {
         self.has_member_panel()
             && crate::appearance::themes::ThemeLibrary::layout(cx)
                 .positions
-                .members_visible
-                .unwrap_or(window.viewport_size().width >= px(780.0))
+                .members_at_width(window.viewport_size().width.into())
     }
 
     pub(super) fn show_member_mini_profile(
         &mut self,
-        user: String,
+        target: super::profiles::ProfileTarget,
         clicked_y: Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -84,7 +83,7 @@ impl Workspace {
         let (point, corner, max_width) = member_profile_anchor(
             viewport_width, layout.left, layout.right, positions, clicked_y,
         );
-        self.show_mini_profile_anchored(user, point, corner, Some(max_width), window, cx);
+        self.show_mini_profile_anchored(target, point, corner, Some(max_width), window, cx);
     }
 
     pub(super) fn refresh_server_members(&mut self, cx: &mut Context<Self>) {
@@ -227,7 +226,10 @@ impl Workspace {
                                 );
                                 Some(member_row(
                                     view.clone(),
-                                    id,
+                                    super::profiles::ProfileTarget::new(
+                                        id.to_owned(),
+                                        workspace.server.as_ref().map(|server| server.id.as_str()),
+                                    ),
                                     name,
                                     Some(id) == own_id,
                                     Some(id) == owner_id,
@@ -285,7 +287,7 @@ impl Workspace {
 
 fn member_row(
     view: WeakEntity<Workspace>,
-    id: &str,
+    target: super::profiles::ProfileTarget,
     name: &str,
     own: bool,
     owner: bool,
@@ -295,8 +297,7 @@ fn member_row(
     cx: &App,
 ) -> Button {
     let colors = Theme::global(cx).colors;
-    let id = id.to_owned();
-    Button::new(SharedString::from(format!("member-{id}")))
+    Button::new(SharedString::from(format!("member-{}", target.user)))
         .ghost()
         .w_full()
         .justify_start()
@@ -336,7 +337,7 @@ fn member_row(
         .on_click(move |event, window, cx| {
             let _ = view.update(cx, |view, cx| {
                 view.show_member_mini_profile(
-                    id.clone(),
+                    target.clone(),
                     super::controls::menu_position(event).y,
                     window,
                     cx,

@@ -49,6 +49,14 @@ For a development build:
 cargo run --locked -p postline-desktop
 ```
 
+### Release version
+
+Set `[workspace.package].version` in `Cargo.toml`, refresh `Cargo.lock` with `cargo update --workspace`, and commit both files before tagging the commit as `v<version>`. The client shows the version under **Settings → About Postline** and prints it with `--version`. The Windows workflow checks version tags and produces portable build artifacts.
+
+Run `bash tools/package-linux.sh` for a Linux archive or follow the [Windows build guide](tools/WINDOWS_BUILD.md). Pass the expected version to either script to check it while packaging.
+
+In **Settings → About Postline**, select **Check for updates** to look for compatible packages in the public GitHub Releases. Publish a release for the version tag and attach the portable package produced by the script, together with its checksum. Mark releases with a prerelease version as prereleases on GitHub. Stable clients see stable releases. Prerelease clients see both.
+
 ### Attachment Playback
 
 Video and audio play inside the message with play/pause, seeking, volume,

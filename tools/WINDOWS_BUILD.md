@@ -4,13 +4,19 @@ This workflow builds the **desktop client only** on a native Windows MSVC machin
 
 ## Option A — GitHub Actions (from Linux, without a Windows PC)
 
-1. Add the files in this patch to the **root of the `Postline-desktop` Git repository** and commit/push them. Do not upload the entire development archive to the repository.
+1. Apply the workflow and build guide to the **root of the `Postline-desktop` Git repository**, then commit and push the changes.
 2. In the repository on GitHub, open **Actions → Windows portable alpha → Run workflow**.
 3. Open the completed workflow run and download the `Postline-Windows-x64-…` artifact.
 4. Extract the artifact ZIP and then extract the enclosed `Postline-…-windows-x64.zip` to a permanent folder on Windows.
 5. Verify the `.zip.sha256` checksum, extract and launch `Postline.exe`.
 
-If the workflow fails on Windows, examine the first `error:` in `Check Windows code` or `Build and package portable client` and report it; Linux compilation success does not guarantee Windows compilation.
+Pushing a version tag such as `v0.1.0` also starts this workflow. The tag must match the Cargo version. Both triggers produce Actions artifacts for download.
+
+If the workflow fails, check the first error in the failing step. The workflow tests Core, compiles the client in Release and packages the resulting executable.
+
+### Comparing GitHub Actions build times
+
+Run the workflow twice on the same commit. In the cache restore and save logs, check whether each run restored a cache and how long those steps took. Compare the durations of **Run core tests on Windows**, **Build Windows release**, **Package portable client**, and **Upload portable ZIP and SHA-256**. The separate `Postline-Windows-Cargo-Timings-…` artifact contains an HTML report of the Release build's compilation units, including dependency build scripts.
 
 ## Option B — Native Windows build
 
@@ -18,17 +24,18 @@ Install Rust stable with the **MSVC** target, Visual Studio C++ Build Tools and 
 
 ```powershell
 rustup default stable-x86_64-pc-windows-msvc
-cargo check --workspace --locked --target x86_64-pc-windows-msvc
 cargo test --locked -p postline-core --target x86_64-pc-windows-msvc
-.\tools\package-windows.ps1 -Version 0.1.0-alpha.1
+.\tools\package-windows.ps1
 ```
 
 Outputs:
 
 ```
-dist\Postline-0.1.0-alpha.1-windows-x64.zip
-dist\Postline-0.1.0-alpha.1-windows-x64.zip.sha256
+dist\Postline-<version>-windows-x64.zip
+dist\Postline-<version>-windows-x64.zip.sha256
 ```
+
+`-Version <version>` checks the expected version. Package names always use the Cargo version reported by the executable.
 
 ## Deep-link registration (optional)
 

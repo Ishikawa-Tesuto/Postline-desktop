@@ -60,6 +60,10 @@ impl Default for PanelPositions {
     }
 }
 impl PanelPositions {
+    pub fn members_at_width(self, viewport_width: f32) -> bool {
+        self.members_visible.unwrap_or(viewport_width >= 780.0)
+    }
+
     pub fn side(self, panel: Panel) -> Side {
         match panel {
             Panel::Members => self.members,

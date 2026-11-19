@@ -1,5 +1,5 @@
 //! An independent image surface: zoom/pan never invalidates chat history.
-use super::{controls, menus::MenuKind, Workspace};
+use super::{controls, media_player::Surface, menus::MenuKind, Workspace};
 use crate::{
     locale::tr,
     server_icons as icons,
@@ -21,10 +21,14 @@ use std::{
 pub(super) struct Source {
     pub source: String,
     pub name: String,
-    pub message: Option<u64>,
+    message: Option<(Surface, u64)>,
 }
 impl Source {
-    pub fn new(source: impl Into<String>, name: impl Into<String>, message: Option<u64>) -> Self {
+    pub fn new(
+        source: impl Into<String>,
+        name: impl Into<String>,
+        message: Option<(Surface, u64)>,
+    ) -> Self {
         Self {
             source: source.into(),
             name: name.into(),
@@ -307,8 +311,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(id) = source.message.filter(|id| self.message(*id).is_some()) {
-            self.open_message_menu_with_image(id, Some(source), position, window, cx);
+        if source.message.is_some_and(|(surface, id)| {
+            self.try_open_message_menu_with_image(id, surface, &source, position, window, cx)
+        }) {
             return;
         }
         let key = source.source.clone();

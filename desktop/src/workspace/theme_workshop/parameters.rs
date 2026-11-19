@@ -1,0 +1,205 @@
+use super::*;
+
+pub(super) const COLOR_COUNT: usize = COLOR_KEYS.len() + 15;
+
+impl Section {
+    pub(super) fn color_range(self) -> std::ops::Range<usize> {
+        let base = COLOR_KEYS.len();
+        match self {
+            Self::Palette => 0..base,
+            Self::Menus => base..base + 4,
+            Self::Popovers => base + 4..base + 8,
+            Self::Controls => base + 8..COLOR_COUNT,
+            Self::Layout | Self::Geometry => 0..0,
+        }
+    }
+}
+
+impl Metric {
+    pub(super) fn range(self) -> (f32, f32) {
+        match self {
+            Self::Radius | Self::Control(ControlMetric::Radius) => (0., 24.),
+            Self::LargeRadius | Self::Presence | Self::Popup(_, PopupMetric::Radius) => (0., 32.),
+            Self::Font => (12., 22.),
+            Self::Width(panel) => (panel.min_width(), panel.max_width()),
+            Self::Popup(_, PopupMetric::Row) => (24., 48.),
+            Self::Popup(_, PopupMetric::Padding | PopupMetric::Offset) => (0., 16.),
+            Self::Popup(_, PopupMetric::Enter | PopupMetric::Exit) => (0., 300.),
+            Self::Control(ControlMetric::Height) => (28., 44.),
+            Self::Control(ControlMetric::Row) => (32., 52.),
+            Self::Control(ControlMetric::Padding) => (0., 20.),
+        }
+    }
+
+    pub(super) fn raw(self, document: &Document) -> Option<f32> {
+        Some(match self {
+            Self::Radius => document.geometry.radius.into(),
+            Self::LargeRadius => document.geometry.large_radius.into(),
+            Self::Presence => document.geometry.presence_radius.into(),
+            Self::Font => document.geometry.font_size.into(),
+            Self::Width(panel) => document.layout.widths.get(panel),
+            Self::Popup(menu, metric) => {
+                let style = if menu { &document.components.menu } else { &document.components.popover };
+                match metric {
+                    PopupMetric::Radius => return style.radius.map(f32::from),
+                    PopupMetric::Row => style.row_height.into(),
+                    PopupMetric::Padding => style.padding.into(),
+                    PopupMetric::Enter => style.enter_ms.into(),
+                    PopupMetric::Exit => style.exit_ms.into(),
+                    PopupMetric::Offset => style.offset.into(),
+                }
+            }
+            Self::Control(metric) => {
+                let style = &document.components.controls;
+                match metric {
+                    ControlMetric::Radius => return style.radius.map(f32::from),
+                    ControlMetric::Height => style.height.into(),
+                    ControlMetric::Row => style.row_height.into(),
+                    ControlMetric::Padding => style.padding.into(),
+                }
+            }
+        })
+    }
+
+    pub(super) fn value(self, document: &Document) -> f32 {
+        self.raw(document).unwrap_or_else(|| document.geometry.radius.into())
+    }
+
+    pub(super) fn set(self, document: &mut Document, value: Option<f32>) {
+        let number = value.unwrap_or_default();
+        match self {
+            Self::Radius => document.geometry.radius = number as u8,
+            Self::LargeRadius => document.geometry.large_radius = number as u8,
+            Self::Presence => document.geometry.presence_radius = number as u8,
+            Self::Font => document.geometry.font_size = number as u8,
+            Self::Width(panel) => document.layout.widths.set(panel, number),
+            Self::Popup(menu, metric) => {
+                let style = if menu { &mut document.components.menu } else { &mut document.components.popover };
+                match metric {
+                    PopupMetric::Radius => style.radius = value.map(|radius| radius as u8),
+                    PopupMetric::Row => style.row_height = number as u8,
+                    PopupMetric::Padding => style.padding = number as u8,
+                    PopupMetric::Enter => style.enter_ms = number as u16,
+                    PopupMetric::Exit => style.exit_ms = number as u16,
+                    PopupMetric::Offset => style.offset = number as u8,
+                }
+            }
+            Self::Control(metric) => {
+                let style = &mut document.components.controls;
+                match metric {
+                    ControlMetric::Radius => style.radius = value.map(|radius| radius as u8),
+                    ControlMetric::Height => style.height = number as u8,
+                    ControlMetric::Row => style.row_height = number as u8,
+                    ControlMetric::Padding => style.padding = number as u8,
+                }
+            }
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        tr(match self {
+            Self::Radius => "themes.corner_radius",
+            Self::LargeRadius => "themes.large_corner_radius",
+            Self::Presence => "themes.status_indicator_radius",
+            Self::Font => "themes.font_size",
+            Self::Width(panel) => return panel_label(panel),
+            Self::Popup(_, metric) => match metric {
+                PopupMetric::Radius => "themes.radius",
+                PopupMetric::Row => "themes.row_height_2",
+                PopupMetric::Padding => "themes.padding",
+                PopupMetric::Enter => "themes.enter_ms",
+                PopupMetric::Exit => "themes.exit_ms",
+                PopupMetric::Offset => "themes.animation_offset",
+            },
+            Self::Control(metric) => match metric {
+                ControlMetric::Radius => "themes.radius",
+                ControlMetric::Height => "themes.button_and_field_height",
+                ControlMetric::Row => "themes.row_height",
+                ControlMetric::Padding => "themes.button_padding",
+            },
+        })
+    }
+}
+
+pub(super) fn color_value(document: &Document, dark: bool, index: usize) -> &str {
+    if let Some((key, _)) = COLOR_KEYS.get(index) {
+        return document.palette(dark).get(key);
+    }
+    let component = index - COLOR_KEYS.len();
+    if component < 8 {
+        let style = if component < 4 { &document.components.menu } else { &document.components.popover };
+        let palette = if dark { &style.dark } else { &style.light };
+        palette.values()[component % 4].as_deref().unwrap_or_default()
+    } else {
+        let style = &document.components.controls;
+        let palette = if dark { &style.dark } else { &style.light };
+        palette.values()[component - 8].as_deref().unwrap_or_default()
+    }
+}
+
+pub(super) fn set_color(document: &mut Document, dark: bool, index: usize, value: String) {
+    if let Some((key, _)) = COLOR_KEYS.get(index) {
+        document.palette_mut(dark).set(key, value);
+        return;
+    }
+    let value = (!value.is_empty()).then_some(value);
+    let component = index - COLOR_KEYS.len();
+    if component < 8 {
+        let style = if component < 4 { &mut document.components.menu } else { &mut document.components.popover };
+        let palette = if dark { &mut style.dark } else { &mut style.light };
+        palette.set(component % 4, value);
+    } else {
+        let style = &mut document.components.controls;
+        let palette = if dark { &mut style.dark } else { &mut style.light };
+        palette.set(component - 8, value);
+    }
+}
+
+pub(super) fn valid_color(value: &str, index: usize) -> bool {
+    (index >= COLOR_KEYS.len() && value.is_empty()) || themes::parse_hex(value).is_some()
+}
+
+pub(super) fn preview_document(mut draft: Document, fallback: &Document) -> Document {
+    if draft.name.is_empty() || draft.name.chars().count() > 64 || draft.name.chars().any(char::is_control) {
+        draft.name.clone_from(&fallback.name);
+    }
+    for dark in [false, true] {
+        for index in 0..COLOR_COUNT {
+            if !valid_color(color_value(&draft, dark, index), index) {
+                set_color(&mut draft, dark, index, color_value(fallback, dark, index).to_owned());
+            }
+        }
+    }
+    draft
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_colors_do_not_block_other_preview_changes() {
+        let original = themes::paper();
+        let mut draft = original.clone();
+        draft.palette_mut(false).set("background", "#12".into());
+        draft.palette_mut(false).set("text", "#334455".into());
+        draft.geometry.radius = 9;
+        let preview = preview_document(draft, &original);
+        assert_eq!(preview.light.get("background"), original.light.get("background"));
+        assert_eq!(preview.light.get("text"), "#334455");
+        assert_eq!(preview.geometry.radius, 9);
+        assert!(preview.validate().is_ok());
+    }
+
+    #[test]
+    fn resetting_an_inherited_radius_preserves_inheritance() {
+        let original = themes::paper();
+        let mut draft = original.clone();
+        let metric = Metric::Popup(true, PopupMetric::Radius);
+        metric.set(&mut draft, Some(12.));
+        metric.set(&mut draft, metric.raw(&original));
+        draft.geometry.radius = 9;
+        assert_eq!(metric.raw(&draft), None);
+        assert_eq!(metric.value(&draft), 9.);
+    }
+}

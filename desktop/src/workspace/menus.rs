@@ -17,6 +17,7 @@ pub(super) enum MenuKind {
     Server,
     ChannelList(String),
     DirectMessage(String),
+    VoiceDevices,
 }
 
 pub(super) struct ContextMenu {
@@ -153,7 +154,13 @@ impl Workspace {
                     progress,
                 ),
             )
-            .with_priority(if self.image_viewer.is_some() { 6 } else { 1 })
+            .with_priority(if self.image_viewer.is_some() {
+                6
+            } else if menu.kind == MenuKind::VoiceDevices {
+                3
+            } else {
+                1
+            })
             .into_any_element(),
         )
     }

@@ -738,13 +738,13 @@ impl Workspace {
             .gap_4()
             .child(super::modals::settings_page_intro(
                 tr("servers.server_profile"),
-                tr("settings.server_overview_description"),
+                None,
                 cx,
             ))
             .child(
                 super::modals::settings_card(
                     tr("servers.general_information"),
-                    tr("servers.the_name_everyone_sees_when_they_join_this_server"),
+                    None,
                     cx,
                 )
                 .child(
@@ -756,7 +756,7 @@ impl Workspace {
             .child(
                 super::modals::settings_card(
                     tr("common.appearance"),
-                    tr("settings.server_appearance_hint"),
+                    None,
                     cx,
                 )
                 .child(

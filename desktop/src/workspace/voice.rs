@@ -1,6 +1,6 @@
 //! Native LiveKit voice. Connection state and media are kept off the GPUI UI thread.
 //! A generation number discards late events from a room that has already been left.
-use std::{collections::BTreeMap, time::{Duration, Instant}};
+use std::{collections::BTreeMap, sync::Arc, time::{Duration, Instant}};
 
 use gpui::{div, px, prelude::*, Context, IntoElement, Window};
 use gpui_component::button::ButtonVariants;
@@ -8,12 +8,18 @@ use gpui_component::{Disableable, Theme};
 use livekit::prelude::*;
 use livekit::options::TrackPublishOptions;
 use postline_core::Channel;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 
 use crate::{server_icons::{action_icon, VOICE, MIC, MIC_OFF, HEADPHONES, HEADPHONES_OFF, CHAT, CALL_END}, ui::controls::Button};
 use crate::appearance::layout::VOICE_DOCK_SECTION_HEIGHT;
 use crate::locale::tr;
 use super::Workspace;
+
+mod settings;
+use settings::{
+    AudioDevices, AudioPreferences, AudioRoutes, DeviceChange, MicProcessing, RouteUpdate,
+    VoiceSettings,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Phase {
@@ -31,19 +37,24 @@ pub(super) struct Person {
 }
 
 #[derive(Debug)]
-pub(super) enum Command {
+enum Command {
     Leave,
     Microphone(bool),
     Deafened(bool),
+    RefreshDevices,
+    ChangeDevice(DeviceChange),
+    ChangeProcessing(MicProcessing),
 }
 
 #[derive(Debug)]
 enum Event {
-    Connected(Vec<Person>),
+    Connected { people: Vec<Person>, devices: AudioDevices, routes: AudioRoutes, warnings: [Option<String>; 2] },
     People(Vec<Person>),
     Speakers(Vec<String>),
-    Microphone(bool),
     Deafened(bool),
+    Devices(AudioDevices),
+    DeviceChanged(DeviceChange, Result<RouteUpdate, String>),
+    ProcessingChanged(Result<MicProcessing, String>),
     Failed(String),
     Unavailable,
     Disconnected,
@@ -67,6 +78,8 @@ pub(super) struct Voice {
     pub unavailable_channel_id: Option<String>,
     generation: u64,
     commands: Option<mpsc::UnboundedSender<Command>>,
+    settings: VoiceSettings,
+    audio_session: Arc<Mutex<()>>,
 }
 
 impl Default for Voice {
@@ -77,7 +90,7 @@ impl Default for Voice {
             channel_name: None,
             channel: None,
             people: Vec::new(),
-            microphone_muted: true, // Avoid broadcasting unexpectedly on join.
+            microphone_muted: true,
             deafened: false,
             connected_at: None,
             rosters: BTreeMap::new(),
@@ -87,11 +100,17 @@ impl Default for Voice {
             unavailable_channel_id: None,
             generation: 0,
             commands: None,
+            settings: VoiceSettings::default(),
+            audio_session: Arc::default(),
         }
     }
 }
 
 impl Voice {
+    pub(super) fn new() -> Self {
+        Self { settings: VoiceSettings::load(), ..Self::default() }
+    }
+
     pub(super) fn clear_rosters(&mut self) {
         self.rosters.clear();
         self.roster_pending = false;
@@ -150,6 +169,12 @@ impl Voice {
         self.people.clear();
         self.microphone_muted = true;
         self.deafened = false;
+        self.settings.refreshing = false;
+        self.settings.switching = false;
+        self.settings.applying_processing = false;
+        self.settings.routes = AudioRoutes::default();
+        self.settings.deferred_default = [false; 2];
+        self.settings.warnings = [None, None];
         self.connected_at = None;
         self.unavailable_channel_id = None;
     }
@@ -203,10 +228,27 @@ async fn until_leave(commands: &mut mpsc::UnboundedReceiver<Command>) {
     }
 }
 
+async fn publish_microphone(
+    participant: LocalParticipant,
+    processing: MicProcessing,
+) -> Result<(MicProcessing, LocalAudioTrack), livekit::RoomError> {
+    let microphone = LocalAudioTrack::create_device_audio_track("microphone", processing.into());
+    microphone.mute();
+    participant
+        .publish_track(
+            LocalTrack::Audio(microphone.clone()),
+            TrackPublishOptions { source: TrackSource::Microphone, ..Default::default() },
+        )
+        .await?;
+    Ok((processing, microphone))
+}
+
 async fn run_room(
     api: postline_core::Api,
     session: postline_core::Session,
     channel_id: String,
+    audio_preferences: AudioPreferences,
+    audio_session: Arc<Mutex<()>>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     events: mpsc::UnboundedSender<Event>,
 ) {
@@ -243,6 +285,21 @@ async fn run_room(
             return;
         }
     };
+    // PlatformAudio shares the process-wide audio device module. Let the
+    // previous call release it before selecting devices for another room.
+    let _audio_guard = tokio::select! {
+        guard = audio_session.lock() => guard,
+        _ = until_leave(&mut commands) => return,
+    };
+    let audio = match PlatformAudio::new() {
+        Ok(audio) => audio,
+        Err(error) => {
+            let _ = events.send(Event::Failed(crate::locale::tf!("voice.audio_device_error", error = error)));
+            return;
+        }
+    };
+    // Apply device routing before the room can subscribe to audio or publish a mic.
+    let (mut routes, warnings) = audio_preferences.apply(&audio);
     let address = ws_address(&join.url);
     let connect = tokio::select! {
         result = Room::connect(&address, &join.token, RoomOptions::default()) => result,
@@ -252,45 +309,75 @@ async fn run_room(
         Ok(connection) => connection,
         Err(error) => { let _ = events.send(Event::Failed(error.to_string())); return; }
     };
-
-    // PlatformAudio uses the operating system's microphone AND speaker devices.
-    // Native WebRTC playout handles remote subscribed audio automatically.
-    let audio = match PlatformAudio::new() {
-        Ok(audio) => audio,
-        Err(error) => {
-            let _ = events.send(Event::Failed(crate::locale::tf!("voice.audio_device_error", error = error)));
+    let initial_microphone = tokio::select! {
+        biased;
+        _ = until_leave(&mut commands) => None,
+        result = publish_microphone(room.local_participant(), audio_preferences.processing) => Some(result),
+    };
+    let mut microphone = match initial_microphone {
+        Some(Ok((_, microphone))) => microphone,
+        result => {
+            if let Some(Err(error)) = result {
+                let _ = events.send(Event::Failed(crate::locale::tf!("voice.microphone_error", error = error)));
+            }
             let _ = room.close().await;
             return;
         }
     };
-    let microphone = LocalAudioTrack::create_audio_track("microphone", audio.rtc_source());
-    microphone.mute();
-    if let Err(error) = room.local_participant()
-        .publish_track(
-            LocalTrack::Audio(microphone.clone()),
-            TrackPublishOptions { source: TrackSource::Microphone, ..Default::default() },
-        ).await
-    {
-        let _ = events.send(Event::Failed(crate::locale::tf!("voice.microphone_error", error = error)));
-        let _ = room.close().await;
-        return;
+    if !audio_preferences.microphone_muted {
+        microphone.unmute();
     }
 
-    let _ = events.send(Event::Connected(list_people(&room)));
+    let _ = events.send(Event::Connected {
+        people: list_people(&room),
+        devices: AudioDevices::list(&audio),
+        routes: routes.clone(),
+        warnings,
+    });
     let mut deafened = false;
+    let mut replacement = None;
     loop {
         tokio::select! {
+            biased;
             command = commands.recv() => match command {
                 Some(Command::Leave) | None => break,
                 Some(Command::Microphone(muted)) => {
                     if muted { microphone.mute(); } else { microphone.unmute(); }
-                    let _ = events.send(Event::Microphone(muted));
                 }
                 Some(Command::Deafened(value)) => {
                     deafened = value;
                     set_remote_subscriptions(&room, !deafened);
                     let _ = events.send(Event::Deafened(deafened));
                 }
+                Some(Command::RefreshDevices) => {
+                    let _ = events.send(Event::Devices(AudioDevices::list(&audio)));
+                }
+                Some(Command::ChangeDevice(change)) => {
+                    let result = change.apply(&audio, &mut routes);
+                    let _ = events.send(Event::DeviceChanged(change, result));
+                }
+                Some(Command::ChangeProcessing(processing)) => {
+                    replacement = Some(Box::pin(publish_microphone(room.local_participant(), processing)));
+                }
+            },
+            result = async { replacement.as_mut().expect("replacement pending").await }, if replacement.is_some() => {
+                replacement = None;
+                let result = match result {
+                    Ok((processing, next)) => {
+                        let muted = microphone.is_muted();
+                        microphone.mute();
+                        if let Err(error) = room.local_participant().unpublish_track(&microphone.sid()).await {
+                            eprintln!("Postline voice: failed to remove the previous muted microphone: {error}");
+                        }
+                        if !muted {
+                            next.unmute();
+                        }
+                        microphone = next;
+                        Ok(processing)
+                    }
+                    Err(error) => Err(crate::locale::tf!("voice.audio_processing_failed", error = error)),
+                };
+                let _ = events.send(Event::ProcessingChanged(result));
             },
             event = room_events.recv() => match event {
                 Some(RoomEvent::ActiveSpeakersChanged { speakers }) => {
@@ -311,6 +398,7 @@ async fn run_room(
             },
         }
     }
+    drop(replacement);
     microphone.mute();
     let _ = room.close().await;
     drop(audio);
@@ -405,12 +493,15 @@ impl Workspace {
         .detach();
     }
 
-    pub(super) fn join_voice_channel(&mut self, channel: Channel, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn join_voice_channel(&mut self, mut channel: Channel, window: &mut Window, cx: &mut Context<Self>) {
         if !channel.is_voice() || self.session.is_none() || self.server.is_none() {
             return;
         }
         if self.voice.channel_id.as_deref() == Some(channel.id.as_str()) {
             return;
+        }
+        if channel.server_id.is_none() {
+            channel.server_id = self.server.as_ref().map(|server| server.id.clone());
         }
         self.voice.leave(self.session.as_ref().map(|session| session.user.id.as_str()));
         self.voice.phase = Phase::Connecting;
@@ -425,6 +516,8 @@ impl Workspace {
             self.api.clone(),
             self.session.clone().expect("voice requires a session"),
             channel.id,
+            self.voice.settings.preferences.clone(),
+            self.voice.audio_session.clone(),
             command_rx,
             event_tx,
         ));
@@ -442,25 +535,29 @@ impl Workspace {
                     }
                     let own_id = view.session.as_ref().map(|session| session.user.id.as_str());
                     match event {
-                        Event::Connected(people) => {
+                        Event::Connected { people, devices, routes, warnings } => {
                             view.voice.phase = Phase::Connected;
                             view.voice.people = people;
+                            view.voice.microphone_muted = view.voice.settings.preferences.microphone_muted;
                             view.voice.connected_at = Some(Instant::now());
+                            view.voice.settings.devices = devices;
+                            view.voice.settings.routes = routes;
+                            view.voice.settings.warnings = warnings;
+                        }
+                        Event::Devices(devices) => {
+                            view.voice.settings.devices = devices;
+                            view.voice.settings.refreshing = false;
+                        }
+                        Event::DeviceChanged(change, result) => {
+                            view.finish_device_switch(change, result, cx);
+                        }
+                        Event::ProcessingChanged(result) => {
+                            view.finish_processing_change(result, cx);
                         }
                         Event::People(people) => view.voice.update_people(people),
                         Event::Speakers(speakers) => {
                             let own_id = view.session.as_ref().map(|session| session.user.id.as_str());
                             view.voice.update_speakers(&speakers, own_id);
-                        }
-                        Event::Microphone(value) => {
-                            view.voice.microphone_muted = value;
-                            if value {
-                                if let Some(own_id) = view.session.as_ref().map(|s| s.user.id.as_str()) {
-                                    if let Some(person) = view.voice.people.iter_mut().find(|p| p.id == own_id) {
-                                        person.speaking = false;
-                                    }
-                                }
-                            }
                         }
                         Event::Deafened(value) => view.voice.deafened = value,
                         Event::Unavailable => {
@@ -520,11 +617,21 @@ impl Workspace {
 
     pub(super) fn toggle_voice_microphone(&mut self, cx: &mut Context<Self>) {
         if self.voice.phase != Phase::Connected { return; }
-        if let Some(commands) = &self.voice.commands {
-            let _ = commands.send(Command::Microphone(!self.voice.microphone_muted));
+        let muted = !self.voice.microphone_muted;
+        if !self.voice.commands.as_ref().is_some_and(|commands| {
+            commands.send(Command::Microphone(muted)).is_ok()
+        }) {
+            return;
         }
-        // Await confirmation from native SDK before changing the button state.
-        cx.notify();
+        self.voice.microphone_muted = muted;
+        if muted {
+            if let Some(own_id) = self.session.as_ref().map(|session| session.user.id.as_str()) {
+                if let Some(person) = self.voice.people.iter_mut().find(|person| person.id == own_id) {
+                    person.speaking = false;
+                }
+            }
+        }
+        self.remember_voice_microphone(muted, cx);
     }
 
     pub(super) fn toggle_voice_deafen(&mut self, cx: &mut Context<Self>) {
@@ -710,6 +817,10 @@ impl Workspace {
                 .pb_1()
                 .children(people.iter().map(|person| {
                     let id = person.id.clone();
+                    let target = super::profiles::ProfileTarget::new(
+                        id.clone(),
+                        self.server.as_ref().map(|server| server.id.as_str()),
+                    );
                     let name = self.authors.get(&person.id).unwrap_or(&person.name);
                     let source = self.author_avatar_source(&person.id, None);
                     Button::new(gpui::SharedString::from(format!(
@@ -758,7 +869,7 @@ impl Workspace {
                     )
                     .on_click(cx.listener(move |view, event, window, cx| {
                         view.show_voice_person_profile(
-                            id.clone(),
+                            target.clone(),
                             super::controls::menu_position(event).y,
                             window,
                             cx,
@@ -770,7 +881,7 @@ impl Workspace {
 
     fn show_voice_person_profile(
         &mut self,
-        user: String,
+        target: super::profiles::ProfileTarget,
         y: gpui::Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -795,7 +906,7 @@ impl Workspace {
         };
         let max_width = px((width - edge - 8.).max(0.));
         self.show_mini_profile_anchored(
-            user,
+            target,
             gpui::point(px(x), y),
             corner,
             Some(max_width),
@@ -808,6 +919,46 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn platform_microphone_tracks_can_be_replaced_while_both_are_muted() {
+        use livekit::rtc_engine::lk_runtime::LkRuntime;
+        use livekit::webrtc::audio_source::AudioSourceOptions;
+
+        for _ in 0..3 {
+            let runtime = LkRuntime::instance();
+            let current = LocalAudioTrack::create_device_audio_track(
+                "microphone",
+                MicProcessing::default().into(),
+            );
+            let next = LocalAudioTrack::create_device_audio_track(
+                "microphone",
+                AudioSourceOptions::default(),
+            );
+
+            current.mute();
+            next.mute();
+            assert!(!current.is_enabled());
+            assert!(!next.is_enabled());
+            assert_ne!(current.rtc_track().id(), next.rtc_track().id());
+            drop(current);
+            assert!(!next.is_enabled());
+            next.unmute();
+            assert!(next.is_enabled());
+
+            let abandoned = LocalAudioTrack::create_device_audio_track(
+                "microphone",
+                MicProcessing::default().into(),
+            );
+            abandoned.mute();
+            drop(abandoned);
+            assert!(next.is_enabled());
+
+            drop(next);
+            drop(runtime);
+        }
+    }
+
     #[test]
     fn urls_are_websockets() {
         assert_eq!(ws_address("https://postline.example/rtc"), "wss://postline.example/rtc");
@@ -883,7 +1034,7 @@ mod tests {
             Person { id: "own".into(), name: "Own".into(), speaking: false },
             Person { id: "remote".into(), name: "Remote".into(), speaking: false },
         ];
-        // The local microphone is muted by default; only the remote may light up.
+        // This synthetic roster has no connected microphone yet.
         voice.update_speakers(&["own".into(), "remote".into()], Some("own"));
         assert!(!voice.people[0].speaking);
         assert!(voice.people[1].speaking);

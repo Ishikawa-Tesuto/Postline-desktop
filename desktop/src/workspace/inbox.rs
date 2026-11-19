@@ -257,40 +257,32 @@ impl Workspace {
         cx.notify();
     }
     pub(super) fn apply_inbox_read(&mut self, channel: &str, id: u64, cx: &mut Context<Self>) {
+        self.read_state.confirm(channel, id);
         self.inbox.read_through(channel, id);
-        self.home.mark_dm_read(channel, id);
-        for entry in &mut self.channels {
-            if entry.id == channel {
-                let previous = entry.last_read_message_id.as_deref()
-                    .and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
-                if id > previous {
-                    entry.last_read_message_id = Some(id.to_string());
-                    // Exact totals are fetched asynchronously from the server.
-                    if self.timeline.items().last().is_some_and(|message|
-                        self.channel.as_ref().is_some_and(|active| active.id == channel)
-                        && message.id <= id)
-                    { entry.unread_count = 0; }
+        let remaining = self.locally_remaining_unread(channel, id);
+        self.home.mark_dm_read(channel, id, remaining);
+        let update = |entry: &mut postline_core::Channel| {
+            if entry.id == channel && id > super::read_state::parse_read_id(entry.last_read_message_id.as_deref()) {
+                entry.last_read_message_id = Some(id.to_string());
+                if let Some(remaining) = remaining {
+                    entry.unread_count = remaining;
                 }
             }
+        };
+        if let Some(active) = &mut self.channel {
+            update(active);
         }
-        if let Some(active) = self.channel.as_mut().filter(|c| c.id == channel) {
-            let previous = active
-                .last_read_message_id
-                .as_deref()
-                .and_then(|id| id.parse::<u64>().ok())
-                .unwrap_or(0);
-            active.last_read_message_id = Some(previous.max(id).to_string());
-            if self
-                .timeline
-                .items()
-                .last()
-                .is_some_and(|message| message.id <= id)
-            {
-                active.unread_count = 0;
+        for entry in &mut self.channels {
+            update(entry);
+        }
+        for snapshot in self.server_cache.entries.values_mut() {
+            for entry in &mut snapshot.channels {
+                update(entry);
             }
         }
         cx.notify();
     }
+
     pub(super) fn refresh_inbox_badges(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             return;
@@ -781,7 +773,7 @@ impl Workspace {
     fn inbox_message(&self, item: &InboxItem, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let message = &item.hit.message;
-        let hit = item.hit.clone();
+        let target = super::message_jump::MessageTarget::from_hit(&item.hit);
         let id = message.id;
         let date = super::chat::message_time(message)
             .map(|date| crate::locale::date(&date, crate::locale::DateStyle::MessageDateTime))
@@ -846,10 +838,12 @@ impl Workspace {
                         )
                         .size(px(28.))
                         .min_w(px(28.))
+                        .disabled(target.is_none())
                         .on_click(cx.listener(
                             move |view, _, window, cx| {
-                                view.dismiss_inbox_now(window, cx);
-                                view.open_search_result(hit.clone(), window, cx);
+                                if let Some(target) = target.clone() {
+                                    view.open_message_target(target, window, cx);
+                                }
                             },
                         )),
                     ),
@@ -880,7 +874,7 @@ impl Workspace {
                     card,
                     &format!("inbox-embed-{id}-{index}"),
                     cx.weak_entity(),
-                    Some(id),
+                    Some((super::media_player::Surface::Inbox, id)),
                 )
             }))
             .when(

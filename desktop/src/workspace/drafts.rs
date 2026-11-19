@@ -241,9 +241,6 @@ impl Workspace {
         let Some(channel_id) = self.channel.as_ref().map(|channel| channel.id.clone()) else {
             return;
         };
-        if self.editing.is_some() {
-            self.finish_edit(window, cx);
-        }
         self.set_reply_for(channel_id, Some(id), cx);
         self.draft.focus_handle(cx).focus(window);
     }
@@ -252,13 +249,6 @@ impl Workspace {
         self.drafts.entry(channel).or_default().reply_to = id;
         self.schedule_draft_save(cx);
         cx.notify();
-    }
-
-    pub(super) fn reply_target(&self) -> Option<u64> {
-        self.channel
-            .as_ref()
-            .and_then(|channel| self.drafts.get(&channel.id))
-            .and_then(|entry| entry.reply_to)
     }
 
     /// Coalesce rapid input events; file writes run on a Tokio blocking thread.

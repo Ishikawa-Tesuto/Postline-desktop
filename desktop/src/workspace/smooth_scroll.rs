@@ -58,7 +58,7 @@ pub(super) struct VerticalWheel {
 }
 
 impl VerticalWheel {
-    fn cancel(&mut self) {
+    pub(super) fn cancel(&mut self) {
         if self.spring.take().is_some() {
             self.epoch = self.epoch.wrapping_add(1);
         }

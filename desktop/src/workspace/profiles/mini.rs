@@ -16,7 +16,7 @@ pub(in crate::workspace) fn init(cx: &mut App) {
 }
 
 pub(in crate::workspace) struct MiniProfile {
-    user: String,
+    target: ProfileTarget,
     card: Entity<ProfileCard>,
     scope: ProfileScope,
     position: Point<Pixels>,
@@ -34,17 +34,17 @@ pub(in crate::workspace) struct MiniProfile {
 impl Workspace {
     pub(in crate::workspace) fn show_mini_profile(
         &mut self,
-        user: String,
+        target: ProfileTarget,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_mini_profile_anchored(user, position, gpui::Corner::TopLeft, None, window, cx);
+        self.show_mini_profile_anchored(target, position, gpui::Corner::TopLeft, None, window, cx);
     }
 
     pub(in crate::workspace) fn show_mini_profile_anchored(
         &mut self,
-        user: String,
+        target: ProfileTarget,
         position: Point<Pixels>,
         corner: gpui::Corner,
         max_width: Option<Pixels>,
@@ -60,18 +60,18 @@ impl Workspace {
         // A mouse-down outside the profile happens before the member row's
         // click event. When animations are off the card may already be gone,
         // so suppress reopening it from that same click.
-        if self.last_mini_outside_close.take().is_some_and(|(closed_user, when)| {
-            closed_user == user && when.elapsed() < std::time::Duration::from_millis(250)
+        if self.last_mini_outside_close.take().is_some_and(|(closed, when)| {
+            closed == target && when.elapsed() < std::time::Duration::from_millis(250)
         }) {
             return;
         }
         if self
             .mini_profile
             .as_ref()
-            .is_some_and(|mini| mini.user == user)
+            .is_some_and(|mini| mini.target == target)
         {
             // Mouse-down outside can begin the close animation before the
-            // click event reaches a member row. Never reopen the same user
+            // click event reaches a member row. Never reopen the same target
             // while their previous mini-profile is still closing.
             self.close_mini_profile(window, cx);
             return;
@@ -83,33 +83,9 @@ impl Workspace {
         self.dismiss_folder_popup_now(window, cx);
         self.presence_menu_open = false;
         self.search.quick_open = false;
-        let fallback = self.authors.get(&user).cloned().unwrap_or_else(|| {
-            if user == session.user.id {
-                session.user.label().to_owned()
-            } else {
-                user.clone()
-            }
-        });
-        let card = match self.profile_cards.get(&user) {
-            Some(card) => card.clone(),
-            None => {
-                if self.profile_cards.len() >= 64 {
-                    self.profile_cards.clear();
-                }
-                let card = cx.new(|_| ProfileCard::new(fallback));
-                self.profile_cards.insert(user.clone(), card.clone());
-                card
-            }
-        };
-        card.update(cx, |card, cx| {
-            card.name_override = None;
-            card.compact_user = Some(user.clone());
-            cx.notify();
-        });
-        let server = self
-            .server
-            .as_ref()
-            .map(|server| (server.id.clone(), server.name.clone()));
+        let card = self.profile_card_for(&target, true, cx);
+        let server = self.profile_server_context(&target);
+        let user = target.user.clone();
         let mut scope = ProfileScope::new(server.clone());
         scope.selected = server.is_some();
         scope.loading = scope.selected;
@@ -128,7 +104,7 @@ impl Workspace {
             },
         );
         self.mini_profile = Some(MiniProfile {
-            user: user.clone(),
+            target,
             card: card.clone(),
             scope,
             position,
@@ -242,11 +218,9 @@ impl Workspace {
         else {
             return;
         };
-        let user = mini.user.clone();
-        let server = mini.scope.server.clone();
-        let selected = mini.scope.selected;
+        let target = mini.target.clone();
         self.dismiss_mini_profile_now(window, cx);
-        self.show_profile_context(user, server, selected, window, cx);
+        self.show_profile(target, window, cx);
         if edit {
             self.open_profile_editor(window, cx);
         }
@@ -284,7 +258,7 @@ impl Workspace {
         let own = self
             .session
             .as_ref()
-            .is_some_and(|session| session.user.id == mini.user);
+            .is_some_and(|session| session.user.id == mini.target.user);
         let body = style
             .shell("mini-profile")
             .key_context(CONTEXT)
@@ -299,7 +273,7 @@ impl Workspace {
             .opacity(progress)
             .on_mouse_down_out(cx.listener(|view, _, window, cx| {
                 if let Some(mini) = view.mini_profile.as_ref() {
-                    view.last_mini_outside_close = Some((mini.user.clone(), std::time::Instant::now()));
+                    view.last_mini_outside_close = Some((mini.target.clone(), std::time::Instant::now()));
                 }
                 view.close_mini_profile(window, cx);
             }))

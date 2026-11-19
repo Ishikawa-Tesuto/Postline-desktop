@@ -1,8 +1,11 @@
 name: Windows portable alpha
 
-# Manual builds to avoid consuming Windows CI minutes on every push.
+# Build on demand or for version tags. Branch pushes do not run Windows CI.
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - 'v[0-9]*'
 
 permissions:
   contents: read
@@ -35,6 +38,14 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+
+      - name: Validate release version
+        id: version
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { '' }
+          $version = ./tools/windows/Get-PostlineVersion.ps1 -Tag $tag
+          "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Verify native toolchain
         shell: pwsh
@@ -75,24 +86,38 @@ jobs:
         shell: pwsh
         run: python tools/check_i18n.py
 
-      - name: Check Windows workspace
-        shell: pwsh
-        run: cargo check --workspace --locked --target x86_64-pc-windows-msvc
-
       - name: Run core tests on Windows
         shell: pwsh
         run: cargo test --locked -p postline-core --target x86_64-pc-windows-msvc
 
-      - name: Build and package portable client
+      - name: Build Windows release
+        id: release_build
         shell: pwsh
-        run: ./tools/package-windows.ps1 -Version "0.1.0-alpha.${{ github.run_number }}"
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p postline-desktop --timings
+
+      - name: Package portable client
+        shell: pwsh
+        env:
+          POSTLINE_EXPECTED_VERSION: ${{ steps.version.outputs.version }}
+        run: ./tools/package-windows.ps1 -SkipBuild -Version $env:POSTLINE_EXPECTED_VERSION
 
       - name: Upload portable ZIP and SHA-256
         uses: actions/upload-artifact@v4
         with:
-          name: Postline-Windows-x64-${{ github.run_number }}
+          name: Postline-Windows-x64-${{ steps.version.outputs.version }}-${{ github.run_number }}
           path: |
-            dist/*.zip
-            dist/*.sha256
+            dist/Postline-${{ steps.version.outputs.version }}-windows-x64.zip
+            dist/Postline-${{ steps.version.outputs.version }}-windows-x64.zip.sha256
+          compression-level: 0
           if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Cargo timings
+        if: ${{ !cancelled() && steps.release_build.outcome != 'skipped' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: Postline-Windows-Cargo-Timings-${{ github.run_number }}
+          path: target/cargo-timings/cargo-timing.html
+          if-no-files-found: warn
           retention-days: 30

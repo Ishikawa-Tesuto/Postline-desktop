@@ -87,6 +87,10 @@ impl Button {
     pub fn label(self, label: impl Into<SharedString>) -> Self {
         self.child(label.into())
     }
+    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
+        self.inner = self.inner.tab_stop(tab_stop);
+        self
+    }
     pub fn tooltip(mut self, label: impl Into<SharedString>) -> Self {
         self.inner = self.inner.tooltip(label);
         self

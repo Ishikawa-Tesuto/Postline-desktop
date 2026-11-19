@@ -255,7 +255,7 @@ impl Workspace {
                     for image in removed {
                         cx.drop_image(image, None);
                     }
-                    for (index, message) in view.timeline.items().iter().enumerate() {
+                    for (index, message) in view.history.timeline.items().iter().enumerate() {
                         if view.author_avatar_source(
                             &message.author_id,
                             message.author_avatar_url.as_deref(),

@@ -113,12 +113,8 @@ impl Timeline {
     ) -> Vec<usize> {
         let mut page = Self::default();
         items.retain(|message| message.id < before);
-        page.replace(items);
-        for event in replay {
-            if event.id() < before {
-                page.apply(event);
-            }
-        }
+        let replay = replay.into_iter().filter(|event| event.id() < before).collect();
+        page.replace_and_replay(items, replay);
         page.items
             .into_iter()
             .filter_map(|message| match self.apply(Delta::Create(message)) {
@@ -169,6 +165,19 @@ mod tests {
             edited_at: None,
             reply_to_id: None,
         }
+    }
+
+    #[test]
+    fn older_page_keeps_the_newer_edit_when_replaying_gateway_updates() {
+        let mut timeline = Timeline::default();
+        timeline.replace(vec![message(5, "current")]);
+        let mut page_message = message(3, "newest edit");
+        page_message.edited_at = Some(20);
+        let mut old_event = message(3, "older edit");
+        old_event.edited_at = Some(10);
+        let indices = timeline.prepend(vec![page_message], 5, vec![Delta::Update(old_event)]);
+        assert_eq!(indices, vec![0]);
+        assert_eq!(timeline.items()[0].content, "newest edit");
     }
 
     #[test]

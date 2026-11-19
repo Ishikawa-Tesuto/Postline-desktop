@@ -942,6 +942,8 @@ impl Workspace {
         self.persist_navigation();
         self.flush_drafts();
         self.account_revision += 1;
+        self.message_edits.clear();
+        self.read_state = Default::default();
         self.account_remove_confirm = None;
         self.account_remove_pending = None;
         self.account_remove_error = None;
@@ -970,7 +972,7 @@ impl Workspace {
         self.search.next = None;
         self.search.applied = None;
         self.search.error = None;
-        self.search_jump_target = None;
+        self.pending_message_jump = None;
         for input in [
             &self.search.query,
             &self.search.author,
@@ -1106,7 +1108,7 @@ impl Workspace {
         let has_other_devices = others.clone().next().is_some();
         let current_card = super::modals::settings_card(
             tr("security.current_device"),
-            tr("settings.sessions_hint"),
+            None,
             cx,
         )
         .children(current.map(|session| self.session_row(session, true, cx)))
@@ -1114,7 +1116,7 @@ impl Workspace {
         .max_h(px(180.));
         let other_card = super::modals::settings_card(
             tr("security.other_devices"),
-            tr("settings.sessions_hint"),
+            None,
             cx,
         )
         .when(!has_other_devices, |card| {
