@@ -82,7 +82,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let source = media.source().to_owned();
-        if self.session.is_none() || !self.api.can_play_attachment(&source) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if !self.api.can_play_attachment(&source) {
             return;
         }
         self.dismiss_context_menu_now(window, cx);
@@ -105,7 +108,14 @@ impl Workspace {
             }
         });
         view.update(cx, |player, cx| {
-            player.start(self.api.clone(), self.runtime.clone(), format, window, cx);
+            player.start(
+                self.api.clone(),
+                session,
+                self.runtime.clone(),
+                format,
+                window,
+                cx,
+            );
         });
         self.media_player = Some(Opened {
             view,
@@ -517,6 +527,7 @@ impl Player {
     fn start(
         &mut self,
         api: postline_core::Api,
+        session: postline_core::Session,
         runtime: tokio::runtime::Handle,
         format: Format,
         window: &Window,
@@ -524,7 +535,7 @@ impl Player {
     ) {
         let source = self.source.clone();
         let download =
-            runtime.spawn(async move { api.download_playable_attachment(&source).await });
+            runtime.spawn(async move { api.download_playable_attachment(&session, &source).await });
         self.download = Some(download.abort_handle());
         let executor = cx.background_executor().clone();
         let interval = match self.kind {

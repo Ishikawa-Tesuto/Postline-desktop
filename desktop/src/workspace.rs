@@ -738,7 +738,6 @@ impl Workspace {
             self.restore_login(window, cx);
         }
         self.send_pending = false;
-        self.voice_chat.sending = false;
         self.voice_chat.dragging = None;
         cx.notify();
     }
@@ -1083,6 +1082,7 @@ impl Workspace {
             .expect("image cache lock")
             .cell(source.clone(), decode);
         let api = self.api.clone();
+        let session = self.session.clone();
         let slots = self.icon_slots.clone();
         self.runtime.spawn(async move {
             let (image, _) = cell
@@ -1093,9 +1093,9 @@ impl Workspace {
                             decode,
                             decode_icon as fn(Vec<u8>) -> Option<Arc<RenderImage>>,
                         ) {
-                            api.server_icon(&source).await
+                            api.server_icon(session.as_ref(), &source).await
                         } else {
-                            api.media_image(&source).await
+                            api.media_image(session.as_ref(), &source).await
                         }
                         .ok()?;
                         tokio::task::spawn_blocking(move || decode(bytes))
@@ -1664,7 +1664,7 @@ impl Workspace {
         self.history_replay = None;
         self.read_request_up_to = 0;
         if let Some(channel) = self.channel.as_ref() {
-            self.background.detach_channel(&channel.id);
+            self.background.detach_channel(&channel.id, crate::background::ChannelView::Main);
         }
         self.channel_revision += 1;
         self.channel = None;
@@ -1784,7 +1784,9 @@ impl Workspace {
         // Window attachment only: network worker and timeline cache survive X.
         let watched_id = id.clone();
         let server_id = self.server.as_ref().map(|server| server.id.clone());
-        let mut receiver = self.background.attach_channel(self.api.clone(), session, id, server_id);
+        let mut receiver = self.background.attach_channel(
+            self.api.clone(), session, id, server_id, crate::background::ChannelView::Main,
+        );
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = receiver.recv().await {
                 let result = this.update_in(cx, |view, window, cx| {
@@ -2234,9 +2236,9 @@ impl Workspace {
         let Some(session) = self.session.clone() else {
             return;
         };
-        if !self.live || self.channel.as_ref().is_none_or(|ch| ch.id != channel_id) {
-            return;
-        }
+        let main_live = self.live && self.channel.as_ref().is_some_and(|ch| ch.id == channel_id);
+        let voice_live = self.voice_chat.live && self.voice_chat.channel_id.as_deref() == Some(channel_id);
+        if !main_live && !voice_live { return; }
         let Some(item) = self.outbox.get_mut(channel_id).and_then(|items| {
             items
                 .iter_mut()

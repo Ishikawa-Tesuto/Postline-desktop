@@ -54,28 +54,23 @@ impl Workspace {
             .is_some_and(|c| self.attachments.busy.contains(&c.id))
     }
     pub(super) fn current_attachment_pending(&self) -> bool {
-        self.current_attachment_busy()
-            || self.channel.as_ref().is_some_and(|c| {
-                self.attachments
-                    .pending
-                    .get(&c.id)
-                    .is_some_and(|p| !p.is_empty())
-            })
+        self.channel.as_ref().is_some_and(|channel| self.attachment_pending(&channel.id))
     }
-    fn attachment_count(&self) -> usize {
-        self.channel.as_ref().map_or(0, |c| {
-            self.drafts.get(&c.id).map_or(0, |d| d.media.len())
-                + self.attachments.pending.get(&c.id).map_or(0, Vec::len)
-        })
+
+    pub(super) fn attachment_pending(&self, channel: &str) -> bool {
+        self.attachments.busy.contains(channel)
+            || self.attachments.pending.get(channel).is_some_and(|pending| !pending.is_empty())
     }
-    pub(super) fn choose_attachment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(channel) = self.channel.as_ref().map(|c| c.id.clone()) else {
-            return;
-        };
+
+    fn attachment_count(&self, channel: &str) -> usize {
+        self.drafts.get(channel).map_or(0, |draft| draft.media.len())
+            + self.attachments.pending.get(channel).map_or(0, Vec::len)
+    }
+
+    fn choose_attachment(&mut self, channel: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.is_none()
-            || self.editing.is_some()
-            || self.current_attachment_busy()
-            || self.attachment_count() >= ATTACHMENT_COUNT_LIMIT
+            || self.attachments.busy.contains(&channel)
+            || self.attachment_count(&channel) >= ATTACHMENT_COUNT_LIMIT
         {
             return;
         }
@@ -99,9 +94,9 @@ impl Workspace {
                         view.stage_attachment_paths(channel, paths, cx)
                     }
                     Ok(_) => {}
-                    Err(e) => {
-                        view.notice = Some(crate::locale::tf!("attachments.failed", error = e))
-                    }
+                    Err(e) => view.attachment_notice(
+                        &channel, crate::locale::tf!("attachments.failed", error = e),
+                    ),
                 }
                 cx.notify();
             });
@@ -109,6 +104,14 @@ impl Workspace {
         .detach();
         cx.notify();
     }
+    fn attachment_notice(&mut self, channel: &str, text: String) {
+        if self.voice_chat.channel_id.as_deref() == Some(channel) {
+            self.voice_chat.error = Some(text);
+        } else {
+            self.notice = Some(text);
+        }
+    }
+
     fn stage_attachment_paths(
         &mut self,
         channel: String,
@@ -118,7 +121,7 @@ impl Workspace {
         let count = self.drafts.get(&channel).map_or(0, |d| d.media.len())
             + self.attachments.pending.get(&channel).map_or(0, Vec::len);
         if paths.len() > ATTACHMENT_COUNT_LIMIT.saturating_sub(count) {
-            self.notice = Some(tr("attachments.count_limit").into());
+            self.attachment_notice(&channel, tr("attachments.count_limit").into());
             cx.notify();
             return;
         }
@@ -344,14 +347,13 @@ impl Workspace {
     }
     pub(super) fn open_composer_menu(
         &mut self,
+        surface: super::media_player::Surface,
         position: gpui::Point<gpui::Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use crate::ui::menu::{Item, Menu};
-        let Some(channel) = self.channel.as_ref().map(|channel| channel.id.clone()) else {
-            return;
-        };
+        let Some(channel) = self.channel_id_on_surface(surface).map(str::to_owned) else { return; };
         let kind = super::menus::MenuKind::Composer(channel.clone());
         if self
             .context_menu
@@ -361,18 +363,21 @@ impl Workspace {
             self.close_context_menu(window, cx);
             return;
         }
-        if self.modal.is_some() || self.editing.is_some() {
+        let main = surface == super::media_player::Surface::History;
+        if self.modal.is_some() || (main && self.editing.is_some()) {
             return;
         }
         let account = self.account_revision;
         let revision = self.channel_revision;
         let weak = cx.weak_entity();
         let upload = weak.clone();
-        let disabled = self.current_attachment_busy()
-            || self.attachment_count() >= ATTACHMENT_COUNT_LIMIT
-            || self.send_pending;
-        let can_embed = self.can_create_embeds();
-        let embed_disabled = self.send_pending || !self.live;
+        let sending = main && self.send_pending;
+        let disabled = self.attachments.busy.contains(&channel)
+            || self.attachment_count(&channel) >= ATTACHMENT_COUNT_LIMIT
+            || sending;
+        let can_embed = self.can_create_embeds_on(surface);
+        let embed_disabled = sending || if main { !self.live } else { !self.voice_chat.live };
+        let upload_channel = channel.clone();
         let menu = Menu::build(window, cx, move |menu, _, _| {
             menu.item(
                 Item::new(tr("attachments.attach_file"))
@@ -380,13 +385,15 @@ impl Workspace {
                     .disabled(disabled)
                     .on_click(move |_, window, cx| {
                         let weak = upload.clone();
+                        let channel = upload_channel.clone();
                         window.defer(cx, move |window, cx| {
                             let _ = weak.update(cx, |view, cx| {
                                 if view.account_revision == account
-                                    && view.channel_revision == revision
+                                    && (!main || view.channel_revision == revision)
+                                    && view.channel_id_on_surface(surface) == Some(channel.as_str())
                                 {
                                     view.dismiss_context_menu_now(window, cx);
-                                    view.choose_attachment(window, cx);
+                                    view.choose_attachment(channel, window, cx);
                                 }
                             });
                         });
@@ -399,13 +406,15 @@ impl Workspace {
                         .disabled(embed_disabled)
                         .on_click(move |_, window, cx| {
                             let weak = weak.clone();
+                            let channel = channel.clone();
                             window.defer(cx, move |window, cx| {
                                 let _ = weak.update(cx, |view, cx| {
                                     if view.account_revision == account
-                                        && view.channel_revision == revision
+                                        && (!main || view.channel_revision == revision)
+                                        && view.channel_id_on_surface(surface) == Some(channel.as_str())
                                     {
                                         view.dismiss_context_menu_now(window, cx);
-                                        view.open_embed_editor(None, window, cx);
+                                        view.open_embed_editor_on(surface, None, window, cx);
                                     }
                                 });
                             });
@@ -430,12 +439,8 @@ impl Workspace {
             .blurred_previews
             .retain(|source, _| retained.contains(source));
     }
-    pub(super) fn attachment_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let channel = self
-            .channel
-            .as_ref()
-            .map(|c| c.id.clone())
-            .unwrap_or_default();
+    pub(super) fn attachment_strip(&self, channel: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let channel = channel.to_owned();
         let colors = Theme::global(cx).colors;
         let mut entries: Vec<(
             Key,
@@ -733,6 +738,7 @@ pub(super) fn media_card(
         }
     }
 
+    let browser_open = !workspace.api.is_local_attachment(&source);
     let (image_width, image_height) = attachment_image_size(media);
     let reveal_view = view.clone();
     let reveal_file_view = view.clone();
@@ -869,22 +875,24 @@ pub(super) fn media_card(
                                 ),
                             )),
                     )
-                    .child(
-                        controls::icon_action(
-                            "open-attachment",
-                            tr("attachments.open"),
-                            crate::server_icons::JOIN,
+                    .when(browser_open, |row| {
+                        row.child(
+                            controls::icon_action(
+                                "open-attachment",
+                                tr("attachments.open"),
+                                crate::server_icons::JOIN,
+                            )
+                            .on_click(move |_, _, cx| {
+                                let url = open_view
+                                    .update(cx, |view, _| view.api.media_url(&source_for_open))
+                                    .ok()
+                                    .and_then(Result::ok);
+                                if let Some(url) = url {
+                                    cx.open_url(&url);
+                                }
+                            }),
                         )
-                        .on_click(move |_, _, cx| {
-                            let url = open_view
-                                .update(cx, |view, _| view.api.media_url(&source_for_open))
-                                .ok()
-                                .and_then(Result::ok);
-                            if let Some(url) = url {
-                                cx.open_url(&url);
-                            }
-                        }),
-                    )
+                    })
                     .child(
                         controls::icon_action(
                             "download-attachment",

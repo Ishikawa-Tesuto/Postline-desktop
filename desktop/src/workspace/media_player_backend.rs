@@ -136,6 +136,7 @@ impl Worker {
 
 pub(super) fn preview(
     api: postline_core::Api,
+    session: postline_core::Session,
     runtime: tokio::runtime::Handle,
     source: String,
     format: Format,
@@ -143,13 +144,14 @@ pub(super) fn preview(
     let mpv = Mpv::load().ok()?;
     let deadline = Instant::now() + PREVIEW_DEADLINE;
     let (head, length) = runtime
-        .block_on(api.playable_attachment_chunk(&source, 0, PREVIEW_CHUNK))
+        .block_on(api.playable_attachment_chunk(&session, &source, 0, PREVIEW_CHUNK))
         .ok()?;
     if !format.matches_header(&head) {
         return None;
     }
     let input = MediaInput::Preview(Arc::new(PreviewInput {
         api,
+        session,
         runtime,
         source,
         head,
@@ -187,6 +189,7 @@ impl MediaInput {
 
 struct PreviewInput {
     api: postline_core::Api,
+    session: postline_core::Session,
     runtime: tokio::runtime::Handle,
     source: String,
     head: Vec<u8>,
@@ -207,7 +210,7 @@ impl PreviewInput {
             tokio::time::timeout(
                 time,
                 self.api
-                    .playable_attachment_chunk(&self.source, offset, length),
+                    .playable_attachment_chunk(&self.session, &self.source, offset, length),
             )
             .await
         });

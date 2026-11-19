@@ -1,7 +1,7 @@
 //! Embed drafts stay local until the normal composer sends the message.
 mod color;
 mod image;
-use super::{controls::icon_action, modals::ModalContent, Workspace};
+use super::{controls::icon_action, media_player::Surface, modals::ModalContent, Workspace};
 use crate::ui::controls::Button;
 use crate::{locale::tr, server_icons};
 use gpui::prelude::*;
@@ -161,26 +161,29 @@ impl CardInputs {
 }
 impl Workspace {
     pub(super) fn can_create_embeds(&self) -> bool {
-        self.channel.as_ref().is_some_and(|c| {
-            self.server.is_none()
-                || c.can_create_embeds
-                || self.server.as_ref().zip(self.session.as_ref()).is_some_and(
-                    |(server, session)| {
-                        server.owner_id.as_deref() == Some(session.user.id.as_str())
-                    },
-                )
+        self.can_create_embeds_on(Surface::History)
+    }
+
+    pub(super) fn can_create_embeds_on(&self, surface: Surface) -> bool {
+        let Some(channel) = self.channel_id_on_surface(surface) else { return false; };
+        let server = self.server_id_on_surface(surface);
+        self.channel_config(channel, server).is_some_and(|channel| {
+            server.is_none() || channel.can_create_embeds
+                || self.is_server_owner(server)
         })
     }
-    pub(super) fn open_embed_editor(
+
+    pub(super) fn open_embed_editor_on(
         &mut self,
+        surface: Surface,
         message: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_create_embeds() || self.send_pending {
+        if !self.can_create_embeds_on(surface) || (surface == Surface::History && self.send_pending) {
             return;
         }
-        let Some(channel) = self.channel.as_ref().map(|c| c.id.clone()) else {
+        let Some(channel) = self.channel_id_on_surface(surface).map(str::to_owned) else {
             return;
         };
         let cards = match message {
@@ -216,7 +219,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_embed_editor(Some(id), window, cx);
+        self.open_embed_editor_on(Surface::History, Some(id), window, cx);
     }
     pub(super) fn embed_busy(&self) -> bool {
         self.embed_editor.as_ref().is_some_and(|e| e.pending)
@@ -287,11 +290,15 @@ impl Workspace {
         .detach();
         cx.notify();
     }
-    pub(super) fn embed_draft_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let cards = self
-            .channel
-            .as_ref()
-            .and_then(|c| self.embed_drafts.get(&c.id));
+    pub(super) fn embed_draft_strip(
+        &self,
+        surface: Surface,
+        channel: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let cards = self.embed_drafts.get(channel);
+        let channel = channel.to_owned();
+        let sending = surface == Surface::History && self.send_pending;
         div()
             .flex()
             .gap_2()
@@ -310,8 +317,10 @@ impl Workspace {
                     ))
                     .child(
                         icon_action("edit-embed-draft", tr("common.edit_2"), server_icons::EDIT)
-                            .disabled(self.send_pending)
-                            .on_click(cx.listener(|v, _, w, cx| v.open_embed_editor(None, w, cx))),
+                            .disabled(sending)
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.open_embed_editor_on(surface, None, w, cx);
+                            })),
                     )
                     .child(
                         icon_action(
@@ -319,12 +328,10 @@ impl Workspace {
                             tr("embeds.remove"),
                             server_icons::CLOSE,
                         )
-                        .disabled(self.send_pending)
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            if let Some(c) = &v.channel {
-                                v.embed_drafts.remove(&c.id);
-                                v.schedule_draft_save(cx);
-                            }
+                        .disabled(sending)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.embed_drafts.remove(&channel);
+                            v.schedule_draft_save(cx);
                             cx.notify();
                         })),
                     )

@@ -19,6 +19,7 @@ use crate::{is_unauthorized, Api, Delta, History, Session};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+#[derive(Clone)]
 pub enum GatewayEvent {
     Snapshot(History),
     Delta(Delta),

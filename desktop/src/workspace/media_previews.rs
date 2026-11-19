@@ -83,6 +83,9 @@ impl Workspace {
     }
 
     fn start_video_previews(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
         let cache = &mut self.attachments.video_previews;
         while cache.running.len() < PARALLEL_PREVIEWS {
             let Some(job) = cache.queued.pop_front() else {
@@ -93,11 +96,12 @@ impl Workspace {
             }
             let revision = self.account_revision;
             let api = self.api.clone();
+            let session = session.clone();
             let runtime = self.runtime.clone();
             let source = job.source.clone();
             cache.running.insert(source.clone());
             let task = self.runtime.spawn_blocking(move || {
-                media_player_backend::preview(api, runtime, job.source, job.format)
+                media_player_backend::preview(api, session, runtime, job.source, job.format)
             });
             cx.spawn(async move |view, cx| {
                 let poster = task.await.ok().flatten();

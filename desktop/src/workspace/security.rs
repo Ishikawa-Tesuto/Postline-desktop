@@ -947,7 +947,7 @@ impl Workspace {
         self.account_remove_error = None;
         // Voice-room text and its watcher are account-scoped too. A floating
         // chat must never remain visible after switching identities.
-        self.close_floating_voice_chat(cx);
+        self.reset_floating_voice_chat(cx);
         self.voice.leave(None);
         self.clear_video_previews(cx);
         self.attachments = Default::default();

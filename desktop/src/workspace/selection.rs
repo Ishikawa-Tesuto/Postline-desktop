@@ -118,6 +118,7 @@ impl Workspace {
 pub(super) fn message_text(
     view: &Entity<Workspace>,
     message: &Message,
+    selectable: bool,
     cx: &App,
 ) -> (impl IntoElement, TextLayout) {
     let colors = Theme::global(cx).colors;
@@ -125,6 +126,7 @@ pub(super) fn message_text(
         .read(cx)
         .selection
         .as_ref()
+        .filter(|_| selectable)
         .and_then(|selection| selection.range(message));
     let text = StyledText::new(message.content.clone()).with_highlights(range.map(|range| {
         (
@@ -142,31 +144,32 @@ pub(super) fn message_text(
     (
         div()
             .id(("select-message-text", id))
-            .cursor_text()
             .child(text)
-            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                let byte = hit_layout
-                    .index_for_position(event.position)
-                    .unwrap_or_else(|byte| byte);
-                let endpoint = Endpoint { id, byte };
-                let _ = view.update(cx, |view, cx| {
-                    let anchor = if event.modifiers.shift {
-                        view.selection
-                            .as_ref()
-                            .map_or(endpoint, |selection| selection.anchor)
-                    } else {
-                        endpoint
-                    };
-                    view.selection = Some(Selection {
-                        anchor,
-                        head: endpoint,
-                        dragging: true,
+            .when(selectable, |row| {
+                row.cursor_text().on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    let byte = hit_layout
+                        .index_for_position(event.position)
+                        .unwrap_or_else(|byte| byte);
+                    let endpoint = Endpoint { id, byte };
+                    let _ = view.update(cx, |view, cx| {
+                        let anchor = if event.modifiers.shift {
+                            view.selection
+                                .as_ref()
+                                .map_or(endpoint, |selection| selection.anchor)
+                        } else {
+                            endpoint
+                        };
+                        view.selection = Some(Selection {
+                            anchor,
+                            head: endpoint,
+                            dragging: true,
+                        });
+                        view.chat_focus.focus(window);
+                        cx.notify();
                     });
-                    view.chat_focus.focus(window);
-                    cx.notify();
-                });
-                window.prevent_default();
-                cx.stop_propagation();
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
             }),
         layout,
     )

@@ -201,6 +201,15 @@ impl Workspace {
         let Some(channel) = self.channel.as_ref() else {
             return;
         };
+        // A linked voice channel has its composer in the floating chat.
+        if self.is_linked_voice_chat(&channel.id)
+            || channel.server_id.as_ref().and_then(|id| self.server_cache.entries.get(id))
+                .is_some_and(|server| server.channels.iter().any(|voice| {
+                    voice.linked_text_channel_id.as_deref() == Some(channel.id.as_str())
+                }))
+        {
+            return;
+        }
         let value = self.draft.read(cx).value().to_string();
         let entry = self.drafts.entry(channel.id.clone()).or_default();
         if entry.text == value {
@@ -235,20 +244,14 @@ impl Workspace {
         if self.editing.is_some() {
             self.finish_edit(window, cx);
         }
-        self.drafts.entry(channel_id).or_default().reply_to = Some(id);
-        self.schedule_draft_save(cx);
+        self.set_reply_for(channel_id, Some(id), cx);
         self.draft.focus_handle(cx).focus(window);
-        cx.notify();
     }
 
-    pub(super) fn cancel_reply(&mut self, cx: &mut Context<Self>) {
-        if let Some(channel) = self.channel.as_ref() {
-            if let Some(entry) = self.drafts.get_mut(&channel.id) {
-                entry.reply_to = None;
-                self.schedule_draft_save(cx);
-                cx.notify();
-            }
-        }
+    pub(super) fn set_reply_for(&mut self, channel: String, id: Option<u64>, cx: &mut Context<Self>) {
+        self.drafts.entry(channel).or_default().reply_to = id;
+        self.schedule_draft_save(cx);
+        cx.notify();
     }
 
     pub(super) fn reply_target(&self) -> Option<u64> {

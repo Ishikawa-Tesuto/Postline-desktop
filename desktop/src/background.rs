@@ -108,15 +108,34 @@ impl BackgroundSnapshot {
     }
 }
 
-/// A channel stream belongs to the account, not a GPUI window. Only the
-/// optional UI subscriber is replaced when a native window is recreated.
+#[derive(Clone, Copy)]
+pub(crate) enum ChannelView {
+    Main,
+    VoiceChat,
+}
+
+/// The main chat and voice popout can display the same account stream.
 struct ChannelStream {
     session_id: String,
     server_id: Option<String>,
     generation: u64,
     worker: AbortHandle,
-    ui_updates: Option<mpsc::Sender<GatewayEvent>>,
+    ui_updates: [Option<mpsc::Sender<GatewayEvent>>; 2],
     cache: ChannelCache,
+}
+
+impl ChannelStream {
+    fn publish(&mut self, event: GatewayEvent) {
+        self.cache.record(&event);
+        for ui in self.ui_updates.iter().flatten() {
+            // The account cache owns this event even if a window stops reading.
+            let _ = ui.try_send(event.clone());
+        }
+    }
+
+    fn has_view(&self) -> bool {
+        self.ui_updates.iter().flatten().any(|ui| !ui.is_closed())
+    }
 }
 
 #[derive(Default)]
@@ -152,8 +171,15 @@ impl ChannelCache {
             }
             GatewayEvent::Retrying(reason) => self.status = ChannelStatus::Retrying(reason.clone()),
             GatewayEvent::Stopped(reason) => self.status = ChannelStatus::Stopped(reason.clone()),
-            GatewayEvent::ChannelUnavailable => self.status = ChannelStatus::Unavailable,
-            GatewayEvent::SessionEnded => self.status = ChannelStatus::SessionEnded,
+            GatewayEvent::ChannelUnavailable | GatewayEvent::SessionEnded => {
+                self.timeline.replace(Vec::new());
+                self.has_snapshot = false;
+                self.status = if matches!(event, GatewayEvent::ChannelUnavailable) {
+                    ChannelStatus::Unavailable
+                } else {
+                    ChannelStatus::SessionEnded
+                };
+            }
         }
         // This is a hot-channel cache, not an unbounded history database.
         if self.timeline.items().len() > MAX_CHANNEL_MESSAGES {
@@ -248,7 +274,12 @@ impl State {
                 (channel.server_id.as_deref() == Some(server_id)).then(|| id.clone())
             })
             .collect();
-        for id in ids { self.forget_channel(&id); }
+        for id in ids {
+            if let Some(channel) = self.channels.get_mut(&id) {
+                channel.publish(GatewayEvent::ChannelUnavailable);
+            }
+            self.forget_channel(&id);
+        }
     }
 
     /// Whether a notification should be delivered directly by the background
@@ -326,7 +357,7 @@ impl BackgroundGateway {
     fn detach_view_from(state: &mut State) {
         state.ui_updates = None;
         state.outgoing_ui = None;
-        for channel in state.channels.values_mut() { channel.ui_updates = None; }
+        for channel in state.channels.values_mut() { channel.ui_updates = [None, None]; }
     }
 
     /// Retain the old session and its Gateway when switching identities.
@@ -469,7 +500,7 @@ impl BackgroundGateway {
         state.ui_updates = None;
         state.outgoing_ui = None;
         for channel in state.channels.values_mut() {
-            channel.ui_updates = None;
+            channel.ui_updates = [None, None];
         }
     }
 
@@ -482,6 +513,7 @@ impl BackgroundGateway {
         session: Session,
         channel_id: String,
         server_id: Option<String>,
+        surface: ChannelView,
     ) -> mpsc::Receiver<GatewayEvent> {
         let (tx, rx) = mpsc::channel(256);
         let current = self.current_state();
@@ -498,12 +530,14 @@ impl BackgroundGateway {
             state.touch_channel(&channel_id);
             let channel = state.channels.get_mut(&channel_id).unwrap();
             channel.cache.replay_to(&tx);
-            channel.ui_updates = Some(tx);
+            channel.ui_updates[surface as usize] = Some(tx);
             return rx;
         }
         state.forget_channel(&channel_id);
         while state.channels.len() >= MAX_LIVE_CHANNELS {
-            let Some(oldest) = state.recent_channels.front().cloned() else { break; };
+            let Some(oldest) = state.recent_channels.iter().find(|id| {
+                state.channels.get(*id).is_some_and(|channel| !channel.has_view())
+            }).cloned() else { break; };
             state.forget_channel(&oldest);
         }
         state.channel_generation = state.channel_generation.wrapping_add(1);
@@ -515,49 +549,39 @@ impl BackgroundGateway {
         let worker = self.runtime.spawn(async move {
             let stream = watch_channel(api, session, stream_id.clone(), network_tx);
             tokio::pin!(stream);
+            let publish = |event| {
+                let Some(arc) = weak_state.upgrade() else { return false; };
+                let mut state = arc.lock().unwrap();
+                let Some(channel) = state.channels.get_mut(&stream_id) else { return false; };
+                if channel.generation != generation { return false; }
+                channel.publish(event);
+                true
+            };
             loop {
                 tokio::select! {
                     // A terminal event may already be buffered when the
                     // watcher finishes. Drain it before ending this worker.
                     _ = &mut stream => {
                         while let Ok(event) = network_rx.try_recv() {
-                            let Some(arc) = weak_state.upgrade() else { break; };
-                            let ui = {
-                                let mut state = arc.lock().unwrap();
-                                let Some(channel) = state.channels.get_mut(&stream_id) else { break; };
-                                if channel.generation != generation { break; }
-                                channel.cache.record(&event);
-                                channel.ui_updates.clone()
-                            };
-                            if let Some(ui) = ui { let _ = ui.try_send(event); }
+                            if !publish(event) { break; }
                         }
                         break;
                     }
                     event = network_rx.recv() => {
                         let Some(event) = event else { break; };
-                        let Some(arc) = weak_state.upgrade() else { break; };
-                        let ui = {
-                            let mut state = arc.lock().unwrap();
-                            let Some(channel) = state.channels.get_mut(&stream_id) else { break; };
-                            if channel.generation != generation { break; }
-                            channel.cache.record(&event);
-                            channel.ui_updates.clone()
-                        };
-                        if let Some(ui) = ui {
-                            // The independent cache already owns this event.
-                            // A slow view never blocks the network worker.
-                            let _ = ui.try_send(event);
-                        }
+                        if !publish(event) { break; }
                     }
                 }
             }
         });
+        let mut ui_updates = [None, None];
+        ui_updates[surface as usize] = Some(tx);
         state.channels.insert(channel_id.clone(), ChannelStream {
             session_id,
             server_id,
             generation,
             worker: worker.abort_handle(),
-            ui_updates: Some(tx),
+            ui_updates,
             cache: ChannelCache::default(),
         });
         state.touch_channel(&channel_id);
@@ -566,11 +590,11 @@ impl BackgroundGateway {
 
     /// UI navigation detaches only the receiver; the socket continues in the
     /// bounded background pool for recent channels.
-    pub(crate) fn detach_channel(&self, channel_id: &str) {
+    pub(crate) fn detach_channel(&self, channel_id: &str, surface: ChannelView) {
         let current = self.current_state();
         let mut state = current.lock().unwrap();
         if let Some(channel) = state.channels.get_mut(channel_id) {
-            channel.ui_updates = None;
+            channel.ui_updates[surface as usize] = None;
         }
     }
 
@@ -988,6 +1012,41 @@ mod tests {
     }
 
     #[test]
+    fn voice_popout_shares_live_history_with_main_and_replays_edits_on_reopen() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (main_tx, mut main_rx) = mpsc::channel(8);
+        let (voice_tx, mut voice_rx) = mpsc::channel(8);
+        let mut stream = ChannelStream {
+            session_id: "session".into(),
+            server_id: Some("server".into()),
+            generation: 1,
+            worker: runtime.spawn(std::future::pending::<()>()).abort_handle(),
+            ui_updates: [Some(main_tx), Some(voice_tx)],
+            cache: ChannelCache::default(),
+        };
+        stream.publish(GatewayEvent::Snapshot(History { items: vec![message(1, "before")] }));
+        assert!(matches!(main_rx.try_recv(), Ok(GatewayEvent::Snapshot(_))));
+        assert!(matches!(voice_rx.try_recv(), Ok(GatewayEvent::Snapshot(_))));
+
+        stream.ui_updates[ChannelView::VoiceChat as usize] = None;
+        stream.publish(GatewayEvent::Delta(Delta::Update(message(1, "edited while closed"))));
+        assert!(matches!(main_rx.try_recv(), Ok(GatewayEvent::Delta(Delta::Update(_)))));
+        assert!(voice_rx.try_recv().is_err());
+
+        let (reopened_tx, mut reopened_rx) = mpsc::channel(8);
+        stream.cache.replay_to(&reopened_tx);
+        let GatewayEvent::Snapshot(history) = reopened_rx.try_recv().unwrap() else {
+            panic!("reopened chat must receive its cached history");
+        };
+        assert_eq!(history.items[0].content, "edited while closed");
+
+        stream.publish(GatewayEvent::ChannelUnavailable);
+        stream.cache.replay_to(&reopened_tx);
+        assert!(matches!(reopened_rx.try_recv(), Ok(GatewayEvent::ChannelUnavailable)));
+        assert!(reopened_rx.try_recv().is_err());
+    }
+
+    #[test]
     fn windowless_channel_cache_is_bounded() {
         let mut state = ChannelCache::default();
         state.record(&GatewayEvent::Snapshot(History { items: vec![] }));
@@ -1028,7 +1087,7 @@ mod tests {
                 server_id: server_id.map(str::to_owned),
                 generation: 1,
                 worker: worker.abort_handle(),
-                ui_updates: None,
+                ui_updates: [None, None],
                 cache: ChannelCache::default(),
             });
             state.touch_channel(id);

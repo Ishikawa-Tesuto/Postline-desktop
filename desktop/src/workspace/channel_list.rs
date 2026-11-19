@@ -75,6 +75,8 @@ impl Workspace {
         let rules_channel = channel.is_rules();
         let participant_channel = channel.id.clone();
         let edit = channel.clone();
+        let has_voice_chat = voice_channel && channel.linked_text_channel_id.as_deref()
+            .is_some_and(|id| self.channels.iter().any(|chat| chat.id == id));
         let chat_room = channel.clone();
         let menu_channel = channel.clone();
         let drag = item.clone();
@@ -172,13 +174,20 @@ impl Workspace {
                         }
                     })),
             )
-            .when(voice_channel, |row| {
+            .when(has_voice_chat, |row| {
                 row.child(
-                    icon_button("voice-row-open-chat", tr("voice.chat_popout"), CHAT)
-                        .size(px(24.0))
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.toggle_floating_voice_chat(chat_room.clone(), window, cx);
-                        })),
+                    div()
+                        .id("voice-row-chat")
+                        .flex_shrink_0()
+                        .invisible()
+                        .group_hover(group.clone(), |button| button.visible())
+                        .child(
+                            icon_button("voice-row-open-chat", tr("voice.chat_popout"), CHAT)
+                                .size(px(24.0))
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.toggle_floating_voice_chat(chat_room.clone(), window, cx);
+                                })),
+                        ),
                 )
             })
             .when(settings || manage, |row| {

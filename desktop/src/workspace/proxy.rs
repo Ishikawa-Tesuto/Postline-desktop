@@ -135,6 +135,7 @@ impl Workspace {
             if let Some(channel) = self.channel.clone() {
                 self.select_channel(channel, window, cx);
             }
+            self.resume_floating_voice_chat(window, cx);
         }
         if self.modal.as_ref().is_some_and(|modal| matches!(&modal.content, ModalContent::Proxy)) {
             self.close_modal(window, cx);

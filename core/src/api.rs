@@ -333,6 +333,8 @@ impl DirectMessage {
             icon: None,
             topic: None,
             can_create_embeds: true,
+            can_manage_messages: None,
+            server_id: None,
             kind: "text".into(),
             room: None,
             linked_text_channel_id: None,
@@ -465,6 +467,9 @@ pub struct Channel {
     pub is_private: bool,
     #[serde(default)]
     pub can_create_embeds: bool,
+    #[serde(default)]
+    pub can_manage_messages: Option<bool>,
+    pub server_id: Option<String>,
     #[serde(default)]
     pub last_read_message_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_unread_count")]
@@ -599,7 +604,7 @@ pub struct ChannelOverwrite {
     pub deny: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct History {
     pub items: Vec<Message>,
 }
@@ -1569,29 +1574,34 @@ impl Api {
         Ok(url.to_owned())
     }
 
-    pub async fn server_icon(&self, source: &str) -> Result<Vec<u8>> {
-        // Animated server banners use the normal 15 MB attachment upload route.
-        self.fetch_image(source, 16 * 1024 * 1024).await
+    pub async fn server_icon(&self, session: Option<&Session>, source: &str) -> Result<Vec<u8>> {
+        // Public artwork keeps its 15 MB upload limit.
+        self.fetch_image(session, source, 16 * 1024 * 1024).await
     }
-    pub async fn media_image(&self, source: &str) -> Result<Vec<u8>> {
-        self.fetch_image(source, crate::ATTACHMENT_LIMIT as usize)
+    pub async fn media_image(&self, session: Option<&Session>, source: &str) -> Result<Vec<u8>> {
+        self.fetch_image(session, source, crate::ATTACHMENT_LIMIT as usize)
             .await
     }
     pub fn can_play_attachment(&self, source: &str) -> bool {
         self.attachment_playback_url(source).is_some()
     }
 
-    pub async fn download_playable_attachment(&self, source: &str) -> Result<Vec<u8>> {
+    pub async fn download_playable_attachment(
+        &self,
+        session: &Session,
+        source: &str,
+    ) -> Result<Vec<u8>> {
         let url = self
             .attachment_playback_url(source)
             .context(tr("media_player.download_failed"))?;
-        self.fetch_media_bytes(url, crate::ATTACHMENT_LIMIT as usize)
+        self.fetch_media_bytes(Some(session), url, crate::ATTACHMENT_LIMIT as usize)
             .await
     }
 
     /// Fetch a bounded portion of a same-origin attachment for a video preview.
     pub async fn playable_attachment_chunk(
         &self,
+        session: &Session,
         source: &str,
         offset: usize,
         count: usize,
@@ -1605,8 +1615,8 @@ impl Api {
             .context(invalid())?;
         let url = self.attachment_playback_url(source).context(invalid())?;
         let mut reply = self
-            .client
-            .get(url)
+            .media_request(Some(session), url)
+            .await?
             .header(RANGE, format!("bytes={offset}-{last}"))
             .header(ACCEPT_ENCODING, "identity")
             .timeout(Duration::from_secs(3))
@@ -1630,18 +1640,41 @@ impl Api {
         Ok((bytes, total))
     }
 
+    pub fn is_local_attachment(&self, source: &str) -> bool {
+        self.base
+            .join(source.trim())
+            .is_ok_and(|url| self.is_attachment_url(&url))
+    }
+
+    fn is_attachment_url(&self, url: &Url) -> bool {
+        url.origin() == self.base.origin() && url.path().starts_with("/uploads/media/")
+    }
+
+    async fn media_request(&self, session: Option<&Session>, url: Url) -> Result<RequestBuilder> {
+        let attachment = self.is_attachment_url(&url);
+        let request = self.client.get(url);
+        match session.filter(|_| attachment) {
+            Some(session) => Ok(request.bearer_auth(self.access_token(session).await?)),
+            None => Ok(request),
+        }
+    }
+
     fn attachment_playback_url(&self, source: &str) -> Option<Url> {
         let url = self.base.join(source).ok()?;
-        (url.origin() == self.base.origin()
+        (self.is_attachment_url(&url)
             && url.username().is_empty()
             && url.password().is_none()
-            && url.path().starts_with("/uploads/media/")
             && url.query().is_none()
             && url.fragment().is_none())
         .then_some(url)
     }
 
-    async fn fetch_image(&self, source: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    async fn fetch_image(
+        &self,
+        session: Option<&Session>,
+        source: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
         let url = self.base.join(source.trim())?;
         ensure!(
             (url.scheme() == "https" || url.origin() == self.base.origin())
@@ -1650,11 +1683,16 @@ impl Api {
             tr("errors.api.unsupported_image_url")
         );
 
-        self.fetch_media_bytes(url, max_bytes).await
+        self.fetch_media_bytes(session, url, max_bytes).await
     }
 
-    async fn fetch_media_bytes(&self, url: Url, max_bytes: usize) -> Result<Vec<u8>> {
-        let mut reply = self.client.get(url).send().await?.error_for_status()?;
+    async fn fetch_media_bytes(
+        &self,
+        session: Option<&Session>,
+        url: Url,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let mut reply = self.media_request(session, url).await?.send().await?.error_for_status()?;
         ensure!(
             reply.status().is_success(),
             tr("errors.api.invalid_image_url")
@@ -2412,6 +2450,35 @@ mod attachment_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn media_session_is_only_sent_to_local_attachments() {
+        let api = Api::new(Config {
+            api: Url::parse("https://postline.example/").unwrap(),
+            gateway: Url::parse("wss://postline.example/gateway").unwrap(),
+            proxy: ProxySettings::default(),
+        }).unwrap();
+        let session = Session {
+            user: User { id: "user".into(), username: "fixture".into(), global_name: None, avatar_url: None },
+            details: SessionDetails { id: "1".into(), user_agent: None, ip: None, created_at: 0, last_used_at: 0, expires_at: 0 },
+            refresh_token: Arc::from("fixture-refresh"),
+            access: Arc::new(Mutex::new(AccessToken {
+                value: "fixture-access".into(),
+                renew_at: Instant::now() + Duration::from_secs(300),
+            })),
+        };
+        for (source, expected) in [
+            ("/uploads/media/2026/11/file.bin", Some("Bearer fixture-access")),
+            ("/uploads/avatars/user/avatar.webp", None),
+            ("https://cdn.example/uploads/media/2026/11/file.bin", None),
+            ("https://postline.example:444/uploads/media/2026/11/file.bin", None),
+        ] {
+            let request = api.media_request(Some(&session), api.base.join(source).unwrap())
+                .await.unwrap().build().unwrap();
+            assert_eq!(request.headers().get(reqwest::header::AUTHORIZATION)
+                .map(|value| value.to_str().unwrap()), expected, "{source}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn uploaded_file_and_batch_retries_keep_identical_media_and_nonce() {
         use std::{
             io::{Read, Write},
@@ -2555,15 +2622,18 @@ mod voice_channel_shape_tests {
         let room: Channel = serde_json::from_value(serde_json::json!({
             "id": "c_voice", "name": "Lobby", "type": "voice",
             "room": "s-lobby", "linkedTextChannelId": "c_voice-chat",
-            "position": 10
+            "serverId": "s", "position": 10
         })).unwrap();
         assert!(room.is_voice());
+        assert_eq!(room.server_id.as_deref(), Some("s"));
+        assert_eq!(room.can_manage_messages, None);
         assert_eq!(room.linked_text_channel_id.as_deref(), Some("c_voice-chat"));
         let linked: Channel = serde_json::from_value(serde_json::json!({
             "id": "c_voice-chat", "name": "Lobby-chat", "type": "text",
-            "position": 11
+            "canManageMessages": true, "position": 11
         })).unwrap();
         assert!(!linked.is_voice());
+        assert_eq!(linked.can_manage_messages, Some(true));
         assert_eq!(linked.linked_text_channel_id, None);
     }
 }

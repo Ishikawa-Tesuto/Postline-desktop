@@ -47,6 +47,7 @@ struct Loaded {
 pub(super) struct Viewer {
     source: Source,
     api: postline_core::Api,
+    session: Option<postline_core::Session>,
     runtime: tokio::runtime::Handle,
     focus: FocusHandle,
     loaded: Option<Arc<Loaded>>,
@@ -94,11 +95,12 @@ fn decode(bytes: Vec<u8>) -> anyhow::Result<Loaded> {
 }
 async fn load(
     api: postline_core::Api,
+    session: Option<postline_core::Session>,
     runtime: tokio::runtime::Handle,
     source: String,
 ) -> anyhow::Result<Arc<Loaded>> {
     let bytes = runtime
-        .spawn(async move { api.media_image(&source).await })
+        .spawn(async move { api.media_image(session.as_ref(), &source).await })
         .await??;
     Ok(Arc::new(
         runtime.spawn_blocking(move || decode(bytes)).await??,
@@ -251,10 +253,12 @@ impl Workspace {
         }
         let restore = window.focused(cx);
         let api = self.api.clone();
+        let session = self.session.clone();
         let runtime = self.runtime.clone();
         let view = cx.new(|cx| Viewer {
             source,
             api,
+            session,
             runtime,
             focus: cx.focus_handle(),
             loaded: None,
@@ -324,10 +328,11 @@ impl Workspace {
         self.dismiss_context_menu_now(window, cx);
         let revision = self.account_revision;
         let api = self.api.clone();
+        let session = self.session.clone();
         let runtime = self.runtime.clone();
         cx.spawn(async move |view, cx| {
             let result = async {
-                let loaded = load(api, runtime.clone(), source.source).await?;
+                let loaded = load(api, session, runtime.clone(), source.source).await?;
                 Ok::<_, anyhow::Error>(runtime.spawn_blocking(move || copy_for_platform(&loaded)).await??)
             }
             .await;
@@ -360,6 +365,7 @@ impl Workspace {
         self.dismiss_context_menu_now(window, cx);
         let revision = self.account_revision;
         let api = self.api.clone();
+        let session = self.session.clone();
         let runtime = self.runtime.clone();
         let filename = safe_attachment_name(&name);
         let dialog = cx.prompt_for_new_path(&directory(), Some(&filename));
@@ -369,7 +375,7 @@ impl Workspace {
                     return Ok::<_, anyhow::Error>(());
                 };
                 let bytes = runtime
-                    .spawn(async move { api.media_image(&source).await })
+                    .spawn(async move { api.media_image(session.as_ref(), &source).await })
                     .await??;
                 runtime.spawn_blocking(move || save(&path, &bytes)).await??;
                 Ok::<_, anyhow::Error>(())
@@ -398,10 +404,11 @@ impl Workspace {
         self.dismiss_context_menu_now(window, cx);
         let revision = self.account_revision;
         let api = self.api.clone();
+        let session = self.session.clone();
         let runtime = self.runtime.clone();
         cx.spawn_in(window, async move |view, cx| {
             let result = async {
-                let loaded = load(api, runtime.clone(), source.source).await?;
+                let loaded = load(api, session, runtime.clone(), source.source).await?;
                 let name = file_name(&source.name, &loaded.format);
                 let dialog = view.update_in(cx, |view, _, cx| {
                     if view.account_revision != revision {
@@ -505,10 +512,11 @@ impl Viewer {
     }
     fn load(&mut self, cx: &mut Context<Self>) {
         let api = self.api.clone();
+        let session = self.session.clone();
         let runtime = self.runtime.clone();
         let source = self.source.source.clone();
         cx.spawn(async move |view, cx| {
-            let result = load(api, runtime, source).await;
+            let result = load(api, session, runtime, source).await;
             let _ = view.update(cx, |view, cx| {
                 match result {
                     Ok(image) => view.loaded = Some(image),
@@ -828,14 +836,16 @@ impl Render for Viewer {
                                     .disabled(!ready || self.saving)
                                     .on_click(cx.listener(|view, _, _, cx| view.save(cx))),
                             )
-                            .child(
-                                tool("viewer-original", tr("viewer.original"), icons::LINK)
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        if let Ok(url) = view.api.media_url(&view.source.source) {
-                                            cx.open_url(&url);
-                                        }
-                                    })),
-                            )
+                            .when(!self.api.is_local_attachment(&self.source.source), |bar| {
+                                bar.child(
+                                    tool("viewer-original", tr("viewer.original"), icons::LINK)
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            if let Ok(url) = view.api.media_url(&view.source.source) {
+                                                cx.open_url(&url);
+                                            }
+                                        })),
+                                )
+                            })
                             .child(
                                 tool("viewer-close", tr("common.close"), icons::CLOSE)
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
