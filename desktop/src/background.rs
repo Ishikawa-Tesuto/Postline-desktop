@@ -93,6 +93,7 @@ impl BackgroundSnapshot {
                     "members" => 4,
                     "permissions" => 1 | 2 | 4,
                     "servers" | "removed" => 8,
+                    "voice" => 16,
                     _ => 0,
                 };
                 *self.server_changes.entry(server_id.clone()).or_default() |= flag;

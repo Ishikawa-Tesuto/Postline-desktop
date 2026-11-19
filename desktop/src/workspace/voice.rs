@@ -60,6 +60,8 @@ pub(super) struct Voice {
     pub connected_at: Option<Instant>,
     rosters: BTreeMap<String, Vec<Person>>,
     roster_pending: bool,
+    roster_queued: bool,
+    departures: BTreeMap<u64, String>,
     // Only used to show a persistent informational banner in the voice room.
     // This is not an active voice connection and must not create a call overlay.
     pub unavailable_channel_id: Option<String>,
@@ -80,6 +82,8 @@ impl Default for Voice {
             connected_at: None,
             rosters: BTreeMap::new(),
             roster_pending: false,
+            roster_queued: false,
+            departures: BTreeMap::new(),
             unavailable_channel_id: None,
             generation: 0,
             commands: None,
@@ -91,6 +95,7 @@ impl Voice {
     pub(super) fn clear_rosters(&mut self) {
         self.rosters.clear();
         self.roster_pending = false;
+        self.roster_queued = false;
     }
 
     fn participants(&self, channel_id: &str) -> &[Person] {
@@ -119,7 +124,21 @@ impl Voice {
         }
     }
 
-    pub fn leave(&mut self) {
+    pub fn leave(&mut self, own_id: Option<&str>) {
+        if own_id.is_none() {
+            self.departures.clear();
+        } else if let (Phase::Connected, Some(channel), Some(own_id)) =
+            (self.phase, self.channel_id.as_ref(), own_id)
+        {
+            self.departures.insert(self.generation, channel.clone());
+            let mut others = std::mem::take(&mut self.people);
+            others.retain(|person| person.id != own_id);
+            for person in &mut others {
+                person.speaking = false;
+            }
+            self.rosters.insert(channel.clone(), others);
+            self.roster_queued |= self.roster_pending;
+        }
         self.generation = self.generation.wrapping_add(1);
         if let Some(commands) = self.commands.take() {
             let _ = commands.send(Command::Leave);
@@ -310,6 +329,14 @@ fn format_elapsed(duration: Duration) -> String {
 }
 
 impl Workspace {
+    pub(super) fn invalidate_voice_roster(&mut self, cx: &Context<Self>) {
+        if self.voice.roster_pending {
+            self.voice.roster_queued = true;
+        } else {
+            self.refresh_voice_roster(cx);
+        }
+    }
+
     pub(super) fn refresh_voice_roster(&mut self, cx: &Context<Self>) {
         let (Some(session), Some(server)) = (self.session.clone(), self.server.as_ref()) else {
             return;
@@ -332,6 +359,10 @@ impl Workspace {
                     return;
                 }
                 view.voice.roster_pending = false;
+                if std::mem::take(&mut view.voice.roster_queued) {
+                    view.refresh_voice_roster(cx);
+                    return;
+                }
                 let rosters = rosters
                     .into_iter()
                     .filter(|roster| {
@@ -340,9 +371,21 @@ impl Workspace {
                             .any(|channel| channel.is_voice() && channel.id == roster.channel_id)
                     })
                     .map(|roster| {
+                        let own_departure = view
+                            .voice
+                            .departures
+                            .values()
+                            .any(|id| *id == roster.channel_id);
+                        let own_id = view
+                            .session
+                            .as_ref()
+                            .map(|session| session.user.id.as_str());
                         let mut people: Vec<_> = roster
                             .participants
                             .into_iter()
+                            .filter(|person| {
+                                !own_departure || own_id != Some(person.identity.as_str())
+                            })
                             .map(|person| Person {
                                 id: person.identity,
                                 name: person.name,
@@ -369,7 +412,7 @@ impl Workspace {
         if self.voice.channel_id.as_deref() == Some(channel.id.as_str()) {
             return;
         }
-        self.voice.leave();
+        self.voice.leave(self.session.as_ref().map(|session| session.user.id.as_str()));
         self.voice.phase = Phase::Connecting;
         self.voice.channel_name = Some(channel.name.clone());
         self.voice.channel = Some(channel.clone());
@@ -385,13 +428,19 @@ impl Workspace {
             command_rx,
             event_tx,
         ));
-        cx.spawn_in(window, async move |view, cx| {
+        cx.spawn(async move |view, cx| {
             while let Some(event) = event_rx.recv().await {
                 let done = matches!(event, Event::Failed(_) | Event::Unavailable | Event::Disconnected);
-                let _ = view.update_in(cx, |view, _, cx| {
+                let _ = view.update(cx, |view, cx| {
                     if view.voice.generation != generation {
+                        if matches!(&event, Event::Disconnected)
+                            && view.voice.departures.remove(&generation).is_some()
+                        {
+                            view.invalidate_voice_roster(cx);
+                        }
                         return;
                     }
+                    let own_id = view.session.as_ref().map(|session| session.user.id.as_str());
                     match event {
                         Event::Connected(people) => {
                             view.voice.phase = Phase::Connected;
@@ -416,12 +465,12 @@ impl Workspace {
                         Event::Deafened(value) => view.voice.deafened = value,
                         Event::Unavailable => {
                             let channel_id = view.voice.channel_id.clone();
-                            view.voice.leave();
+                            view.voice.leave(own_id);
                             view.voice.unavailable_channel_id = channel_id;
                             view.notice = None;
                         }
                         Event::Failed(message) => {
-                            view.voice.leave();
+                            view.voice.leave(own_id);
                             let display = if message.contains("Cannot GET /rtc")
                                 || message.to_ascii_lowercase().contains("<!doctype html") {
                                 tr("voice.signaling_misroute").to_string()
@@ -430,7 +479,11 @@ impl Workspace {
                             };
                             view.notice = Some(crate::locale::tf!("voice.connect_error", error = display));
                         }
-                        Event::Disconnected => view.voice.leave(),
+                        Event::Disconnected => {
+                            view.voice.leave(own_id);
+                            view.voice.departures.remove(&generation);
+                            view.invalidate_voice_roster(cx);
+                        }
                     }
                     cx.notify();
                 });
@@ -461,7 +514,7 @@ impl Workspace {
     }
 
     pub(super) fn leave_voice(&mut self, cx: &mut Context<Self>) {
-        self.voice.leave();
+        self.voice.leave(self.session.as_ref().map(|session| session.user.id.as_str()));
         cx.notify();
     }
 
@@ -792,6 +845,38 @@ mod tests {
         assert!(voice.participants("two").is_empty());
     }
     #[test]
+    fn leaving_replaces_the_cached_room_with_the_remaining_live_people() {
+        let own = Person {
+            id: "own".into(),
+            name: "Own".into(),
+            speaking: true,
+        };
+        let remote = Person {
+            id: "remote".into(),
+            name: "Remote".into(),
+            speaking: true,
+        };
+        let mut voice = Voice::default();
+        voice.rosters.insert("room".into(), vec![own.clone()]);
+        voice.phase = Phase::Connected;
+        voice.channel_id = Some("room".into());
+        voice.people = vec![own, remote];
+        voice.roster_pending = true;
+        let generation = voice.generation;
+
+        voice.leave(Some("own"));
+
+        let people = voice.participants("room");
+        assert_eq!(people.len(), 1);
+        assert_eq!(people[0].id, "remote");
+        assert!(!people[0].speaking);
+        assert_eq!(
+            voice.departures.get(&generation).map(String::as_str),
+            Some("room")
+        );
+        assert!(voice.roster_queued);
+    }
+    #[test]
     fn speaking_state_tracks_the_complete_livekit_set() {
         let mut voice = Voice::default();
         voice.people = vec![
@@ -813,7 +898,7 @@ mod tests {
         assert!(!voice.people[1].speaking, "removed speakers must turn off");
         voice.update_speakers(&[], Some("own"));
         assert!(voice.people.iter().all(|person| !person.speaking));
-        voice.leave();
+        voice.leave(None);
         assert!(voice.people.is_empty());
     }
     #[test]
@@ -822,7 +907,7 @@ mod tests {
         voice.channel_id = Some("one".into());
         voice.phase = Phase::Connecting;
         voice.unavailable_channel_id = Some("one".into());
-        voice.leave();
+        voice.leave(None);
         assert_eq!(voice.phase, Phase::Disconnected);
         assert_eq!(voice.channel_id, None);
         assert!(voice.unavailable_channel_id.is_none());

@@ -861,6 +861,7 @@ impl Workspace {
             if flags & 1 != 0 { self.apply_server_change(&server_id, "server", window, cx); }
             if flags & 2 != 0 { self.apply_server_change(&server_id, "layout", window, cx); }
             if flags & 4 != 0 { self.apply_server_change(&server_id, "members", window, cx); }
+            if flags & 16 != 0 { self.apply_server_change(&server_id, "voice", window, cx); }
         }
         if snapshot.inbox_revision > 0 {
             self.inbox.dirty = true;
@@ -879,6 +880,7 @@ impl Workspace {
                             view.load_inbox(false, cx);
                             view.refresh_server_list(window, cx);
                             if view.server.is_some() {
+                                view.invalidate_voice_roster(cx);
                                 view.refresh_server_info(cx);
                                 view.reload_layout(None, window, cx);
                                 view.refresh_server_members(cx);
@@ -980,6 +982,7 @@ impl Workspace {
             "server" => self.refresh_server_info(cx),
             "layout" => self.reload_layout(None, window, cx),
             "members" => self.refresh_server_members(cx),
+            "voice" => self.invalidate_voice_roster(cx),
             "permissions" => {
                 self.refresh_server_info(cx);
                 self.reload_layout(None, window, cx);

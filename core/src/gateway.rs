@@ -365,7 +365,7 @@ async fn watch_presence_once(
                                 if let (Some(server_id), Some(scope)) =
                                     (message["d"]["serverId"].as_str(), message["d"]["scope"].as_str())
                                 {
-                                    if matches!(scope, "server" | "layout" | "members" | "permissions" | "servers" | "removed") {
+                                    if matches!(scope, "server" | "layout" | "members" | "permissions" | "servers" | "removed" | "voice") {
                                         if updates.send(PresenceEvent::ServerState {
                                             server_id: server_id.to_owned(), scope: scope.to_owned(),
                                         }).await.is_err() { return Ok(()); }
