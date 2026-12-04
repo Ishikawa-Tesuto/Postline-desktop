@@ -454,8 +454,9 @@ impl Workspace {
             .child(icon_button("title-forward", tr("window.forward"), crate::server_icons::FORWARD)
                 .size(px(30.)).p_0().disabled(!self.title_history.can_step(true))
                 .on_click(cx.listener(|view, _, window, cx| view.step_title_history(true, window, cx))));
+        let inbox = self.title_inbox_button(cx).into_any_element();
         crate::title_bar::bar(window, cx, Some(navigation.into_any_element()),
-            title.into_any_element(), Some(self.title_inbox_button(cx).into_any_element()))
+            title.into_any_element(), Some(inbox))
     }
 
     fn title_inbox_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
