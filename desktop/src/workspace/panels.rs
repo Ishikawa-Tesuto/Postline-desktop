@@ -11,6 +11,7 @@ const HANDLE_WIDTH: f32 = 7.0;
 pub(super) struct PanelLayout {
     pub(super) left: f32,
     pub(super) right: f32,
+    pub(super) center: f32,
     left_limit: f32,
     right_limit: f32,
     friends_limit: f32,
@@ -45,6 +46,7 @@ impl PanelLayout {
         Self {
             left,
             right,
+            center: available - left - right,
             left_limit,
             right_limit,
             friends_limit,

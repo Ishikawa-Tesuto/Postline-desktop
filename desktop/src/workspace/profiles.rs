@@ -475,6 +475,11 @@ impl Workspace {
                 .cell(url.clone(), decoder)
                 .set((Some(image.clone()), std::time::Instant::now()));
         }
+        if !avatar {
+            if let Some(id) = self.session.as_ref().map(|session| session.user.id.clone()) {
+                self.remember_voice_banner(&id, image.clone(), cx);
+            }
+        }
         if let Some(session) = &mut self.session {
             if avatar {
                 session.user.avatar_url = Some(url.clone());

@@ -66,6 +66,14 @@ AudioTrack::~AudioTrack() {
   }
 }
 
+void AudioTrack::set_volume(double volume) const {
+  rtc_runtime_->signaling_thread()->BlockingCall([&] {
+    if (auto* source = track()->GetSource(); source && source->remote()) {
+      source->SetVolume(volume);
+    }
+  });
+}
+
 void AudioTrack::add_sink(const std::shared_ptr<NativeAudioSink>& sink) const {
   webrtc::MutexLock lock(&mutex_);
   track()->AddSink(sink.get());

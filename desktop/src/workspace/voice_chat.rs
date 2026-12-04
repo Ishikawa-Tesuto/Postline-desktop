@@ -47,7 +47,6 @@ pub(super) struct VoiceChat {
     pub(super) history: ChatHistory,
     pub(super) history_focus: FocusHandle,
     pub(super) input: gpui::Entity<InputState>,
-    loading: bool,
     pub(super) live: bool,
     pub(super) error: Option<String>,
     generation: u64,
@@ -90,7 +89,6 @@ impl VoiceChat {
             history,
             history_focus: cx.focus_handle(),
             input,
-            loading: false,
             live: false,
             error: None,
             generation: 0,
@@ -147,7 +145,6 @@ impl VoiceChat {
         self.room = None;
         self.jump_after_snapshot = None;
         self.history.clear();
-        self.loading = false;
         self.live = false;
         self.error = None;
     }
@@ -206,7 +203,6 @@ impl Workspace {
                 .map(|server| server.id.clone())
         });
         self.voice_chat.room = Some(room);
-        self.voice_chat.loading = true;
         self.voice_chat.jump_after_snapshot = jump_after_snapshot;
         self.start_floating_voice_chat_watcher(id, window, cx);
         cx.notify();
@@ -255,7 +251,6 @@ impl Workspace {
                     self.voice_chat.remember_scroll();
                 }
                 let restored = self.voice_chat.replace_history(history);
-                self.voice_chat.loading = false;
                 self.voice_chat.live = true;
                 self.voice_chat.error = None;
                 if let Some(id) = jump {
@@ -275,7 +270,6 @@ impl Workspace {
                 self.voice_chat.history.apply_delta(delta);
             }
             GatewayEvent::Retrying(error) | GatewayEvent::Stopped(error) => {
-                self.voice_chat.loading = false;
                 self.voice_chat.live = false;
                 self.voice_chat.error = Some(error);
                 self.voice_chat.jump_after_snapshot = if done {
@@ -290,7 +284,6 @@ impl Workspace {
                 self.voice_chat.history.clear();
                 self.voice_chat.jump_after_snapshot = None;
                 self.voice_chat.error = Some(tr("channels.channel_is_no_longer_available").to_string());
-                self.voice_chat.loading = false;
                 self.voice_chat.live = false;
             }
             GatewayEvent::SessionEnded => {
@@ -487,6 +480,11 @@ impl Workspace {
             .overflow_hidden()
             .border_1().border_color(colors.border)
             .shadow_lg().occlude()
+            .when_some(self.voice_chat.channel_id.clone(), |panel, channel| {
+                panel.on_drop(cx.listener(move |view, paths: &gpui::ExternalPaths, _, cx| {
+                    view.drop_attachment_paths(Surface::VoiceChat, channel.clone(), paths, cx);
+                }))
+            })
             .child(div().id("voice-chat-grip").flex().items_center().justify_between()
                 .h(px(HEADER_HEIGHT)).flex_shrink_0().gap_2().px_3()
                 .border_b_1().border_color(colors.border)
@@ -501,8 +499,6 @@ impl Workspace {
                 .child(render::icon_button("close-floating-voice-chat", tr("common.close"), server_icons::CLOSE)
                     .on_click(cx.listener(|view, _, _, cx| view.close_floating_voice_chat(cx)))))
             .child(div().id("floating-voice-history").relative().flex_1().min_h(px(0.0)).flex().flex_col()
-                .when(self.voice_chat.loading || self.voice_chat.history.finding_unread, |list| list.child(div().p_4().text_sm().text_color(colors.muted_foreground)
-                    .child(tr("messages.loading_history"))))
                 .when(self.voice_chat.live && self.voice_chat.history.timeline.items().is_empty(), |list| list.child(div().p_4().text_sm()
                     .text_color(colors.muted_foreground).child(tr("messages.no_messages_yet"))))
                 .child(self.history_list(HistoryView::VoiceChat, cx))

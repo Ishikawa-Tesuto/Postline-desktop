@@ -58,6 +58,7 @@ pub(super) struct ChatHistory {
     pub(super) unread_divider: Option<u64>,
     pub(super) viewport_revision: u64,
     pub(super) selection: Option<Selection>,
+    pub(super) drag_scroll: super::history_drag::DragScroll,
     before: Option<u64>,
     /// Upper bound of a historic page, so live creates cannot bridge its gap
     /// to the latest messages. Edits and deletes within the page still apply.
@@ -76,6 +77,7 @@ impl ChatHistory {
             unread_divider: None,
             viewport_revision: 0,
             selection: None,
+            drag_scroll: Default::default(),
             before: None,
             through: None,
             next_request: 0,
@@ -88,6 +90,7 @@ impl ChatHistory {
         self.list.set_scroll_handler(move |_, _, cx| {
             let _ = workspace.update(cx, |workspace, cx| {
                 let history = workspace.history_mut(view);
+                history.drag_scroll.cancel();
                 if history.finding_unread {
                     // Keep a page already in flight, but let manual scrolling
                     // take precedence over automatic unread navigation.
@@ -124,10 +127,6 @@ impl ChatHistory {
 
     pub(super) fn has_older(&self) -> bool {
         self.before.is_some()
-    }
-
-    pub(super) fn loading_older(&self) -> bool {
-        self.pending.as_ref().is_some_and(|pending| matches!(pending.request, Request::Before(_)))
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -257,6 +256,7 @@ impl ChatHistory {
 
     fn replace(&mut self, timeline: Timeline, before: Option<u64>, through: Option<u64>) {
         self.viewport_revision = self.viewport_revision.wrapping_add(1);
+        self.drag_scroll.cancel();
         self.at_bottom = through.is_none();
         self.finding_unread = false;
         self.unread_divider = None;

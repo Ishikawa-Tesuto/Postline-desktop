@@ -10,12 +10,14 @@ mod controls;
 mod drafts;
 mod embeds;
 mod history;
+mod history_drag;
 mod home;
 mod image_viewer;
 mod media_player;
 mod media_player_backend;
 mod media_player_format;
 mod media_previews;
+mod media_cache;
 mod message_jump;
 mod inbox;
 mod localization;
@@ -1047,6 +1049,7 @@ impl Workspace {
         let api = self.api.clone();
         let session = self.session.clone();
         let slots = self.icon_slots.clone();
+        let media_cache = self.attachments.downloads.clone();
         self.runtime.spawn(async move {
             let (image, _) = cell
                 .get_or_init(|| async {
@@ -1058,7 +1061,16 @@ impl Workspace {
                         ) {
                             api.server_icon(session.as_ref(), &source).await
                         } else {
-                            api.media_image(session.as_ref(), &source).await
+                            let attachment_decoder = std::ptr::fn_addr_eq(
+                                decode, crate::server_icons::decode_attachment as fn(Vec<u8>) -> Option<Arc<RenderImage>>
+                            ) || std::ptr::fn_addr_eq(
+                                decode, crate::server_icons::decode_spoiler as fn(Vec<u8>) -> Option<Arc<RenderImage>>
+                            );
+                            if attachment_decoder {
+                                media_cache.download(&api, session.as_ref(), &source).await.map(|bytes| bytes.as_ref().clone())
+                            } else {
+                                api.media_image(session.as_ref(), &source).await
+                            }
                         }
                         .ok()?;
                         tokio::task::spawn_blocking(move || decode(bytes))

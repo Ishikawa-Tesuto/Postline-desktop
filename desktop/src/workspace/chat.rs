@@ -10,7 +10,7 @@ use gpui::{
     actions, canvas, div, list, point, px, size, Bounds, Animation, AnimationExt, AnyElement, AnyView, App, ClipboardItem,
     Context, Entity, Focusable, KeyBinding, MouseButton, Pixels, Point, Window,
 };
-use gpui_component::scroll::ScrollableElement;
+use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarShow};
 use gpui_component::{
     button::ButtonVariants,
     input::{Enter, Input, InputState},
@@ -28,12 +28,12 @@ use super::{
     selection::{self, CopyChatSelection},
     Workspace,
 };
-use crate::{appearance::AppearancePreferences, server_icons::{action_icon, HISTORY, MIC_OFF, HEADPHONES_OFF}};
+use crate::{appearance::AppearancePreferences, server_icons::HISTORY};
 
 const COMPOSER_CONTEXT: &str = "PostlineComposer";
 const GROUP_INTERVAL_MS: u64 = 5 * 60 * 1000;
 
-actions!(postline_chat, [SubmitChat, CancelEdit]);
+actions!(postline_chat, [SubmitChat, CancelEdit, PasteChatAttachment]);
 
 pub(crate) fn init(cx: &mut App) {
     selection::init(cx);
@@ -51,6 +51,8 @@ pub(crate) fn init(cx: &mut App) {
             Some("PostlineComposer > Input"),
         ),
         KeyBinding::new("escape", CancelEdit, Some("PostlineComposer > Input")),
+        KeyBinding::new("ctrl-v", PasteChatAttachment, Some("PostlineComposer > Input")),
+        KeyBinding::new("cmd-v", PasteChatAttachment, Some("PostlineComposer > Input")),
     ]);
 }
 
@@ -144,7 +146,7 @@ impl Workspace {
         cx.stop_propagation();
     }
 
-    pub(super) fn chat(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn chat(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let area = div()
             .flex()
@@ -243,7 +245,8 @@ impl Workspace {
                     })
                     .when(voice_room.is_none(), |tools| {
                         tools.children(self.older_history_button(HistoryView::Main, self.live, cx))
-                    }),
+                    })
+                    .when(voice_room.is_some(), |tools| tools.child(self.voice_fullscreen_button(window))),
             );
 
         // The linked text channel shares the normal chat pipeline, but its
@@ -252,10 +255,13 @@ impl Workspace {
         if let Some(room) = voice_room {
             return area.child(header)
                 .children(self.notice.iter().cloned().map(|text| notice(text, colors.danger)))
-                .child(self.voice_stage(room, cx));
+                .child(self.voice_stage(room, width, window, cx));
         }
 
-        area.child(header)
+        let drop_channel = channel.id.clone();
+        area.on_drop(cx.listener(move |view, paths: &gpui::ExternalPaths, _, cx| {
+            view.drop_attachment_paths(Surface::History, drop_channel.clone(), paths, cx);
+        })).child(header)
             .when(self.live && self.history.timeline.items().is_empty(), |area| {
                 area.child(
                     div()
@@ -289,80 +295,6 @@ impl Workspace {
             )
             .child(self.outgoing_panel(&channel.id, self.live, cx))
             .child(self.composer(Surface::History, &channel.id, cx))
-    }
-
-    /// Voice Stage is independent of the linked text channel's message list.
-    /// It uses existing user avatars and theme geometry. LiveKit currently
-    /// supplies identity and live speaking events for connected participants.
-    /// Other participants' mute comes from their microphone track publications.
-    fn voice_stage(&self, room: &Channel, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::global(cx);
-        let colors = theme.colors;
-        let active_room = self.voice.channel_id.as_deref() == Some(room.id.as_str());
-        let connected = active_room && self.voice.phase == super::voice::Phase::Connected;
-        let connecting = active_room && self.voice.phase == super::voice::Phase::Connecting;
-        let unavailable = self.voice.unavailable_channel_id.as_deref() == Some(room.id.as_str());
-        let people = if connected { self.voice.people.as_slice() } else { &[] };
-        let join_room = room.clone();
-
-        div().id("voice-stage").flex_1().min_h(px(0.0)).min_w(px(0.0))
-            .flex().flex_col()
-            .child(
-                div().id("voice-stage-grid").flex_1().min_h(px(0.0))
-                    .overflow_y_scrollbar().p_4()
-                    .child(
-                        div().w_full().flex().flex_wrap().justify_center().items_start().gap_3()
-                            .children(people.iter().map(|person| {
-                                let portrait = self.author_avatar_source(&person.id, None);
-                                let name = self.authors.get(&person.id).unwrap_or(&person.name);
-                                let is_self = self.session.as_ref()
-                                    .is_some_and(|session| session.user.id == person.id);
-                                div().id(gpui::SharedString::from(format!("voice-stage-person-{}", person.id)))
-                                    .w(px(235.0)).min_w(px(170.0)).max_w(px(420.0))
-                                    .flex_grow().h(px(205.0))
-                                    .flex().flex_col().items_center().justify_center().gap_3()
-                                    .rounded(theme.radius).overflow_hidden()
-                                    .bg(colors.sidebar)
-                                    .border_1().border_color(colors.border)
-                                    .child(super::voice::speaking_avatar(
-                                        self.person_avatar(name, portrait, px(78.), cx.weak_entity()),
-                                        px(78.), person.speaking, cx,
-                                    ))
-                                    .child(div().max_w_full().px_3().flex().items_center().gap_2()
-                                        .child(div().min_w(px(0.0)).truncate().text_sm()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child(name.clone()))
-                                        .when(person.microphone_muted || (is_self && self.voice.microphone_muted), |row| {
-                                            row.child(div().flex_shrink_0()
-                                                .child(action_icon(MIC_OFF).size(px(15.0))))
-                                        })
-                                        .when(is_self && self.voice.deafened, |row| {
-                                            row.child(div().flex_shrink_0()
-                                                .child(action_icon(HEADPHONES_OFF).size(px(15.0))))
-                                        }))
-                            }))
-                            .when(people.is_empty() && !connected, |grid| {
-                                grid.child(
-                                    div().w_full().py_8().flex().flex_col().items_center().gap_3()
-                                        .text_center().text_sm().text_color(colors.muted_foreground)
-                                        .child(if unavailable {
-                                            tr("voice.temporarily_unavailable")
-                                        } else if connecting {
-                                            tr("voice.connecting")
-                                        } else {
-                                            tr("voice.stage_empty")
-                                        })
-                                        .when(!connecting && !unavailable, |empty| {
-                                            empty.child(Button::new("voice-stage-connect").primary()
-                                                .label(tr("voice.join_channel"))
-                                                .on_click(cx.listener(move |view, _, window, cx| {
-                                                    view.join_voice_channel(join_room.clone(), window, cx);
-                                                })))
-                                        }),
-                                )
-                            })
-                    )
-            )
     }
 
     /// Show unacknowledged messages above the composer. The outbox is sized
@@ -541,6 +473,7 @@ impl Workspace {
         let row_view = view.clone();
         let state = history.list.clone();
         let bottom_state = state.clone();
+        let scrollbar = Scrollbar::vertical(&state).scrollbar_show(ScrollbarShow::Always);
         let timeline = list(state, move |index, _, cx| {
             row_view.upgrade().and_then(|handle| {
                 let workspace = handle.read(cx);
@@ -565,6 +498,7 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, _, _, cx| {
+                    view.history_mut(history_view).drag_scroll.cancel();
                     if view.history_mut(history_view).selection.take().is_some() {
                         cx.notify();
                     }
@@ -578,7 +512,21 @@ impl Workspace {
                 MouseButton::Left,
                 cx.listener(move |view, _, _, _| view.finish_selection_drag(history_view)),
             )
+            .on_mouse_down(MouseButton::Middle, cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+                view.start_history_drag(history_view, event.position.y);
+                cx.stop_propagation();
+            }))
+            .on_mouse_move(cx.listener(move |view, event: &gpui::MouseMoveEvent, window, cx| {
+                if view.move_history_drag(history_view, event, window) { cx.stop_propagation(); }
+            }))
+            .on_mouse_up(MouseButton::Middle, cx.listener(move |view, _, window, cx| {
+                if view.finish_history_drag(history_view, window, cx) { cx.stop_propagation(); }
+            }))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(move |view, _, window, cx| {
+                view.finish_history_drag(history_view, window, cx);
+            }))
             .child(timeline)
+            .child(scrollbar)
             .child(canvas(|_, _, _| {}, move |_, _, window, cx| {
                 let visible = visible.take();
                 let Some(handle) = view.upgrade() else { return; };
@@ -632,7 +580,7 @@ impl Workspace {
         history.has_older().then(|| {
             icon_button(
                 "older",
-                if history.loading_older() { tr("messages.loading_history") } else { tr("messages.load_history") },
+                tr("messages.load_history"),
                 HISTORY,
             )
             .disabled(history.busy() || !live)
@@ -718,6 +666,10 @@ impl Workspace {
         div()
             .id("chat-composer")
             .key_context(composer_key_context(cx))
+            .on_action(cx.listener(move |view, _: &PasteChatAttachment, window, cx| {
+                view.paste_chat_attachment(surface, window, cx);
+                cx.stop_propagation();
+            }))
             .on_action(cx.listener(move |view, _: &SubmitChat, window, cx| {
                 view.submit_composer(surface, window, cx);
                 cx.stop_propagation();

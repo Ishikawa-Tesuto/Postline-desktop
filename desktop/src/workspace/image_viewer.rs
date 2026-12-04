@@ -53,6 +53,8 @@ pub(super) struct Viewer {
     api: postline_core::Api,
     session: Option<postline_core::Session>,
     runtime: tokio::runtime::Handle,
+    cache: super::media_cache::Cache,
+    preview: Option<Arc<RenderImage>>,
     focus: FocusHandle,
     loaded: Option<Arc<Loaded>>,
     error: Option<String>,
@@ -61,8 +63,9 @@ pub(super) struct Viewer {
     drag: Option<Point<Pixels>>,
     saving: bool,
 }
-fn decode(bytes: Vec<u8>) -> anyhow::Result<Loaded> {
-    let reader = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?;
+fn decode(bytes: impl Into<super::media_cache::Bytes>) -> anyhow::Result<Loaded> {
+    let bytes = bytes.into();
+    let reader = image::ImageReader::new(Cursor::new(bytes.as_slice())).with_guessed_format()?;
     let format = match reader.format() {
         Some(image::ImageFormat::Png) => gpui::ImageFormat::Png,
         Some(image::ImageFormat::Jpeg) => gpui::ImageFormat::Jpeg,
@@ -90,7 +93,7 @@ fn decode(bytes: Vec<u8>) -> anyhow::Result<Loaded> {
     let rendered =
         animation.unwrap_or_else(|| Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])));
     Ok(Loaded {
-        bytes: Arc::new(bytes),
+        bytes,
         image: rendered,
         format,
         width,
@@ -98,13 +101,14 @@ fn decode(bytes: Vec<u8>) -> anyhow::Result<Loaded> {
     })
 }
 async fn load(
+    cache: super::media_cache::Cache,
     api: postline_core::Api,
     session: Option<postline_core::Session>,
     runtime: tokio::runtime::Handle,
     source: String,
 ) -> anyhow::Result<Arc<Loaded>> {
     let bytes = runtime
-        .spawn(async move { api.media_image(session.as_ref(), &source).await })
+        .spawn(async move { cache.download(&api, session.as_ref(), &source).await })
         .await??;
     Ok(Arc::new(
         runtime.spawn_blocking(move || decode(bytes)).await??,
@@ -259,11 +263,16 @@ impl Workspace {
         let api = self.api.clone();
         let session = self.session.clone();
         let runtime = self.runtime.clone();
+        let cache = self.attachments.downloads.clone();
+        let preview = self.image_cache.lock().ok().and_then(|cache|
+            cache.get(&source.source, crate::server_icons::decode_attachment));
         let view = cx.new(|cx| Viewer {
             source,
             api,
             session,
             runtime,
+            cache,
+            preview,
             focus: cx.focus_handle(),
             loaded: None,
             error: None,
@@ -332,12 +341,13 @@ impl Workspace {
     ) {
         self.dismiss_context_menu_now(window, cx);
         let revision = self.account_revision;
+        let cache = self.attachments.downloads.clone();
         let api = self.api.clone();
         let session = self.session.clone();
         let runtime = self.runtime.clone();
         cx.spawn(async move |view, cx| {
             let result = async {
-                let loaded = load(api, session, runtime.clone(), source.source).await?;
+                let loaded = load(cache, api, session, runtime.clone(), source.source).await?;
                 Ok::<_, anyhow::Error>(runtime.spawn_blocking(move || copy_for_platform(&loaded)).await??)
             }
             .await;
@@ -369,6 +379,7 @@ impl Workspace {
     ) {
         self.dismiss_context_menu_now(window, cx);
         let revision = self.account_revision;
+        let cache = self.attachments.downloads.clone();
         let api = self.api.clone();
         let session = self.session.clone();
         let runtime = self.runtime.clone();
@@ -380,7 +391,7 @@ impl Workspace {
                     return Ok::<_, anyhow::Error>(());
                 };
                 let bytes = runtime
-                    .spawn(async move { api.media_image(session.as_ref(), &source).await })
+                    .spawn(async move { cache.download(&api, session.as_ref(), &source).await })
                     .await??;
                 runtime.spawn_blocking(move || save(&path, &bytes)).await??;
                 Ok::<_, anyhow::Error>(())
@@ -408,12 +419,13 @@ impl Workspace {
     ) {
         self.dismiss_context_menu_now(window, cx);
         let revision = self.account_revision;
+        let cache = self.attachments.downloads.clone();
         let api = self.api.clone();
         let session = self.session.clone();
         let runtime = self.runtime.clone();
         cx.spawn_in(window, async move |view, cx| {
             let result = async {
-                let loaded = load(api, session, runtime.clone(), source.source).await?;
+                let loaded = load(cache, api, session, runtime.clone(), source.source).await?;
                 let name = file_name(&source.name, &loaded.format);
                 let dialog = view.update_in(cx, |view, _, cx| {
                     if view.account_revision != revision {
@@ -516,12 +528,13 @@ impl Viewer {
         }
     }
     fn load(&mut self, cx: &mut Context<Self>) {
+        let cache = self.cache.clone();
         let api = self.api.clone();
         let session = self.session.clone();
         let runtime = self.runtime.clone();
         let source = self.source.source.clone();
         cx.spawn(async move |view, cx| {
-            let result = load(api, session, runtime, source).await;
+            let result = load(cache, api, session, runtime, source).await;
             let _ = view.update(cx, |view, cx| {
                 match result {
                     Ok(image) => view.loaded = Some(image),
@@ -541,13 +554,22 @@ impl Viewer {
             top,
         )
     }
+    fn picture(&self) -> Option<(Arc<RenderImage>, f32, f32)> {
+        if let Some(loaded) = &self.loaded {
+            Some((loaded.image.clone(), loaded.width, loaded.height))
+        } else {
+            let image = self.preview.as_ref()?;
+            let size = image.size(0);
+            Some((image.clone(), size.width.0 as f32, size.height.0 as f32))
+        }
+    }
+
     fn fit(&self, window: &Window) -> f32 {
         let (w, h, _) = Self::area(window);
-        self.loaded
-            .as_ref()
-            .map(|image| {
-                ((w - 32.).max(1.) / image.width)
-                    .min((h - 32.).max(1.) / image.height)
+        self.picture()
+            .map(|(_, width, height)| {
+                ((w - 32.).max(1.) / width)
+                    .min((h - 32.).max(1.) / height)
                     .min(1.)
             })
             .unwrap_or(1.)
@@ -656,7 +678,7 @@ impl Render for Viewer {
                 .size(px(28.))
                 .min_w(px(28.))
         };
-        let image = self.loaded.clone();
+        let image = self.picture();
         let pan = self.pan;
         div()
             .id("image-viewer")
@@ -736,16 +758,16 @@ impl Render for Viewer {
                     .right_0()
                     .bottom(px(16.))
                     .overflow_hidden()
-                    .when_some(image, |area, image| {
+                    .when_some(image, |area, (image, width, height)| {
                         area.child(
                             div()
                                 .id("viewer-image")
                                 .debug_selector(|| "viewer-image".into())
                                 .absolute()
-                                .left(px((w - image.width * scale) / 2. + pan.x))
-                                .top(px((h - image.height * scale) / 2. + pan.y))
-                                .w(px(image.width * scale))
-                                .h(px(image.height * scale))
+                                .left(px((w - width * scale) / 2. + pan.x))
+                                .top(px((h - height * scale) / 2. + pan.y))
+                                .w(px(width * scale))
+                                .h(px(height * scale))
                                 .cursor_pointer()
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -755,27 +777,16 @@ impl Render for Viewer {
                                     }),
                                 )
                                 .child(
-                                    img(image.image.clone())
+                                    img(image)
                                         .size_full()
                                         .object_fit(gpui::ObjectFit::Contain)
                                         .id("image-viewer-animation"),
                                 ),
                         )
                     })
-                    .when(!ready, |area| {
-                        area.child(
-                            div()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_sm()
-                                .child(
-                                    self.error
-                                        .clone()
-                                        .unwrap_or_else(|| tr("viewer.loading").into()),
-                                ),
-                        )
+                    .when_some(self.error.clone(), |area, error| {
+                        area.child(div().size_full().flex().items_center().justify_center()
+                            .text_sm().child(error))
                     }),
             )
             .child(

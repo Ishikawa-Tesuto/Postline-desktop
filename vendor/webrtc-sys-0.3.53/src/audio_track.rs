@@ -42,6 +42,7 @@ pub mod ffi {
         type NativeAudioSink;
         type AudioTrackSource;
 
+        fn set_volume(self: &AudioTrack, volume: f64);
         fn add_sink(self: &AudioTrack, sink: &SharedPtr<NativeAudioSink>);
         fn remove_sink(self: &AudioTrack, sink: &SharedPtr<NativeAudioSink>);
         fn new_native_audio_sink(

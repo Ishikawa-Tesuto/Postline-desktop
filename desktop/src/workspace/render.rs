@@ -643,7 +643,7 @@ impl Workspace {
                         .child(if self.server.is_none() && self.channel.is_none() {
                             self.home_page(layout, cx).into_any_element()
                         } else {
-                            self.chat(cx).into_any_element()
+                            self.chat(layout.center, window, cx).into_any_element()
                         })
                         .into_any_element(),
                 }

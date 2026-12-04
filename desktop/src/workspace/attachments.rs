@@ -17,16 +17,70 @@ use std::{
 #[derive(Clone)]
 struct Pending {
     id: u64,
-    path: PathBuf,
+    input: AttachmentInput,
     name: String,
     spoiler: bool,
     preview: Option<Arc<gpui::RenderImage>>,
     blurred_preview: Option<Arc<gpui::RenderImage>>,
     error: Option<String>,
 }
+#[derive(Clone)]
+enum AttachmentInput {
+    Path(PathBuf),
+    Clipboard(Arc<Vec<u8>>),
+}
+
+impl AttachmentInput {
+    fn display_name(&self) -> String {
+        match self {
+            Self::Path(path) => attachment_name(path),
+            Self::Clipboard(_) => tr("attachments.clipboard_image_name").into(),
+        }
+    }
+
+    fn read(self) -> anyhow::Result<(String, &'static str, Vec<u8>)> {
+        match self {
+            Self::Path(path) => read_attachment(&path),
+            Self::Clipboard(bytes) => {
+                let bytes = Arc::try_unwrap(bytes).unwrap_or_else(|bytes| bytes.as_ref().clone());
+                Ok((tr("attachments.clipboard_image_name").into(), "image/png", bytes))
+            }
+        }
+    }
+}
+
+enum ClipboardData {
+    Files(Vec<PathBuf>),
+    Image(Vec<u8>),
+    Text,
+}
+
+fn clipboard_data() -> anyhow::Result<ClipboardData> {
+    let Ok(mut clipboard) = arboard::Clipboard::new() else { return Ok(ClipboardData::Text) };
+    if let Ok(files) = clipboard.get().file_list() {
+        if !files.is_empty() {
+            return Ok(ClipboardData::Files(files));
+        }
+    }
+    let Ok(image) = clipboard.get().image() else { return Ok(ClipboardData::Text) };
+    let width = u32::try_from(image.width)?;
+    let height = u32::try_from(image.height)?;
+    anyhow::ensure!(width <= 8192 && height <= 8192
+        && image.bytes.len() as u64 <= 96 * 1024 * 1024, tr("attachments.file_size_limit"));
+    let pixels = image::RgbaImage::from_raw(width, height, image.bytes.into_owned())
+        .ok_or_else(|| anyhow::anyhow!("{}", tr("viewer.unsupported_image")))?;
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    pixels.write_to(&mut encoded, image::ImageFormat::Png)?;
+    let bytes = encoded.into_inner();
+    anyhow::ensure!(bytes.len() as u64 <= postline_core::ATTACHMENT_LIMIT,
+        tr("attachments.file_size_limit"));
+    Ok(ClipboardData::Image(bytes))
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub busy: HashSet<String>,
+    pub downloads: super::media_cache::Cache,
     pub video_previews: super::media_previews::Cache,
     generations: HashMap<String, u64>,
     next: u64,
@@ -87,13 +141,14 @@ impl Workspace {
                 view.attachments.busy.remove(&channel);
                 match selected {
                     Ok(Some(paths)) if !paths.is_empty() => {
-                        view.stage_attachment_paths(channel, paths, cx)
+                        view.stage_attachment_paths(channel.clone(), paths, cx)
                     }
                     Ok(_) => {}
                     Err(e) => view.attachment_notice(
                         &channel, crate::locale::tf!("attachments.failed", error = e),
                     ),
                 }
+                view.upload_attachment_batch(channel, cx);
                 cx.notify();
             });
         })
@@ -108,36 +163,79 @@ impl Workspace {
         }
     }
 
+    fn accepts_attachment(&self, surface: media_player::Surface, channel: &str) -> bool {
+        self.modal.is_none() && self.session.is_some()
+            && self.channel_id_on_surface(surface) == Some(channel)
+            && self.editing_on(surface).is_none()
+    }
+
+    pub(super) fn drop_attachment_paths(
+        &mut self, surface: media_player::Surface, channel: String,
+        paths: &gpui::ExternalPaths, cx: &mut Context<Self>,
+    ) {
+        if self.accepts_attachment(surface, &channel) && !paths.paths().is_empty() {
+            self.stage_attachment_paths(channel, paths.paths().to_vec(), cx);
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn paste_chat_attachment(
+        &mut self, surface: media_player::Surface, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let Some(channel) = self.channel_id_on_surface(surface).map(str::to_owned) else { return };
+        let revision = self.account_revision;
+        let focus = window.focused(cx);
+        let job = self.runtime.spawn_blocking(clipboard_data);
+        cx.spawn_in(window, async move |view, cx| {
+            let result = job.await.map_err(anyhow::Error::from).and_then(|result| result);
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.account_revision != revision || view.channel_id_on_surface(surface) != Some(&channel)
+                    || focus != window.focused(cx) { return; }
+                match result {
+                    Ok(ClipboardData::Text) => window.dispatch_action(Box::new(gpui_component::input::Paste), cx),
+                    Ok(ClipboardData::Files(files)) if view.accepts_attachment(surface, &channel) => {
+                        view.stage_attachment_paths(channel, files, cx);
+                    }
+                    Ok(ClipboardData::Image(bytes)) if view.accepts_attachment(surface, &channel) => {
+                        view.stage_attachments(channel, vec![AttachmentInput::Clipboard(Arc::new(bytes))], cx);
+                    }
+                    Err(error) => {
+                        view.attachment_notice(&channel, crate::locale::tf!("attachments.failed", error = error));
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            });
+        }).detach();
+    }
+
     fn stage_attachment_paths(
         &mut self,
         channel: String,
         paths: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let count = self.drafts.get(&channel).map_or(0, |d| d.media.len())
-            + self.attachments.pending.get(&channel).map_or(0, Vec::len);
-        if paths.len() > ATTACHMENT_COUNT_LIMIT.saturating_sub(count) {
+        self.stage_attachments(channel, paths.into_iter().map(AttachmentInput::Path).collect(), cx);
+    }
+
+    fn stage_attachments(&mut self, channel: String, inputs: Vec<AttachmentInput>, cx: &mut Context<Self>) {
+        let count = self.attachment_count(&channel);
+        if inputs.len() > ATTACHMENT_COUNT_LIMIT.saturating_sub(count) {
             self.attachment_notice(&channel, tr("attachments.count_limit").into());
             cx.notify();
             return;
         }
-        for path in paths {
+        for input in inputs {
             self.attachments.next += 1;
             let id = self.attachments.next;
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .chars()
-                .take(256)
-                .collect();
+            let name = input.display_name();
             self.attachments
                 .pending
                 .entry(channel.clone())
                 .or_default()
                 .push(Pending {
                     id,
-                    path,
+                    input,
                     name,
                     spoiler: false,
                     preview: None,
@@ -158,8 +256,11 @@ impl Workspace {
             .attachments
             .pending
             .get(&channel)
+            .into_iter()
+            .flatten()
+            .filter(|item| item.error.is_none())
             .cloned()
-            .unwrap_or_default();
+            .collect::<Vec<_>>();
         if pending.is_empty() {
             return;
         }
@@ -199,10 +300,10 @@ impl Workspace {
                     continue;
                 }
                 let result = async {
-                    let path = item.path;
+                    let input = item.input;
                     let (name, mime, bytes, preview, blurred_preview) = runtime
                         .spawn_blocking(move || {
-                            let (name, mime, bytes) = read_attachment(&path)?;
+                            let (name, mime, bytes) = input.read()?;
                             let preview = if mime.starts_with("image/") {
                                 crate::server_icons::decode_attachment(bytes.clone())
                             } else {
@@ -244,14 +345,14 @@ impl Workspace {
                     let api = api.clone();
                     let session = session.clone();
                     let channel = channel.clone();
-                    Ok::<_, anyhow::Error>(Some(
-                        runtime
-                            .spawn(async move {
-                                api.upload_attachment(&session, &channel, name, mime, bytes)
-                                    .await
-                            })
-                            .await??,
-                    ))
+                    let bytes = Arc::new(bytes);
+                    let upload = bytes.as_ref().clone();
+                    let media = runtime
+                        .spawn(async move {
+                            api.upload_attachment(&session, &channel, name, mime, upload).await
+                        })
+                        .await??;
+                    Ok::<_, anyhow::Error>(Some((media, bytes)))
                 }
                 .await;
                 let _ = view.update(cx, |view, cx| {
@@ -267,8 +368,9 @@ impl Workspace {
                         return;
                     };
                     match result {
-                        Ok(Some(mut media)) => {
+                        Ok(Some((mut media, bytes))) => {
                             let p = pending.remove(index);
+                            view.attachments.downloads.seed(media.source(), bytes);
                             media.spoiler = p.spoiler;
                             if let Some(image) = p.preview {
                                 view.attachments
@@ -298,6 +400,7 @@ impl Workspace {
                     && view.attachments.generations.get(&channel) == Some(&generation)
                 {
                     view.attachments.busy.remove(&channel);
+                    view.upload_attachment_batch(channel, cx);
                     cx.notify();
                 }
             });
@@ -498,6 +601,7 @@ impl Workspace {
                         entries.into_iter().enumerate().map(
                             |(index, (key, name, spoiler, preview, blurred_preview, media, error))| {
                                 let toggle = key.clone();
+                                let retry_key = key.clone();
                                 let remove = key;
                                 let toggle_channel = channel.clone();
                                 let remove_channel = channel.clone();
@@ -582,10 +686,12 @@ impl Workspace {
                                             .disabled(self.current_attachment_busy())
                                             .on_click(
                                                 cx.listener(move |view, _, _, cx| {
-                                                    view.upload_attachment_batch(
-                                                        retry_channel.clone(),
-                                                        cx,
-                                                    )
+                                                    if let Some(items) = view.attachments.pending.get_mut(&retry_channel) {
+                                                        if let Some(item) = items.iter_mut().find(|item| matches!(&retry_key, Key::Pending(id) if item.id == *id)) {
+                                                            item.error = None;
+                                                        }
+                                                    }
+                                                    view.upload_attachment_batch(retry_channel.clone(), cx)
                                                 }),
                                             ),
                                         )
@@ -650,6 +756,11 @@ impl Workspace {
             )
     }
 }
+fn attachment_name(path: &std::path::Path) -> String {
+    path.file_name().map(|name| name.to_string_lossy().chars().take(256).collect())
+        .unwrap_or_else(|| "file".into())
+}
+
 fn read_attachment(path: &std::path::Path) -> anyhow::Result<(String, &'static str, Vec<u8>)> {
     use std::io::Read;
     let file = std::fs::File::open(path)?;
@@ -664,10 +775,7 @@ fn read_attachment(path: &std::path::Path) -> anyhow::Result<(String, &'static s
         !bytes.is_empty() && bytes.len() as u64 <= postline_core::ATTACHMENT_LIMIT,
         tr("attachments.file_size_limit")
     );
-    let name: String = path
-        .file_name()
-        .map(|name| name.to_string_lossy().chars().take(256).collect())
-        .unwrap_or_else(|| "file".into());
+    let name = attachment_name(path);
     let mime = match image::guess_format(&bytes).ok() {
         Some(image::ImageFormat::Png) => "image/png",
         Some(image::ImageFormat::Jpeg) => "image/jpeg",

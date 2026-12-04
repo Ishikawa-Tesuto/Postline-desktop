@@ -1,0 +1,596 @@
+use std::sync::Arc;
+
+use gpui::prelude::*;
+use gpui::{
+    div, img, px, App, ClipboardItem, Context, FontWeight, IntoElement, MouseButton,
+    MouseDownEvent, ObjectFit, Pixels, Point, RenderImage, SharedString, Window,
+};
+use gpui_component::{button::ButtonVariants, scroll::ScrollableElement, Selectable, Theme};
+use postline_core::Channel;
+
+use crate::{
+    locale::tr,
+    server_icons::{action_icon, decode_banner, FIT, HEADPHONES_OFF, MIC_OFF},
+    ui::{
+        controls::Button,
+        menu::{Item, Menu},
+    },
+    workspace::{
+        controls::{icon_action, menu_position},
+        menus::MenuKind,
+        profiles::ProfileTarget,
+    },
+};
+
+use super::{Command, Person, Phase, Workspace};
+
+#[derive(Clone, Copy)]
+enum ParticipantAction {
+    Profile,
+    ToggleMicrophone,
+    ToggleSound,
+    ToggleParticipantSound,
+    SetVolume(u8),
+    Disconnect,
+    CopyId,
+}
+
+impl Workspace {
+    pub(in crate::workspace) fn voice_fullscreen_button(&self, window: &Window) -> Button {
+        let fullscreen = window.is_fullscreen();
+        let label = if fullscreen {
+            tr("voice.exit_fullscreen")
+        } else {
+            tr("voice.fullscreen")
+        };
+        icon_action("voice-stage-fullscreen", label, FIT)
+            .selected(fullscreen)
+            .on_click(|_, window, _| window.toggle_fullscreen())
+    }
+
+    pub(in crate::workspace) fn voice_stage(
+        &self,
+        room: &Channel,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = Theme::global(cx).colors;
+        let active = self.voice.channel_id.as_deref() == Some(room.id.as_str());
+        let connected = active && self.voice.phase == Phase::Connected;
+        let connecting = active && self.voice.phase == Phase::Connecting;
+        let unavailable = self.voice.unavailable_channel_id.as_deref() == Some(room.id.as_str());
+        let people = if connected {
+            self.voice.people.as_slice()
+        } else {
+            &[]
+        };
+        let single = people.len() == 1;
+        let available = (width - 32.).max(1.);
+        let tile_width = if single {
+            available.min((f32::from(window.viewport_size().height) * 0.86).clamp(180., 960.))
+        } else {
+            available.min(300.)
+        };
+        let join_room = room.clone();
+
+        let stage_content = div()
+            .id("voice-stage-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.voice.stage_scroll)
+            .p_4()
+            .flex()
+            .flex_col()
+            .child(div().flex_1().min_h(px(0.)))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .flex_shrink_0()
+                    .justify_center()
+                    .gap_3()
+                    .children(
+                        people
+                            .iter()
+                            .map(|person| self.voice_tile(room, person, px(tile_width), cx)),
+                    )
+                    .when(people.is_empty() && !connected, |grid| {
+                        grid.child(
+                            div()
+                                .w_full()
+                                .py_8()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_3()
+                                .text_center()
+                                .text_sm()
+                                .text_color(colors.muted_foreground)
+                                .child(if unavailable {
+                                    tr("voice.temporarily_unavailable")
+                                } else if connecting {
+                                    tr("voice.connecting")
+                                } else {
+                                    tr("voice.stage_empty")
+                                })
+                                .when(!connecting && !unavailable, |empty| {
+                                    empty.child(
+                                        Button::new("voice-stage-connect")
+                                            .primary()
+                                            .label(tr("voice.join_channel"))
+                                            .on_click(cx.listener(move |view, _, window, cx| {
+                                                view.join_voice_channel(
+                                                    join_room.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                }),
+                        )
+                    }),
+            )
+            .child(div().flex_1().min_h(px(0.)));
+        div()
+            .id("voice-stage")
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .child(stage_content)
+            .vertical_scrollbar(&self.voice.stage_scroll)
+    }
+
+    fn voice_tile(
+        &self,
+        room: &Channel,
+        person: &Person,
+        width: Pixels,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let theme = Theme::global(cx);
+        let colors = theme.colors;
+        let name = self.authors.get(&person.id).unwrap_or(&person.name);
+        let portrait = self.author_avatar_source(&person.id, None);
+        let banner = self
+            .voice
+            .banners
+            .get(&person.id)
+            .and_then(|image| image.clone());
+        let own = self.is_own_voice_person(&person.id);
+        let microphone_muted = person.microphone_muted || (own && self.voice.microphone_muted);
+        let sound_muted =
+            (own && self.voice.deafened) || self.voice.muted_participants.contains(&person.id);
+        let profile = ProfileTarget::new(
+            person.id.clone(),
+            room.server_id
+                .as_deref()
+                .or_else(|| self.server.as_ref().map(|server| server.id.as_str())),
+        );
+        let height = width * (9. / 16.);
+        let avatar_size = (height / 3.).min(px(96.));
+        let channel = room.id.clone();
+        let user = person.id.clone();
+        div()
+            .id(SharedString::from(format!(
+                "voice-stage-person-{}",
+                person.id
+            )))
+            .relative()
+            .min_w(px(0.))
+            .w(width)
+            .h(height)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme.radius)
+            .overflow_hidden()
+            .bg(colors.sidebar)
+            .border_2()
+            .border_color(if person.speaking && !microphone_muted {
+                colors.ring
+            } else {
+                colors.border
+            })
+            .cursor_pointer()
+            .children(banner.map(|image| {
+                div().absolute().inset_0().child(
+                    img(image)
+                        .size_full()
+                        .rounded(theme.radius)
+                        .object_fit(ObjectFit::Fill)
+                        .opacity(0.64),
+                )
+            }))
+            .child(self.person_avatar(name, portrait, avatar_size, cx.weak_entity()))
+            .child(
+                div().absolute().bottom_2().left_2().right_2().flex().child(
+                    div()
+                        .min_w(px(0.))
+                        .max_w_full()
+                        .px_2()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded(theme.radius)
+                        .bg(colors.background.opacity(0.88))
+                        .text_color(colors.foreground)
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(div().min_w(px(0.)).truncate().child(name.clone()))
+                        .when(microphone_muted, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .child(action_icon(MIC_OFF).size(px(15.))),
+                            )
+                        })
+                        .when(sound_muted, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .child(action_icon(HEADPHONES_OFF).size(px(15.))),
+                            )
+                        }),
+                ),
+            )
+            .on_click(cx.listener(move |view, event, window, cx| {
+                view.show_mini_profile(profile.clone(), menu_position(event), window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    view.show_voice_participant_menu(&channel, &user, event.position, window, cx);
+                }),
+            )
+    }
+
+    pub(super) fn prefetch_voice_banners(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let voice = &mut self.voice;
+        let generation = voice.generation;
+        voice
+            .banners
+            .retain(|id, _| voice.people.iter().any(|person| &person.id == id));
+        for person in &voice.people {
+            let id = person.id.clone();
+            if voice.banners.contains_key(&id) {
+                continue;
+            }
+            voice.banners.insert(id.clone(), None);
+            let cached = self
+                .profile_cards
+                .get(&id)
+                .and_then(|card| card.read(cx).result.as_ref()?.as_ref().ok())
+                .map(|profile| profile.banner_url.clone());
+            let api = self.api.clone();
+            let session = session.clone();
+            let slots = self.icon_slots.clone();
+            let user = id.clone();
+            let lookup = self.runtime.spawn(async move {
+                if let Some(cached) = cached {
+                    return cached;
+                }
+                let _slot = slots.acquire().await.ok()?;
+                api.profile(&session, &user).await.ok()?.banner_url
+            });
+            cx.spawn(async move |workspace, cx| {
+                let Ok(Some(source)) = lookup.await else {
+                    return;
+                };
+                let request = workspace
+                    .update(cx, |view, _| {
+                        (view.voice.generation == generation
+                            && view.voice.banners.contains_key(&id))
+                        .then(|| view.request_image(source, decode_stage_banner))
+                    })
+                    .ok()
+                    .flatten();
+                let Some(request) = request else { return };
+                let Ok(Some(image)) = request.await else {
+                    return;
+                };
+                let _ = workspace.update(cx, |view, cx| {
+                    if view.voice.generation == generation {
+                        if let Some(banner @ None) = view.voice.banners.get_mut(&id) {
+                            *banner = Some(image);
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub(in crate::workspace) fn remember_voice_banner(
+        &mut self,
+        id: &str,
+        image: Arc<RenderImage>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.voice.banners.contains_key(id) {
+            return;
+        }
+        let id = id.to_owned();
+        let generation = self.voice.generation;
+        let job = self
+            .runtime
+            .spawn_blocking(move || crop_stage_banner(image));
+        cx.spawn(async move |workspace, cx| {
+            if let Ok(Some(image)) = job.await {
+                let _ = workspace.update(cx, |view, cx| {
+                    if view.voice.generation == generation {
+                        if let Some(banner) = view.voice.banners.get_mut(&id) {
+                            *banner = Some(image);
+                            cx.notify();
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn is_own_voice_person(&self, id: &str) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.user.id == id)
+    }
+
+    pub(super) fn show_voice_participant_menu(
+        &mut self,
+        channel: &str,
+        user: &str,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal.is_some()
+            || !self
+                .voice
+                .participants(channel)
+                .iter()
+                .any(|person| person.id == user)
+        {
+            return;
+        }
+        let voice = self.voice.phase == Phase::Connected
+            && self.voice.channel_id.as_deref() == Some(channel);
+        let own = self.is_own_voice_person(user);
+        let workspace = cx.weak_entity();
+        let revision = self.account_revision;
+        let generation = self.voice.generation;
+        let channel = channel.to_owned();
+        let user = user.to_owned();
+        let server = self
+            .channels
+            .iter()
+            .find(|room| room.id == channel)
+            .and_then(|room| room.server_id.as_deref())
+            .or_else(|| self.server.as_ref().map(|server| server.id.as_str()))
+            .map(str::to_owned);
+        let item = |label: SharedString, action| {
+            let target = ProfileTarget::new(user.clone(), server.as_deref());
+            let workspace = workspace.clone();
+            let channel = channel.clone();
+            Item::new(label).on_click(move |_, window, cx: &mut App| {
+                let target = target.clone();
+                let channel = channel.clone();
+                let workspace = workspace.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = workspace.update(cx, |view, cx| {
+                        view.close_context_menu(window, cx);
+                        if view.account_revision != revision
+                            || view.voice.generation != generation
+                            || !view
+                                .voice
+                                .participants(&channel)
+                                .iter()
+                                .any(|person| person.id == target.user)
+                        {
+                            return;
+                        }
+                        match action {
+                            ParticipantAction::Profile => view.show_profile(target, window, cx),
+                            ParticipantAction::ToggleMicrophone => view.toggle_voice_microphone(cx),
+                            ParticipantAction::ToggleSound => view.toggle_voice_deafen(cx),
+                            ParticipantAction::ToggleParticipantSound => {
+                                view.toggle_voice_participant_sound(target.user, cx)
+                            }
+                            ParticipantAction::SetVolume(percent) => {
+                                view.set_participant_volume(target.user, percent, cx)
+                            }
+                            ParticipantAction::Disconnect => view.leave_voice(cx),
+                            ParticipantAction::CopyId => {
+                                cx.write_to_clipboard(ClipboardItem::new_string(target.user))
+                            }
+                        }
+                    });
+                });
+            })
+        };
+        let selected_volume = self.participant_volume(&user);
+        let volume_menu = (voice && !own).then(|| {
+            Menu::build(window, cx, |mut menu, _, _| {
+                for percent in [0, 10, 25, 50, 75, 100] {
+                    menu = menu.item(
+                        item(
+                            format!("{percent}%").into(),
+                            ParticipantAction::SetVolume(percent),
+                        )
+                        .checked(percent == selected_volume),
+                    );
+                }
+                menu
+            })
+        });
+        let menu = Menu::build(window, cx, |menu, _, _| {
+            menu.item(item(
+                tr("voice.open_profile").into(),
+                ParticipantAction::Profile,
+            ))
+            .when(voice && own, |menu| {
+                menu.separator()
+                    .item(item(
+                        tr(if self.voice.microphone_muted {
+                            "voice.microphone_off"
+                        } else {
+                            "voice.microphone_on"
+                        })
+                        .into(),
+                        ParticipantAction::ToggleMicrophone,
+                    ))
+                    .item(item(
+                        tr(if self.voice.deafened {
+                            "voice.sound_off"
+                        } else {
+                            "voice.sound_on"
+                        })
+                        .into(),
+                        ParticipantAction::ToggleSound,
+                    ))
+                    .item(
+                        item(tr("voice.disconnect").into(), ParticipantAction::Disconnect)
+                            .danger(true),
+                    )
+            })
+            .when(voice && !own, |menu| {
+                menu.separator().item(
+                    item(
+                        tr("voice.mute_participant_locally").into(),
+                        ParticipantAction::ToggleParticipantSound,
+                    )
+                    .checked(self.voice.muted_participants.contains(&user)),
+                )
+            })
+            .when_some(volume_menu, |menu, volumes| {
+                menu.item(Item::submenu(
+                    crate::locale::tf!("voice.participant_volume", percent = selected_volume),
+                    volumes,
+                ))
+            })
+            .separator()
+            .item(item(
+                tr("account_popup.copy_user_id").into(),
+                ParticipantAction::CopyId,
+            ))
+        });
+        self.show_context_menu(MenuKind::VoiceParticipant, menu, position, window, cx);
+    }
+
+    fn participant_volume(&self, user: &str) -> u8 {
+        self.session
+            .as_ref()
+            .and_then(|session| {
+                self.voice
+                    .settings
+                    .preferences
+                    .participant_volumes
+                    .get(&session.user.id)?
+                    .get(user)
+            })
+            .copied()
+            .unwrap_or(100)
+            .min(100)
+    }
+
+    fn set_participant_volume(&mut self, id: String, percent: u8, cx: &mut Context<Self>) {
+        let Some(account) = self.session.as_ref().map(|session| session.user.id.clone()) else {
+            return;
+        };
+        if !self.voice.commands.as_ref().is_some_and(|commands| {
+            commands
+                .send(Command::ParticipantVolume {
+                    id: id.clone(),
+                    percent,
+                })
+                .is_ok()
+        }) {
+            return;
+        }
+        let mut preferences = self.voice.settings.preferences.clone();
+        preferences
+            .participant_volumes
+            .entry(account)
+            .or_default()
+            .insert(id, percent);
+        self.save_voice_preferences(preferences, cx);
+    }
+
+    fn toggle_voice_participant_sound(&mut self, id: String, cx: &mut Context<Self>) {
+        let muted = !self.voice.muted_participants.contains(&id);
+        if self.voice.phase != Phase::Connected
+            || self.is_own_voice_person(&id)
+            || !self.voice.commands.as_ref().is_some_and(|commands| {
+                commands
+                    .send(Command::MuteParticipant {
+                        id: id.clone(),
+                        muted,
+                    })
+                    .is_ok()
+            })
+        {
+            return;
+        }
+        if muted {
+            self.voice.muted_participants.insert(id);
+        } else {
+            self.voice.muted_participants.remove(&id);
+        }
+        cx.notify();
+    }
+}
+
+// GPUI Cover draws an oversized quad and clips it to a rectangle. Crop before
+// upload so the rounded image quad and the voice tile have the same geometry.
+fn decode_stage_banner(bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
+    crop_stage_banner(decode_banner(bytes)?)
+}
+
+fn crop_stage_banner(image: Arc<RenderImage>) -> Option<Arc<RenderImage>> {
+    let mut frames = Vec::with_capacity(image.frame_count());
+    for index in 0..image.frame_count() {
+        let size = image.size(index);
+        let (width, height) = (size.width.0 as u32, size.height.0 as u32);
+        let pixels = image::RgbaImage::from_raw(width, height, image.as_bytes(index)?.to_vec())?;
+        let crop_width = width.min((height * 16 / 9).max(1));
+        let crop_height = height.min((width * 9 / 16).max(1));
+        let crop = image::imageops::crop_imm(
+            &pixels,
+            (width - crop_width) / 2,
+            (height - crop_height) / 2,
+            crop_width,
+            crop_height,
+        )
+        .to_image();
+        frames.push(image::Frame::from_parts(crop, 0, 0, image.delay(index)));
+    }
+    Some(Arc::new(RenderImage::new(frames)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn banner_crop_centers_the_image_and_preserves_animation_timing() {
+        let pixels = image::RgbaImage::from_fn(48, 18, |x, _| image::Rgba([x as u8, 0, 0, 255]));
+        let delay = image::Delay::from_numer_denom_ms(80, 1);
+        let image = Arc::new(RenderImage::new(vec![
+            image::Frame::from_parts(pixels.clone(), 0, 0, delay),
+            image::Frame::from_parts(pixels, 0, 0, delay),
+        ]));
+        let banner = crop_stage_banner(image).unwrap();
+        assert_eq!(banner.frame_count(), 2);
+        assert_eq!(banner.delay(1), delay);
+        assert_eq!((banner.size(1).width.0, banner.size(1).height.0), (32, 18));
+        assert_eq!(banner.as_bytes(1).unwrap()[0], 8);
+    }
+}

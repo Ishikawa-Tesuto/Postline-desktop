@@ -19,6 +19,7 @@ pub(super) enum MenuKind {
     ChannelListBackground,
     DirectMessage(String),
     VoiceDevices,
+    VoiceParticipant,
 }
 
 pub(super) struct ContextMenu {

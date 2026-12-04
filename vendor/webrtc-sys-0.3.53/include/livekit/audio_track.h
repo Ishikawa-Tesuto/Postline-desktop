@@ -54,6 +54,7 @@ class AudioTrack : public MediaStreamTrack {
  public:
   ~AudioTrack();
 
+  void set_volume(double volume) const;
   void add_sink(const std::shared_ptr<NativeAudioSink>& sink) const;
   void remove_sink(const std::shared_ptr<NativeAudioSink>& sink) const;
 

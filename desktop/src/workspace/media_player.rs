@@ -112,6 +112,7 @@ impl Workspace {
                 self.api.clone(),
                 session,
                 self.runtime.clone(),
+                self.attachments.downloads.clone(),
                 format,
                 window,
                 cx,
@@ -529,13 +530,14 @@ impl Player {
         api: postline_core::Api,
         session: postline_core::Session,
         runtime: tokio::runtime::Handle,
+        cache: super::media_cache::Cache,
         format: Format,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         let source = self.source.clone();
         let download =
-            runtime.spawn(async move { api.download_playable_attachment(&session, &source).await });
+            runtime.spawn(async move { cache.playable(&api, &session, &source).await });
         self.download = Some(download.abort_handle());
         let executor = cx.background_executor().clone();
         let interval = match self.kind {
@@ -547,7 +549,7 @@ impl Player {
             let started = view.update_in(cx, |player, _, cx| {
                 player.download = None;
                 match result {
-                    Ok(Ok(bytes)) => match Worker::start(format, bytes) {
+                    Ok(Ok(bytes)) => match Worker::start(format, bytes.as_ref().clone()) {
                         Ok(worker) => player.worker = Some(worker),
                         Err(_) => player.status.phase = Phase::Failed,
                     },
@@ -651,7 +653,7 @@ impl Player {
             return Some(tr("media_player.download_failed"));
         }
         match self.status.phase {
-            Phase::Loading => Some(tr("media_player.loading")),
+            Phase::Loading => None,
             Phase::Failed => Some(tr("media_player.playback_failed")),
             Phase::MissingLibrary => Some(tr("media_player.engine_missing")),
             Phase::Ready => None,

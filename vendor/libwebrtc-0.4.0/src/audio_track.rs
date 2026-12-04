@@ -26,6 +26,14 @@ pub struct RtcAudioTrack {
 
 impl RtcAudioTrack {
     media_stream_track!();
+
+    /// Adjust a remote track's local playout gain, from silence to unity.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_volume(&self, volume: f64) {
+        if volume.is_finite() {
+            self.handle.set_volume(volume.clamp(0.0, 1.0));
+        }
+    }
 }
 
 impl Debug for RtcAudioTrack {
