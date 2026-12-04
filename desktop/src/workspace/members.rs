@@ -174,6 +174,8 @@ impl Workspace {
             .flex_shrink_0()
             .w(px(width))
             .min_h(px(0.0))
+            .rounded(crate::appearance::themes::ThemeLibrary::frame_radius(cx, px(0.)))
+            .overflow_hidden()
             .bg(crate::appearance::themes::surface(
                 crate::appearance::themes::Surface::Panel,
                 cx,
@@ -211,10 +213,6 @@ impl Workspace {
                             return Vec::new();
                         };
                         let workspace = handle.read(cx);
-                        let own_id = workspace
-                            .session
-                            .as_ref()
-                            .map(|session| session.user.id.as_str());
                         range
                             .filter_map(|index| {
                                 let (id, name, owner_id, status) = workspace.member_at(index)?;
@@ -231,7 +229,6 @@ impl Workspace {
                                         workspace.server.as_ref().map(|server| server.id.as_str()),
                                     ),
                                     name,
-                                    Some(id) == own_id,
                                     Some(id) == owner_id,
                                     workspace.author_colors.get(id).copied(),
                                     status,
@@ -289,14 +286,12 @@ fn member_row(
     view: WeakEntity<Workspace>,
     target: super::profiles::ProfileTarget,
     name: &str,
-    own: bool,
     owner: bool,
     role_color: Option<gpui::Hsla>,
     status: &str,
     avatar: super::people::PersonAvatar,
     cx: &App,
 ) -> Button {
-    let colors = Theme::global(cx).colors;
     Button::new(SharedString::from(format!("member-{}", target.user)))
         .ghost()
         .w_full()
@@ -307,6 +302,7 @@ fn member_row(
                 .flex()
                 .items_center()
                 .gap_2()
+                .w_full()
                 .min_w(px(0.0))
                 .child(
                     div().relative().flex_shrink_0().child(avatar).child(
@@ -318,19 +314,13 @@ fn member_row(
                 )
                 .child(
                     div()
+                        .min_w(px(0.0))
                         .truncate()
                         .when_some(role_color, |name, color| name.text_color(color))
                         .child(name.to_owned()),
                 )
-                .when(owner, |row| row.child(super::people::owner_badge(cx)))
-                .when(own && !owner, |row| {
-                    row.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(colors.muted_foreground)
-                            .child(tr("common.you")),
-                    )
+                .when(owner, |row| {
+                    row.child(div().flex_shrink_0().child(super::people::owner_badge(cx)))
                 }),
         )
         .tooltip(name.to_owned())

@@ -19,7 +19,7 @@ impl Metric {
     pub(super) fn range(self) -> (f32, f32) {
         match self {
             Self::Radius | Self::Control(ControlMetric::Radius) => (0., 24.),
-            Self::LargeRadius | Self::Presence | Self::Popup(_, PopupMetric::Radius) => (0., 32.),
+            Self::LargeRadius | Self::FrameRadius | Self::Presence | Self::Popup(_, PopupMetric::Radius) => (0., 32.),
             Self::Font => (12., 22.),
             Self::Width(panel) => (panel.min_width(), panel.max_width()),
             Self::Popup(_, PopupMetric::Row) => (24., 48.),
@@ -35,6 +35,7 @@ impl Metric {
         Some(match self {
             Self::Radius => document.geometry.radius.into(),
             Self::LargeRadius => document.geometry.large_radius.into(),
+            Self::FrameRadius => return document.geometry.frame_radius.map(f32::from),
             Self::Presence => document.geometry.presence_radius.into(),
             Self::Font => document.geometry.font_size.into(),
             Self::Width(panel) => document.layout.widths.get(panel),
@@ -62,7 +63,13 @@ impl Metric {
     }
 
     pub(super) fn value(self, document: &Document) -> f32 {
-        self.raw(document).unwrap_or_else(|| document.geometry.radius.into())
+        self.raw(document).unwrap_or_else(|| {
+            if matches!(self, Self::FrameRadius) {
+                document.geometry.large_radius.into()
+            } else {
+                document.geometry.radius.into()
+            }
+        })
     }
 
     pub(super) fn set(self, document: &mut Document, value: Option<f32>) {
@@ -70,6 +77,7 @@ impl Metric {
         match self {
             Self::Radius => document.geometry.radius = number as u8,
             Self::LargeRadius => document.geometry.large_radius = number as u8,
+            Self::FrameRadius => document.geometry.frame_radius = value.map(|radius| radius as u8),
             Self::Presence => document.geometry.presence_radius = number as u8,
             Self::Font => document.geometry.font_size = number as u8,
             Self::Width(panel) => document.layout.widths.set(panel, number),
@@ -100,6 +108,7 @@ impl Metric {
         tr(match self {
             Self::Radius => "themes.corner_radius",
             Self::LargeRadius => "themes.large_corner_radius",
+            Self::FrameRadius => "themes.frame_corner_radius",
             Self::Presence => "themes.status_indicator_radius",
             Self::Font => "themes.font_size",
             Self::Width(panel) => return panel_label(panel),

@@ -147,10 +147,23 @@ enum ListAction {
 }
 
 impl Workspace {
+    fn channel_visibility_key(&self) -> Option<(String, String)> {
+        Some((self.session.as_ref()?.user.id.clone(), self.server.as_ref()?.id.clone()))
+    }
+
     fn channel_sidebar_items(&self) -> Vec<SidebarItem<'_>> {
         let manage = self.can_manage_channels();
         let mut items = Vec::new();
-        let shown = self.channels.iter().filter(|channel| !self.is_linked_voice_chat(&channel.id));
+        let hide_muted = self.channel_visibility_key()
+            .is_some_and(|key| self.hide_muted_channels.contains(&key));
+        let now = super::notifications::now_ms();
+        let muted = |id: &str| self.notifications.preferences.channels.get(id)
+            .is_some_and(|rule| rule.muted(now));
+        let shown = self.channels.iter().filter(|channel| {
+            !self.is_linked_voice_chat(&channel.id)
+                && (!hide_muted || !(muted(channel.id.as_str())
+                    || channel.linked_text_channel_id.as_deref().is_some_and(muted)))
+        });
         items.extend(shown.clone().filter(|channel| {
             channel.category_id.as_ref()
                 .is_none_or(|id| !self.categories.iter().any(|category| category.id == *id))
@@ -190,6 +203,9 @@ impl Workspace {
         let focus = self.channel_list_target(&items).map(|row| row.channel.id.as_str());
         let channels = sidebar("channels", tr("app.channels"), width, cx)
             .flex_1()
+            .on_mouse_down(MouseButton::Right, cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
+                view.open_channel_list_background_menu(event.position, window, cx);
+            }))
             .children(items.into_iter().map(|entry| match entry {
                 SidebarItem::Channel(channel) => self.channel_list_row(
                     channel,
@@ -495,6 +511,7 @@ impl Workspace {
         let id = item.id.clone();
         let create_in = item.id.clone();
         let target = item.id.clone();
+        let menu_item = item.clone();
         let menu_category = category.clone();
         let group = SharedString::from(format!("category-row-{id}"));
         let colors = Theme::global(cx).colors;
@@ -507,6 +524,22 @@ impl Workspace {
             .gap_1()
             .pl_2()
             .min_h(px(24.0))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if view.can_manage_channels() {
+                        view.show_layout_menu(
+                            menu_item.clone(),
+                            None,
+                            Some(menu_category.clone()),
+                            event.position,
+                            window,
+                            cx,
+                        );
+                    }
+                }),
+            )
             .child(
                 div()
                     .min_w(px(0.0))
@@ -533,19 +566,6 @@ impl Workspace {
                         };
                         view.move_list_item(drag, parent, before, window, cx);
                     }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-                            view.show_layout_menu(
-                                item.clone(),
-                                None,
-                                Some(menu_category.clone()),
-                                event.position,
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
                     .child(
                         div()
                             .id("add-in-category")
@@ -641,6 +661,81 @@ impl Workspace {
         .detach();
     }
 
+    fn channel_list_common_items(
+        &self,
+        category: Option<String>,
+        cx: &Context<Self>,
+    ) -> Vec<PopupMenuItem> {
+        let Some(key) = self.channel_visibility_key() else { return Vec::new(); };
+        let revision = self.server_revision;
+        let account_revision = self.account_revision;
+        let weak = cx.weak_entity();
+        let item = |label, run: fn(&mut Workspace, Option<&str>, &mut Window, &mut Context<Workspace>)| {
+            let weak = weak.clone();
+            let category = category.clone();
+            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                let weak = weak.clone();
+                let category = category.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.server_revision == revision && view.account_revision == account_revision
+                            && view.modal.is_none() {
+                            view.dismiss_context_menu_now(window, cx);
+                            run(view, category.as_deref(), window, cx);
+                        }
+                    });
+                });
+            })
+        };
+        let mut items = vec![item(tr("channels.hide_muted_channels"), |view, _, _, cx| {
+            if let Some(key) = view.channel_visibility_key() {
+                if !view.hide_muted_channels.remove(&key) {
+                    view.hide_muted_channels.insert(key);
+                    if !view.notifications.loaded {
+                        view.load_notifications(cx);
+                    }
+                }
+                cx.notify();
+            }
+        }).checked(self.hide_muted_channels.contains(&key))];
+        if self.can_manage_channels() {
+            items.push(item(tr("common.create_channel"), |view, category, window, cx| {
+                if view.can_manage_channels() {
+                    match category {
+                        Some(id) => view.create_channel_in(id.to_owned(), window, cx),
+                        None => view.create_channel_from_menu(window, cx),
+                    }
+                }
+            }));
+            items.push(item(tr("common.create_category"), |view, _, window, cx| {
+                if view.can_manage_channels() {
+                    view.create_category_from_menu(window, cx);
+                }
+            }));
+        }
+        if self.can_invite() {
+            items.push(item(tr("channels.invite_to_server"), |view, _, _, cx| view.invite(cx))
+                .disabled(self.invite_pending));
+        }
+        items
+    }
+
+    fn open_channel_list_background_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal.is_some() || self.server.is_none() {
+            return;
+        }
+        let items = self.channel_list_common_items(None, cx);
+        let popup = PopupMenu::build(window, cx, |menu, _, _| {
+            items.into_iter().fold(menu.min_w(px(220.0)), |menu, item| menu.item(item))
+        });
+        self.show_context_menu(MenuKind::ChannelListBackground, popup, position, window, cx);
+    }
+
     fn show_layout_menu(
         &mut self,
         item: LayoutItem,
@@ -662,6 +757,9 @@ impl Workspace {
             return;
         }
         let rules = channel.as_ref().is_some_and(Channel::is_rules);
+        let common_items = channel.as_ref()
+            .map(|channel| self.channel_list_common_items(channel.category_id.clone(), cx))
+            .unwrap_or_default();
         let manage = self.can_manage_channels() && !rules;
         let weak = cx.weak_entity();
         let make = |label: SharedString, action: ListAction| {
@@ -801,10 +899,15 @@ impl Workspace {
             let menu = options
                 .into_iter()
                 .fold(menu.min_w(px(200.0)), |menu, option| menu.item(option));
-            if let Some(destinations) = destinations {
+            let menu = if let Some(destinations) = destinations {
                 menu.item(PopupMenuItem::submenu(tr("channels.move_to"), destinations))
             } else {
                 menu
+            };
+            if common_items.is_empty() {
+                menu
+            } else {
+                common_items.into_iter().fold(menu.separator(), |menu, item| menu.item(item))
             }
         });
         self.show_context_menu(

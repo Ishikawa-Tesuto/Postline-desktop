@@ -7,6 +7,7 @@ mod locale;
 mod navigation;
 mod server_icons;
 mod tray;
+mod title_bar;
 mod ui;
 mod workspace;
 
@@ -76,29 +77,24 @@ impl AppShell {
                 cx,
             ))
         });
-        let saved_bounds = self.last_bounds.clone();
-        let workspace_on_close = self.workspace.clone();
-        let on_close_background = self.background.clone();
+        let shell_on_close = self.clone();
         let handle = cx.open_window(
             WindowOptions {
                 window_bounds: Some(bounds),
+                #[cfg(target_os = "linux")]
+                window_decorations: Some(gpui::WindowDecorations::Client),
+                #[cfg(target_os = "windows")]
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some(PRODUCT_NAME.into()),
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             move |window, cx| {
                 window.set_window_title(PRODUCT_NAME);
                 window.on_window_should_close(cx, move |window, cx| {
-                    *saved_bounds.borrow_mut() = Some(window.window_bounds());
-                    // Save the history position before the native window and its
-                    // measured list geometry are destroyed.
-                    if let Some(workspace) = workspace_on_close.borrow().clone() {
-                        let _ = workspace.update(cx, |workspace, cx| {
-                            workspace.persist_navigation();
-                            workspace.close_media_player_now(cx);
-                        });
-                    }
-                    // Detach before the native window disappears, so a message
-                    // arriving during teardown is handled by the background.
-                    on_close_background.detach_ui();
+                    shell_on_close.before_window_close(window, cx);
                     true
                 });
                 // The OS closes the old window, but we keep the Workspace entity.
@@ -130,6 +126,17 @@ impl AppShell {
         *self.window.borrow_mut() = Some(handle);
         cx.activate(true);
         Ok(())
+    }
+
+    fn before_window_close(&self, window: &mut gpui::Window, cx: &mut App) {
+        *self.last_bounds.borrow_mut() = Some(window.window_bounds());
+        if let Some(workspace) = self.workspace.borrow().clone() {
+            workspace.update(cx, |workspace, cx| {
+                workspace.persist_navigation();
+                workspace.close_media_player_now(cx);
+            });
+        }
+        self.background.detach_ui();
     }
     /// Open the existing join preview, even if the window was in the tray.
     fn show_invite(&self, identifier: String, cx: &mut App) -> Result<()> {
@@ -221,6 +228,18 @@ fn main() -> Result<()> {
             // The shell is kept alive by the event-driven tray task; it doesn't
             // retain the Workspace entity or a window-specific task.
             let shell = AppShell::new(background, runtime_handle);
+            let close_shell = shell.clone();
+            cx.on_action(move |_: &title_bar::CloseToTray, cx| {
+                let shell = close_shell.clone();
+                cx.defer(move |cx| {
+                    let handle = *shell.window.borrow();
+                    let Some(handle) = handle else { return; };
+                    let _ = handle.update(cx, |_, window, cx| {
+                        shell.before_window_close(window, cx);
+                        window.remove_window();
+                    });
+                });
+            });
             // The lock and IPC receiver belong to the application, not to its
             // native window. This task survives closing every GPUI window.
             let ipc_shell = shell.clone();

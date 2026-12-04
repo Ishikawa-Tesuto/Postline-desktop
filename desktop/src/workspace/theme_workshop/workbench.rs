@@ -201,6 +201,7 @@ impl Workspace {
         let palette = document.palette(dark);
         let positions = document.layout.positions;
         let radius = px(document.geometry.radius.into());
+        let frame_radius = px(document.geometry.frame_radius.unwrap_or(document.geometry.large_radius).into());
         let lines = || {
             [0.7, 0.5].map(|width| {
                 div().h(px(4.)).w(gpui::relative(width)).rounded(radius).bg(palette.color("highlight"))
@@ -230,7 +231,7 @@ impl Workspace {
                         .gap_1()
                         .min_h(px(80.))
                         .p_1()
-                        .rounded(radius)
+                        .rounded(frame_radius)
                         .border_1()
                         .border_color(palette.color("border"))
                         .bg(palette.color("background"))

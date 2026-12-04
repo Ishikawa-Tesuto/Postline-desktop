@@ -12,7 +12,7 @@ use postline_core::{auth_error_code, is_unauthorized, Server, Session, SessionDe
 use super::{AuthMode, Workspace};
 
 enum SignupOutcome {
-    SignedIn(Session, Vec<Server>),
+    SignedIn(Session),
     VerifyEmail(bool),
     SignInManually,
 }
@@ -120,19 +120,12 @@ impl Workspace {
                 Err(_) => return Ok(SignupOutcome::SignInManually),
             };
             drop(password);
-            let servers = match api.servers(&session).await {
-                Ok(servers) => servers,
-                Err(_) => {
-                    let _ = api.logout(&session).await;
-                    return Ok(SignupOutcome::SignInManually);
-                }
-            };
-            Ok(SignupOutcome::SignedIn(session, servers))
+            Ok(SignupOutcome::SignedIn(session))
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = request.await.map_err(anyhow::Error::from).and_then(|result| result);
             match result {
-                Ok(SignupOutcome::SignedIn(session, servers)) => {
+                Ok(SignupOutcome::SignedIn(session)) => {
                     let key = accounts::credential_key(&store_api, &session.user.id);
                     let write = cx.update(|_, cx| {
                         cx.write_credentials(&key, "session", session.refresh_token().as_bytes())
@@ -146,7 +139,8 @@ impl Workspace {
                         .map_err(|error| eprintln!("Postline accounts: {error:#}"))
                         .is_ok();
                     let _ = view.update_in(cx, |view, window, cx| {
-                        view.open_session(session, servers, saved, window, cx);
+                        view.open_session(session, Vec::new(), saved, window, cx);
+                        view.refresh_server_list(window, cx);
                     });
                 }
                 Ok(SignupOutcome::VerifyEmail(sent)) => {

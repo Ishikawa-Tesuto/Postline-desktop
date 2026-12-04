@@ -16,6 +16,7 @@ pub(super) enum MenuKind {
     Image(String),
     Server,
     ChannelList(String),
+    ChannelListBackground,
     DirectMessage(String),
     VoiceDevices,
 }

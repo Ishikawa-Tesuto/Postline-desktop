@@ -294,7 +294,7 @@ impl Workspace {
     /// Voice Stage is independent of the linked text channel's message list.
     /// It uses existing user avatars and theme geometry. LiveKit currently
     /// supplies identity and live speaking events for connected participants.
-    /// Remote mute/deafen still need explicit authoritative state.
+    /// Other participants' mute comes from their microphone track publications.
     fn voice_stage(&self, room: &Channel, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::global(cx);
         let colors = theme.colors;
@@ -314,6 +314,7 @@ impl Workspace {
                         div().w_full().flex().flex_wrap().justify_center().items_start().gap_3()
                             .children(people.iter().map(|person| {
                                 let portrait = self.author_avatar_source(&person.id, None);
+                                let name = self.authors.get(&person.id).unwrap_or(&person.name);
                                 let is_self = self.session.as_ref()
                                     .is_some_and(|session| session.user.id == person.id);
                                 div().id(gpui::SharedString::from(format!("voice-stage-person-{}", person.id)))
@@ -322,16 +323,16 @@ impl Workspace {
                                     .flex().flex_col().items_center().justify_center().gap_3()
                                     .rounded(theme.radius).overflow_hidden()
                                     .bg(colors.sidebar)
-                                    // Keep border width constant to avoid layout jumps while speaking.
-                                    .border_2().border_color(if person.speaking { colors.ring } else { colors.border })
-                                    .child(self.person_avatar(
-                                        &person.name, portrait, px(78.0), cx.weak_entity(),
+                                    .border_1().border_color(colors.border)
+                                    .child(super::voice::speaking_avatar(
+                                        self.person_avatar(name, portrait, px(78.), cx.weak_entity()),
+                                        px(78.), person.speaking, cx,
                                     ))
                                     .child(div().max_w_full().px_3().flex().items_center().gap_2()
                                         .child(div().min_w(px(0.0)).truncate().text_sm()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child(person.name.clone()))
-                                        .when(is_self && self.voice.microphone_muted, |row| {
+                                            .child(name.clone()))
+                                        .when(person.microphone_muted || (is_self && self.voice.microphone_muted), |row| {
                                             row.child(div().flex_shrink_0()
                                                 .child(action_icon(MIC_OFF).size(px(15.0))))
                                         })

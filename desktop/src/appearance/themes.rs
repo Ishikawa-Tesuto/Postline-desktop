@@ -92,6 +92,8 @@ impl Layout {
 pub(crate) struct Geometry {
     pub radius: u8,
     pub large_radius: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_radius: Option<u8>,
     pub font_size: u8,
     pub round_avatars: bool,
     pub presence_radius: u8,
@@ -103,6 +105,7 @@ impl Default for Geometry {
         Self {
             radius: 0,
             large_radius: 0,
+            frame_radius: None,
             font_size: 16,
             round_avatars: false,
             presence_radius: 0,
@@ -373,6 +376,7 @@ impl Document {
         let g = &self.geometry;
         if g.radius > 24
             || g.large_radius > 32
+            || g.frame_radius.is_some_and(|radius| radius > 32)
             || g.presence_radius > 32
             || !(12..=22).contains(&g.font_size)
         {
@@ -443,6 +447,7 @@ pub(crate) fn aero() -> Document {
         geometry: Geometry {
             radius: 10,
             large_radius: 18,
+            frame_radius: None,
             font_size: 16,
             round_avatars: true,
             presence_radius: 32,
@@ -604,6 +609,11 @@ impl ThemeLibrary {
             .as_ref()
             .map(|doc| doc.layout)
             .unwrap_or_else(|| Layout::current(cx))
+    }
+
+    pub fn frame_radius(cx: &App, fallback: gpui::Pixels) -> gpui::Pixels {
+        cx.global::<Self>().effective_ref().geometry.frame_radius
+            .map_or(fallback, |radius| gpui::px(f32::from(radius)))
     }
     pub fn apply(window: Option<&mut Window>, cx: &mut App) {
         let library = cx.global::<Self>();

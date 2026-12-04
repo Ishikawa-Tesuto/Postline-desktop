@@ -42,7 +42,7 @@ pub(super) struct Notifications {
     order: VecDeque<u64>,
     last_alert: HashMap<String, Instant>,
 }
-fn now_ms() -> i64 {
+pub(super) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

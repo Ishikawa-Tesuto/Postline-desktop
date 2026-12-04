@@ -280,7 +280,7 @@ pub(super) fn settings_card(
         .flex_col()
         .gap_3()
         .p_4()
-        .rounded(theme.radius)
+        .rounded(crate::appearance::themes::ThemeLibrary::frame_radius(cx, theme.radius))
         .border_1()
         .border_color(theme.colors.border)
         .bg(theme.colors.sidebar)

@@ -89,6 +89,7 @@ impl Render for Workspace {
             .when(self.profile_popover.is_some(), |root| {
                 root.child(deferred(self.profile_menu_surface.clone()).with_priority(3))
             })
+            .children(crate::title_bar::resize_handles(window))
     }
 }
 
@@ -125,7 +126,12 @@ impl Render for WorkspaceSurface {
                     if view.session.is_some() {
                         view.workspace(window, cx).into_any_element()
                     } else {
-                        view.login(cx).into_any_element()
+                        div().size_full().flex().flex_col()
+                            .when(crate::title_bar::client_controls(window), |root| {
+                                root.child(crate::title_bar::login_bar(window, cx))
+                            })
+                            .child(div().flex_1().min_h(px(0.)).child(view.login(cx)))
+                            .into_any_element()
                     }
                 })
                 .unwrap_or_else(|_| div().into_any_element()),
@@ -433,24 +439,29 @@ impl Workspace {
                     .border_b_1()
                     .border_color(colors.border)
                     .child(
-                        div()
+                        crate::title_bar::drag_area(window)
+                            .flex_1()
+                            .gap_2()
+                            .flex()
+                            .items_center()
+                            .child(div()
                             .size(px(24.0))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_center()
                             .bg(colors.accent)
                             .text_color(colors.accent_foreground)
-                            .child(action_icon(MAIL).size(px(16.0))),
-                    )
-                    .when(window.viewport_size().width >= px(440.), |bar| {
-                        bar.child(
+                            .child(action_icon(MAIL).size(px(16.0))))
+                            .when(window.viewport_size().width >= px(500.), |bar| bar.child(
                             div()
+                                .min_w(px(0.))
+                                .truncate()
                                 .text_base()
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .child(PRODUCT_NAME),
-                        )
-                    })
-                    .child(div().flex_1())
+                        )),
+                    )
                     .when(self.has_member_panel(), |bar| {
                         bar.child(
                             icon_button(
@@ -525,10 +536,9 @@ impl Workspace {
                     .child(
                         div()
                             .w(px(
-                                (f32::from(window.viewport_size().width) * 0.32).clamp(120., 260.)
+                                (f32::from(window.viewport_size().width) * 0.28).clamp(90., 260.)
                             ))
-                            .min_w(px(100.0))
-                            .flex_shrink_0()
+                            .min_w(px(0.0))
                             .debug_selector(|| "header-search".into())
                             .flex()
                             .items_center()
@@ -580,7 +590,10 @@ impl Workspace {
                                         .inset_0(),
                                     ),
                             ),
-                    ),
+                    )
+                    .when(crate::title_bar::client_controls(window), |bar| {
+                        bar.child(crate::title_bar::buttons(window, cx))
+                    }),
             )
             .child(self.workspace_columns(&layout, left_panel, show_members, window, cx))
     }
@@ -645,12 +658,20 @@ impl Workspace {
     ) -> impl IntoElement {
         use crate::appearance::themes::{Side, ThemeLibrary};
         let on_right = ThemeLibrary::layout(cx).positions.navigation == Side::Right;
+        let radius = ThemeLibrary::frame_radius(cx, px(0.));
+        // GPUI's overflow mask is rectangular. Inset opaque children just
+        // enough to keep them inside the rounded corners of the frame.
+        let inset = (f32::from(radius) * (1.0 - std::f32::consts::FRAC_1_SQRT_2)).ceil();
+        let sidebar_width = width - inset * 2.0;
         div()
             .flex()
             .flex_col()
             .flex_shrink_0()
             .w(px(RAIL_WIDTH + width))
             .min_h(px(0.0))
+            .rounded(radius)
+            .p(px(inset))
+            .overflow_hidden()
             .bg(crate::appearance::themes::surface(
                 crate::appearance::themes::Surface::Panel,
                 cx,
@@ -663,9 +684,9 @@ impl Workspace {
                     .when(on_right, |row| row.flex_row_reverse())
                     .child(self.server_rail(cx))
                     .child(if self.server.is_none() {
-                        self.dm_sidebar(width, cx).into_any_element()
+                        self.dm_sidebar(sidebar_width, cx).into_any_element()
                     } else {
-                        self.channel_sidebar(width, cx).into_any_element()
+                        self.channel_sidebar(sidebar_width, cx).into_any_element()
                     }),
             )
             .when(!on_right && self.layout_editor.account_is_default(), |nav| {
@@ -699,7 +720,7 @@ impl Workspace {
                             .w_full()
                             .flex()
                             .flex_col()
-                            .rounded(radius)
+                            .rounded(crate::appearance::themes::ThemeLibrary::frame_radius(cx, radius))
                             .border_1()
                             .border_color(colors.border)
                             .bg(colors.background)

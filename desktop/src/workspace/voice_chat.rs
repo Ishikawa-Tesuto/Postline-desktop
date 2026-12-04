@@ -482,7 +482,7 @@ impl Workspace {
             .top(px(y)).left(px(x))
             .w(px(width)).h(px(height))
             .flex().flex_col().min_h(px(0.0))
-            .rounded(theme.radius_lg)
+            .rounded(themes::ThemeLibrary::frame_radius(cx, theme.radius_lg))
             .bg(themes::surface(themes::Surface::Canvas, cx))
             .overflow_hidden()
             .border_1().border_color(colors.border)

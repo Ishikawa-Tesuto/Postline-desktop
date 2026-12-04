@@ -36,6 +36,7 @@ struct Editor {
 enum Metric {
     Radius,
     LargeRadius,
+    FrameRadius,
     Presence,
     Font,
     Width(Panel),
@@ -108,7 +109,7 @@ impl Section {
 
     fn includes(self, metric: Metric) -> bool {
         match metric {
-            Metric::Radius | Metric::LargeRadius | Metric::Presence | Metric::Font => self == Self::Geometry,
+            Metric::Radius | Metric::LargeRadius | Metric::FrameRadius | Metric::Presence | Metric::Font => self == Self::Geometry,
             Metric::Width(_) => self == Self::Layout,
             Metric::Control(_) => self == Self::Controls,
             Metric::Popup(true, _) => self == Self::Menus,
@@ -163,6 +164,7 @@ impl Editor {
         let mut metrics = vec![
             Metric::Radius,
             Metric::LargeRadius,
+            Metric::FrameRadius,
             Metric::Presence,
             Metric::Font,
             Metric::Width(Panel::Channels),

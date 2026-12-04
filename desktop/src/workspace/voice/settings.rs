@@ -191,10 +191,6 @@ pub(super) struct AudioDevices {
 }
 
 impl AudioDevices {
-    fn is_empty(&self) -> bool {
-        self.input.is_empty() && self.output.is_empty()
-    }
-
     pub(super) fn list(audio: &PlatformAudio) -> Self {
         let choice = |id: &str, name: String| {
             // An index can point to a different device after a restart or unplug.
@@ -336,6 +332,46 @@ impl VoiceSettings {
 }
 
 impl Workspace {
+    fn refresh_voice_devices(&mut self, cx: &mut Context<Self>) {
+        if self.voice.settings.refreshing || self.voice.settings.busy(self.voice.phase) {
+            return;
+        }
+        if self.voice.phase == Phase::Connected {
+            self.voice.settings.refreshing = self.voice.commands.as_ref()
+                .is_some_and(|commands| commands.send(Command::RefreshDevices).is_ok());
+            cx.notify();
+            return;
+        }
+        self.voice.settings.refreshing = true;
+        self.voice.settings.error = None;
+        let generation = self.voice.generation;
+        let audio_session = self.voice.audio_session.clone();
+        let request = self.runtime.spawn_blocking(move || {
+            let _guard = audio_session.try_lock()
+                .map_err(|_| tr("voice.device_change_unavailable").to_owned())?;
+            let audio = PlatformAudio::new()
+                .map_err(|error| crate::locale::tf!("voice.audio_device_error", error = error))?;
+            Ok(AudioDevices::list(&audio))
+        });
+        cx.spawn(async move |view, cx| {
+            let result = request.await;
+            let _ = view.update(cx, |view, cx| {
+                if view.voice.generation != generation {
+                    return;
+                }
+                let settings = &mut view.voice.settings;
+                settings.refreshing = false;
+                match result {
+                    Ok(Ok(devices)) => settings.devices = devices,
+                    Ok(Err(error)) => settings.error = Some(error),
+                    Err(error) => settings.error = Some(crate::locale::tf!("voice.audio_device_error", error = error)),
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
     pub(super) fn remember_voice_microphone(&mut self, muted: bool, cx: &mut Context<Self>) {
         let mut preferences = self.voice.settings.preferences.clone();
         preferences.microphone_muted = muted;
@@ -543,35 +579,31 @@ impl Workspace {
     pub(in crate::workspace) fn voice_video_body(&self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let state = &self.voice.settings;
         let colors = Theme::global(cx).colors;
-        let disconnected = self.voice.phase == Phase::Disconnected;
-        let connected = self.voice.phase == Phase::Connected;
         let busy = state.busy(self.voice.phase);
         let processing = state.preferences.processing;
         div().flex().flex_col().gap_4()
             .child(settings_card(tr("voice.devices"), None, cx)
+                .child(controls::switch_row(
+                    "voice-microphone-enabled", tr("voice.microphone_enabled"),
+                    !state.preferences.microphone_muted, cx,
+                )
+                .disabled(self.voice.phase == Phase::Connecting)
+                .on_click(cx.listener(|view, _, _, cx| {
+                    let muted = !view.voice.settings.preferences.microphone_muted;
+                    view.set_voice_microphone_muted(muted, cx);
+                })))
                 .child(div().flex().flex_wrap().gap_3()
                     .child(self.voice_device_field(Direction::Input, cx))
                     .child(self.voice_device_field(Direction::Output, cx)))
-                .when(disconnected && state.devices.is_empty(), |card| {
-                    card.child(div().text_xs().text_color(colors.muted_foreground)
-                        .child(tr("voice.devices_require_connection")))
-                })
                 .when(state.deferred_default.iter().any(|pending| *pending), |card| {
                     card.child(div().text_sm().child(tr("voice.default_after_reconnect")))
                 })
-                .when(connected, |card| card.child(div().flex().justify_end().child(
+                .child(div().flex().justify_end().child(
                     controls::labelled_action("refresh-voice-devices",
                         if state.refreshing { tr("common.loading") } else { tr("common.refresh") })
                         .disabled(state.refreshing || busy)
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            if view.voice.phase == Phase::Connected {
-                                if let Some(commands) = &view.voice.commands {
-                                    view.voice.settings.refreshing = commands.send(Command::RefreshDevices).is_ok();
-                                    cx.notify();
-                                }
-                            }
-                        })),
-                )))
+                        .on_click(cx.listener(|view, _, _, cx| view.refresh_voice_devices(cx))),
+                ))
                 .children(state.warnings.iter().flatten().map(|error| {
                     div().text_sm().text_color(colors.danger).child(error.clone())
                 })))

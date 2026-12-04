@@ -34,6 +34,20 @@ pub(super) struct Person {
     pub name: String,
     /// Updated by LiveKit's ActiveSpeakersChanged, not inferred from mute state.
     pub speaking: bool,
+    pub microphone_muted: bool,
+}
+
+pub(super) fn speaking_avatar(
+    avatar: super::people::PersonAvatar,
+    size: gpui::Pixels,
+    speaking: bool,
+    cx: &gpui::App,
+) -> gpui::Div {
+    div().flex_shrink_0()
+        .rounded(super::people::portrait_radius(size + px(4.), cx))
+        .border_2()
+        .border_color(if speaking { Theme::global(cx).colors.ring } else { gpui::transparent_black() })
+        .child(avatar)
 }
 
 #[derive(Debug)]
@@ -129,7 +143,7 @@ impl Voice {
     fn update_people(&mut self, mut people: Vec<Person>) {
         for person in &mut people {
             person.speaking = self.people.iter().any(|previous|
-                previous.id == person.id && previous.speaking);
+                previous.id == person.id && previous.speaking && !person.microphone_muted);
         }
         self.people = people;
     }
@@ -139,6 +153,7 @@ impl Voice {
     fn update_speakers(&mut self, speakers: &[String], own_id: Option<&str>) {
         for person in &mut self.people {
             person.speaking = speakers.iter().any(|id| id == &person.id)
+                && !person.microphone_muted
                 && !(self.microphone_muted && own_id == Some(person.id.as_str()));
         }
     }
@@ -189,14 +204,21 @@ fn list_people(room: &Room) -> Vec<Person> {
         id: local_id.clone(),
         name: if local_name.is_empty() { local_id } else { local_name },
         speaking: false,
+        microphone_muted: false,
     });
     for (_, participant) in room.remote_participants() {
         let identity = participant.identity().to_string();
         let label = participant.name();
+        let publications = participant.track_publications();
+        let mut microphones = publications.values().filter(|track| track.source() == TrackSource::Microphone);
+        let microphone_muted = microphones.next().is_some_and(|first| {
+            first.is_muted() && microphones.all(|track| track.is_muted())
+        });
         people.insert(identity.clone(), Person {
             id: identity.clone(),
             name: if label.is_empty() { identity } else { label },
             speaking: false,
+            microphone_muted,
         });
     }
     people.into_values().collect()
@@ -390,8 +412,21 @@ async fn run_room(
                 | Some(RoomEvent::ParticipantsUpdated { .. }) => {
                     let _ = events.send(Event::People(list_people(&room)));
                 }
-                Some(RoomEvent::TrackPublished { publication, .. }) if deafened => {
-                    publication.set_subscribed(false);
+                Some(RoomEvent::TrackPublished { publication, .. }) => {
+                    if deafened {
+                        publication.set_subscribed(false);
+                    }
+                    if publication.source() == TrackSource::Microphone {
+                        let _ = events.send(Event::People(list_people(&room)));
+                    }
+                }
+                Some(RoomEvent::TrackMuted { publication, .. } | RoomEvent::TrackUnmuted { publication, .. })
+                    if publication.source() == TrackSource::Microphone => {
+                    let _ = events.send(Event::People(list_people(&room)));
+                }
+                Some(RoomEvent::TrackUnpublished { publication, .. })
+                    if publication.source() == TrackSource::Microphone => {
+                    let _ = events.send(Event::People(list_people(&room)));
                 }
                 Some(RoomEvent::Disconnected { .. }) | None => break,
                 _ => {},
@@ -478,6 +513,7 @@ impl Workspace {
                                 id: person.identity,
                                 name: person.name,
                                 speaking: false,
+                                microphone_muted: false,
                             })
                             .collect();
                         people.sort_unstable_by(|left, right| left.id.cmp(&right.id));
@@ -617,7 +653,17 @@ impl Workspace {
 
     pub(super) fn toggle_voice_microphone(&mut self, cx: &mut Context<Self>) {
         if self.voice.phase != Phase::Connected { return; }
-        let muted = !self.voice.microphone_muted;
+        self.set_voice_microphone_muted(!self.voice.microphone_muted, cx);
+    }
+
+    fn set_voice_microphone_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
+        if self.voice.phase == Phase::Connecting {
+            return;
+        }
+        if self.voice.phase == Phase::Disconnected {
+            self.remember_voice_microphone(muted, cx);
+            return;
+        }
         if !self.voice.commands.as_ref().is_some_and(|commands| {
             commands.send(Command::Microphone(muted)).is_ok()
         }) {
@@ -806,8 +852,6 @@ impl Workspace {
         if people.is_empty() {
             return None;
         }
-        let theme = Theme::global(cx);
-        let colors = theme.colors;
         Some(
             div()
                 .flex()
@@ -833,7 +877,8 @@ impl Workspace {
                     .min_h(px(0.))
                     .px_1()
                     .py_0()
-                    .justify_center()
+                    .justify_start()
+                    .tooltip(name.clone())
                     .child(
                         div()
                             .flex()
@@ -842,21 +887,10 @@ impl Workspace {
                             .min_w(px(0.))
                             .gap_2()
                             .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .rounded(super::people::portrait_radius(px(26.), cx))
-                                    .border_2()
-                                    .border_color(if person.speaking {
-                                        colors.ring
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .child(self.person_avatar(
-                                        name,
-                                        source,
-                                        px(22.),
-                                        cx.weak_entity(),
-                                    )),
+                                speaking_avatar(
+                                    self.person_avatar(name, source, px(22.), cx.weak_entity()),
+                                    px(22.), person.speaking, cx,
+                                ),
                             )
                             .child(
                                 div()
@@ -865,7 +899,10 @@ impl Workspace {
                                     .text_xs()
                                     .truncate()
                                     .child(name.clone()),
-                            ),
+                            )
+                            .when(person.microphone_muted || (self.voice.microphone_muted
+                                && self.session.as_ref().is_some_and(|session| session.user.id == person.id)),
+                                |row| row.child(div().flex_shrink_0().child(action_icon(MIC_OFF).size(px(13.))))),
                     )
                     .on_click(cx.listener(move |view, event, window, cx| {
                         view.show_voice_person_profile(
@@ -977,6 +1014,7 @@ mod tests {
             id: "remote".into(),
             name: "Remote".into(),
             speaking: false,
+            microphone_muted: false,
         };
         voice.rosters.insert("one".into(), vec![person.clone()]);
         voice.rosters.insert("two".into(), vec![person.clone()]);
@@ -1001,11 +1039,13 @@ mod tests {
             id: "own".into(),
             name: "Own".into(),
             speaking: true,
+            microphone_muted: false,
         };
         let remote = Person {
             id: "remote".into(),
             name: "Remote".into(),
             speaking: true,
+            microphone_muted: false,
         };
         let mut voice = Voice::default();
         voice.rosters.insert("room".into(), vec![own.clone()]);
@@ -1031,18 +1071,23 @@ mod tests {
     fn speaking_state_tracks_the_complete_livekit_set() {
         let mut voice = Voice::default();
         voice.people = vec![
-            Person { id: "own".into(), name: "Own".into(), speaking: false },
-            Person { id: "remote".into(), name: "Remote".into(), speaking: false },
+            Person { id: "own".into(), name: "Own".into(), speaking: false, microphone_muted: false },
+            Person { id: "remote".into(), name: "Remote".into(), speaking: false, microphone_muted: false },
         ];
         // This synthetic roster has no connected microphone yet.
         voice.update_speakers(&["own".into(), "remote".into()], Some("own"));
         assert!(!voice.people[0].speaking);
         assert!(voice.people[1].speaking);
         voice.update_people(vec![
-            Person { id: "own".into(), name: "Renamed".into(), speaking: false },
-            Person { id: "remote".into(), name: "Remote".into(), speaking: false },
+            Person { id: "own".into(), name: "Renamed".into(), speaking: false, microphone_muted: false },
+            Person { id: "remote".into(), name: "Remote".into(), speaking: false, microphone_muted: false },
         ]);
         assert!(voice.people[1].speaking, "roster refresh preserves active speech");
+        let mut roster = voice.people.clone();
+        roster[1].microphone_muted = true;
+        voice.update_people(roster);
+        voice.update_speakers(&["remote".into()], Some("own"));
+        assert!(!voice.people[1].speaking, "a muted microphone ignores stale speaker events");
         voice.microphone_muted = false;
         voice.update_speakers(&["own".into()], Some("own"));
         assert!(voice.people[0].speaking);
