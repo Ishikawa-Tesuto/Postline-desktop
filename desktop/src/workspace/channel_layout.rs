@@ -109,6 +109,7 @@ impl Workspace {
         self.layout_generation += 1;
         let generation = self.layout_generation;
         let revision = self.server_revision;
+        let channel_revision = self.channel_revision;
         self.channels_pending = self.channels.is_empty();
         let id = server.id.clone();
         let api = self.api.clone();
@@ -133,7 +134,7 @@ impl Workspace {
                         let current = view.channel.as_ref().map(|channel| channel.id.as_str());
                         let chosen = main_destination
                             .or_else(|| preferred.as_deref()
-                                .filter(|_| jump.is_none())
+                                .filter(|_| jump.is_none() && view.channel_revision == channel_revision)
                                 .and_then(|id| channels.iter().find(|channel| channel.id == id)))
                             .or_else(|| {
                                 current

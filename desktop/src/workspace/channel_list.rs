@@ -296,6 +296,7 @@ impl Workspace {
     }
 
     fn activate_channel_row(&mut self, channel: Channel, window: &mut Window, cx: &mut Context<Self>) {
+        self.record_channel_navigation(&channel);
         self.focus_channel_row(&channel.id, window, cx);
         if channel.is_rules() {
             self.open_rules_channel(window, cx);

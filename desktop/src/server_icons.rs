@@ -127,6 +127,8 @@ pub(crate) const SETTINGS: &str = "rail/settings.svg";
 pub(crate) const SHIELD: &str = "rail/shield.svg";
 pub(crate) const INBOX: &str = "rail/inbox.svg";
 pub(crate) const BELL: &str = "rail/bell.svg";
+pub(crate) const BACK: &str = "rail/back.svg";
+pub(crate) const FORWARD: &str = "rail/forward.svg";
 pub(crate) const MAIL: &str = "rail/mail.svg";
 pub(crate) const LANGUAGE: &str = "rail/language.svg";
 pub(crate) const PEOPLE: &str = "rail/people.svg";
@@ -183,6 +185,8 @@ impl AssetSource for RailAssets {
             SHIELD => include_bytes!("rail/shield.svg").as_slice(),
             INBOX => include_bytes!("rail/inbox.svg").as_slice(),
             BELL => include_bytes!("rail/bell.svg").as_slice(),
+            BACK => include_bytes!("rail/back.svg").as_slice(),
+            FORWARD => include_bytes!("rail/forward.svg").as_slice(),
             MAIL => include_bytes!("rail/mail.svg").as_slice(),
             LANGUAGE => include_bytes!("rail/language.svg").as_slice(),
             PEOPLE => include_bytes!("rail/people.svg").as_slice(),
@@ -226,6 +230,8 @@ impl AssetSource for RailAssets {
             SHIELD,
             BELL,
             INBOX,
+            BACK,
+            FORWARD,
             MAIL,
             LANGUAGE,
             PEOPLE,

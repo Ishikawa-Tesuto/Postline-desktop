@@ -429,6 +429,7 @@ impl Workspace {
     }
 
     pub(super) fn show_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.record_title_navigation(super::title_navigation::Destination::Home { friends: false });
         self.pending_dm_restore = None;
         self.clear_server(window, cx);
         self.home.view = HomeView::Chats;
@@ -437,7 +438,8 @@ impl Workspace {
         cx.notify();
     }
 
-    fn show_friends(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn show_friends(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.record_title_navigation(super::title_navigation::Destination::Home { friends: true });
         self.pending_dm_restore = None;
         self.clear_server(window, cx);
         self.home.view = HomeView::Friends;
@@ -584,7 +586,7 @@ impl Workspace {
                         if view.server.is_none() {
                             if let Some(saved) = view.pending_dm_restore.take() {
                                 if let Some(dm) = view.home.find_dm(&saved) {
-                                    view.select_dm(dm, window, cx);
+                                    view.select_dm_restored(dm, window, cx);
                                 }
                             }
                             let dm = view.channel.as_ref().and_then(|channel| {
@@ -1025,6 +1027,17 @@ impl Workspace {
     }
 
     pub(super) fn select_dm(
+        &mut self,
+        dm: DirectMessage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.record_title_navigation(super::title_navigation::Destination::Dm(dm.id.clone()));
+        self.select_dm_restored(dm, window, cx);
+    }
+
+    /// Restoring a saved conversation is not a new history entry.
+    pub(super) fn select_dm_restored(
         &mut self,
         dm: DirectMessage,
         window: &mut Window,

@@ -69,7 +69,7 @@ impl Render for Workspace {
             })
             .when(
                 self.search.quick_open && self.session.is_some() && self.modal.is_none(),
-                |root| root.child(self.quick_search_layer(cx)),
+                |root| root.child(self.quick_search_layer(window, cx)),
             )
             .when(self.panel_drag.is_some(), |root| {
                 root.child(self.panel_drag_layer(cx))
@@ -413,117 +413,187 @@ impl Workspace {
             left_panel,
             show_members,
         );
-        let colors = Theme::global(cx).colors;
-        let inbox_trigger = self.inbox.trigger.clone();
-        let search_trigger = self.popover_triggers.quick_search.clone();
-        let advanced_search_open = self
-            .modal
-            .as_ref()
-            .is_some_and(|modal| matches!(&modal.content, super::modals::ModalContent::Search));
         div()
             .flex()
             .flex_col()
             .size_full()
+            .child(self.workspace_title_bar(window, cx))
+            .child(self.workspace_columns(&layout, left_panel, show_members, window, cx))
+    }
+
+    fn workspace_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let colors = Theme::global(cx).colors;
+        let (name, icon) = if let Some(server) = &self.server {
+            let size = px(18.);
+            let icon = self.server_icons.get(&server.id).map_or_else(
+                || div().size(size).flex_shrink_0().flex().items_center().justify_center()
+                    .rounded(super::people::portrait_radius(size, cx))
+                    .bg(colors.accent).text_color(colors.accent_foreground).text_xs()
+                    .child(initial(&server.name)).into_any_element(),
+                |image| img(image.clone()).id("title-server-icon").size(size).flex_shrink_0()
+                    .rounded(super::people::portrait_radius(size, cx))
+                    .object_fit(gpui::ObjectFit::Cover).into_any_element(),
+            );
+            (server.name.clone(), icon)
+        } else {
+            (self.channel.as_ref().map(|channel| channel.name.clone())
+                .unwrap_or_else(|| if self.home.view == super::home::HomeView::Friends {
+                    tr("home.friends").to_owned()
+                } else {
+                    tr("app.home").to_owned()
+                }),
+                action_icon(MAIL).size(px(16.)).into_any_element())
+        };
+        let title = div().flex().items_center().justify_center().min_w(px(0.)).gap_1()
+            .text_sm().font_weight(gpui::FontWeight::SEMIBOLD)
+            .child(icon).child(div().min_w(px(0.)).truncate().child(name));
+        let navigation = div().flex().items_center().flex_shrink_0()
+            .child(icon_button("title-back", tr("common.back"), crate::server_icons::BACK)
+                .size(px(30.)).p_0().disabled(!self.title_history.can_step(false))
+                .on_click(cx.listener(|view, _, window, cx| view.step_title_history(false, window, cx))))
+            .child(icon_button("title-forward", tr("window.forward"), crate::server_icons::FORWARD)
+                .size(px(30.)).p_0().disabled(!self.title_history.can_step(true))
+                .on_click(cx.listener(|view, _, window, cx| view.step_title_history(true, window, cx))));
+        crate::title_bar::bar(window, cx, Some(navigation.into_any_element()),
+            title.into_any_element(), Some(self.title_inbox_button(cx).into_any_element()))
+    }
+
+    fn title_inbox_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = Theme::global(cx).colors;
+        let inbox_trigger = self.inbox.trigger.clone();
+        div()
+            .relative()
+            .flex_shrink_0()
+            .debug_selector(|| "inbox-trigger".into())
             .child(
-                div()
+                icon_button(
+                    "header-inbox",
+                    tr("common.inbox"),
+                    crate::server_icons::INBOX,
+                )
+                .size(px(30.))
+                .p_0()
+                .relative()
+                .selected(self.inbox.is_open())
+                .when(
+                    self.inbox.dirty || self.inbox.unread_count() > 0,
+                    |button| {
+                        button.child(
+                            div()
+                                .absolute()
+                                .right(px(3.))
+                                .top(px(3.))
+                                .size(px(6.))
+                                .rounded(Theme::global(cx).radius)
+                                .bg(colors.primary),
+                        )
+                    },
+                )
+                .on_click(
+                    cx.listener(|view, _, window, cx| {
+                        view.toggle_inbox(window, cx)
+                    }),
+                ),
+            )
+            .child(
+                gpui::canvas(
+                    move |bounds, _, _| {
+                        if let Ok(mut stored) = inbox_trigger.lock() {
+                            *stored = Some(bounds);
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+    }
+
+    /// Conversation tools live alongside the conversation title, below the
+    /// native drag region. The search field stays at the right edge.
+    pub(super) fn conversation_tools(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let show_members = self.members_visible(window, cx);
+        let colors = Theme::global(cx).colors;
+        let search_trigger = self.popover_triggers.quick_search.clone();
+        let advanced_search_open = self.modal.as_ref()
+            .is_some_and(|modal| matches!(&modal.content, super::modals::ModalContent::Search));
+        div().flex().items_center().flex_shrink_0().gap_1()
+            .when(self.has_member_panel(), |bar| {
+                bar.child(
+                    icon_button(
+                        "toggle-members",
+                        if show_members {
+                            tr("app.hide_members")
+                        } else {
+                            tr("app.show_members")
+                        },
+                        PEOPLE,
+                    )
+                    .selected(show_members)
+                    .on_click(cx.listener(
+                        move |_, _, _, cx| {
+                            crate::appearance::AppearancePreferences::set_options(
+                                cx,
+                                |options| {
+                                    options.positions.members_visible = Some(!show_members)
+                                },
+                            );
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
+            .child(div()
+                    .w(px(
+                        if width < 350. { 32. } else { (width * 0.38).clamp(120., 260.) }
+                    ))
+                    .min_w(px(0.0))
+                    .debug_selector(|| "header-search".into())
                     .flex()
                     .items_center()
-                    .flex_shrink_0()
-                    .gap_2()
-                    .px_3()
-                    .h(px(42.0))
-                    .bg(crate::appearance::themes::surface(
-                        crate::appearance::themes::Surface::Toolbar,
-                        cx,
-                    ))
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .child(
-                        crate::title_bar::drag_area(window)
-                            .flex_1()
-                            .gap_2()
-                            .flex()
-                            .items_center()
-                            .child(div()
-                            .size(px(24.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(colors.accent)
-                            .text_color(colors.accent_foreground)
-                            .child(action_icon(MAIL).size(px(16.0))))
-                            .when(window.viewport_size().width >= px(500.), |bar| bar.child(
-                            div()
-                                .min_w(px(0.))
-                                .truncate()
-                                .text_base()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .child(PRODUCT_NAME),
-                        )),
-                    )
-                    .when(self.has_member_panel(), |bar| {
+                    .gap_1()
+                    .when(width >= 350. && !advanced_search_open, |bar| {
                         bar.child(
-                            icon_button(
-                                "toggle-members",
-                                if show_members {
-                                    tr("app.hide_members")
-                                } else {
-                                    tr("app.show_members")
-                                },
-                                PEOPLE,
-                            )
-                            .selected(show_members)
-                            .on_click(cx.listener(
-                                move |_, _, _, cx| {
-                                    crate::appearance::AppearancePreferences::set_options(
-                                        cx,
-                                        |options| {
-                                            options.positions.members_visible = Some(!show_members)
-                                        },
-                                    );
-                                    cx.notify();
-                                },
-                            )),
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(Input::new(&self.search.query)),
+                        )
+                    })
+                    .when(width >= 350. && advanced_search_open, |bar| {
+                        bar.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_sm()
+                                .text_color(colors.muted_foreground)
+                                .child(tr("app.search_messages")),
                         )
                     })
                     .child(
                         div()
                             .relative()
                             .flex_shrink_0()
-                            .debug_selector(|| "inbox-trigger".into())
                             .child(
                                 icon_button(
-                                    "header-inbox",
-                                    tr("common.inbox"),
-                                    crate::server_icons::INBOX,
-                                )
-                                .relative()
-                                .selected(self.inbox.is_open())
-                                .when(
-                                    self.inbox.dirty || self.inbox.unread_count() > 0,
-                                    |button| {
-                                        button.child(
-                                            div()
-                                                .absolute()
-                                                .right(px(3.))
-                                                .top(px(3.))
-                                                .size(px(6.))
-                                                .rounded(Theme::global(cx).radius)
-                                                .bg(colors.primary),
-                                        )
-                                    },
+                                    "global-message-search",
+                                    tr("common.quick_search"),
+                                    crate::server_icons::SEARCH,
                                 )
                                 .on_click(
-                                    cx.listener(|view, _, window, cx| {
-                                        view.toggle_inbox(window, cx)
+                                    cx.listener(move |view, _, window, cx| {
+                                        if width < 350. {
+                                            view.open_advanced_search(window, cx);
+                                        } else {
+                                            view.open_search(window, cx);
+                                        }
                                     }),
                                 ),
                             )
                             .child(
                                 gpui::canvas(
                                     move |bounds, _, _| {
-                                        if let Ok(mut stored) = inbox_trigger.lock() {
+                                        if let Ok(mut stored) = search_trigger.lock() {
                                             *stored = Some(bounds);
                                         }
                                     },
@@ -532,70 +602,7 @@ impl Workspace {
                                 .absolute()
                                 .inset_0(),
                             ),
-                    )
-                    .child(
-                        div()
-                            .w(px(
-                                (f32::from(window.viewport_size().width) * 0.28).clamp(90., 260.)
-                            ))
-                            .min_w(px(0.0))
-                            .debug_selector(|| "header-search".into())
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .when(!advanced_search_open, |bar| {
-                                bar.child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .child(Input::new(&self.search.query)),
-                                )
-                            })
-                            .when(advanced_search_open, |bar| {
-                                bar.child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .text_sm()
-                                        .text_color(colors.muted_foreground)
-                                        .child(tr("app.search_messages")),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .relative()
-                                    .flex_shrink_0()
-                                    .child(
-                                        icon_button(
-                                            "global-message-search",
-                                            tr("common.quick_search"),
-                                            crate::server_icons::SEARCH,
-                                        )
-                                        .on_click(
-                                            cx.listener(|view, _, window, cx| {
-                                                view.open_search(window, cx)
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        gpui::canvas(
-                                            move |bounds, _, _| {
-                                                if let Ok(mut stored) = search_trigger.lock() {
-                                                    *stored = Some(bounds);
-                                                }
-                                            },
-                                            |_, _, _, _| {},
-                                        )
-                                        .absolute()
-                                        .inset_0(),
-                                    ),
-                            ),
-                    )
-                    .when(crate::title_bar::client_controls(window), |bar| {
-                        bar.child(crate::title_bar::buttons(window, cx))
-                    }),
-            )
-            .child(self.workspace_columns(&layout, left_panel, show_members, window, cx))
+                    ))
     }
 
     fn workspace_columns(
@@ -640,6 +647,11 @@ impl Workspace {
                             cx,
                         ))
                         .child(self.invite_feedback(cx))
+                        .when(self.channel.is_none(), |center| center.child(
+                            div().h(px(44.)).flex_shrink_0().flex().items_center().justify_end()
+                                .px_3().border_b_1().border_color(Theme::global(cx).colors.border)
+                                .child(self.conversation_tools(layout.center, window, cx))
+                        ))
                         .child(if self.server.is_none() && self.channel.is_none() {
                             self.home_page(layout, cx).into_any_element()
                         } else {

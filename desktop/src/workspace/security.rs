@@ -680,7 +680,7 @@ impl Workspace {
         if self.server.is_none() {
             if let Some(dm) = self.pending_dm_restore.as_ref()
                 .and_then(|id| self.home.find_dm(id)) {
-                self.select_dm(dm, window, cx);
+                self.select_dm_restored(dm, window, cx);
             }
         }
         let active_server = self.server.as_ref().map(|server| server.id.clone());
@@ -936,6 +936,7 @@ impl Workspace {
         self.persist_navigation();
         self.flush_drafts();
         self.account_revision += 1;
+        self.title_history = Default::default();
         self.message_edits.clear();
         self.read_state = Default::default();
         self.account_remove_confirm = None;

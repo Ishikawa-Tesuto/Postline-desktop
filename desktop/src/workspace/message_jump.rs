@@ -93,6 +93,7 @@ impl Workspace {
     ) {
         if self.current_server_id() == Some(server_id) {
             if let Some(channel) = target.destination(&self.channels) {
+                if !channel.is_voice() { self.record_channel_navigation(&channel); }
                 self.open_resolved_server_message(target, channel, window, cx);
             } else {
                 self.pending_message_jump = Some(PendingMessageJump::ServerLayout(target));
@@ -112,6 +113,9 @@ impl Workspace {
             self.jump_to_voice_chat_message(Some(room), target.message_id, window, cx);
             return;
         }
+        self.record_title_navigation(super::title_navigation::Destination::Server {
+            id: server.id.clone(), channel: Some(target.channel_id.clone()),
+        });
         self.select_server_view(server, None, false, window, cx);
         self.pending_message_jump = Some(PendingMessageJump::ServerLayout(target));
     }

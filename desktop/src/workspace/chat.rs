@@ -191,6 +191,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap_3()
+                    .flex_1()
                     .min_w(px(0.0))
                     .child(channel_title(voice_room.unwrap_or(channel)).font_weight(gpui::FontWeight::BOLD))
                     .children(channel.topic.as_ref().map(|topic| {
@@ -217,6 +218,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .flex_1()
                     .min_w(px(0.0))
                     .children(self.conversation_portrait(cx))
                     .child(
@@ -233,7 +235,7 @@ impl Workspace {
                     .items_center()
                     .flex_shrink_0()
                     .gap_2()
-                    .when(!self.live && !self.connection.is_empty(), |tools| {
+                    .when(width >= 600. && !self.live && !self.connection.is_empty(), |tools| {
                         tools.child(
                             div()
                                 .text_xs()
@@ -246,7 +248,8 @@ impl Workspace {
                     .when(voice_room.is_none(), |tools| {
                         tools.children(self.older_history_button(HistoryView::Main, self.live, cx))
                     })
-                    .when(voice_room.is_some(), |tools| tools.child(self.voice_fullscreen_button(window))),
+                    .when(voice_room.is_some(), |tools| tools.child(self.voice_fullscreen_button(window)))
+                    .child(self.conversation_tools(width, window, cx)),
             );
 
         // The linked text channel shares the normal chat pipeline, but its

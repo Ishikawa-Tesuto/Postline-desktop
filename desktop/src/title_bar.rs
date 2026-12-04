@@ -1,5 +1,5 @@
 use gpui::{
-    div, prelude::*, px, App, CursorStyle, Decorations, MouseButton, ResizeEdge, Window,
+    div, prelude::*, px, AnyElement, App, CursorStyle, Decorations, MouseButton, ResizeEdge, Window,
     WindowControlArea,
 };
 use gpui_component::{button::ButtonVariants, Theme};
@@ -14,8 +14,8 @@ pub(crate) fn client_controls(window: &Window) -> bool {
             || matches!(window.window_decorations(), Decorations::Client { .. }))
 }
 
-pub(crate) fn drag_area(window: &Window) -> gpui::Stateful<gpui::Div> {
-    let area = div().id("postline-title-drag").h_full().min_w(px(0.));
+fn drag_area(window: &Window, id: &'static str) -> gpui::Stateful<gpui::Div> {
+    let area = div().id(id).h_full().min_w(px(0.));
     if !client_controls(window) {
         return area;
     }
@@ -78,34 +78,53 @@ pub(crate) fn buttons(window: &Window, cx: &App) -> gpui::Div {
         )
         .child(
             button("window-close", WindowControlArea::Close)
-                .danger()
                 .tooltip(tr("window.close_to_tray"))
                 .child(server_icons::action_icon(server_icons::CLOSE).size(px(14.)))
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(CloseToTray), cx)),
         )
 }
 
-pub(crate) fn login_bar(window: &Window, cx: &App) -> gpui::Div {
+pub(crate) const HEIGHT: f32 = 34.;
+
+/// Equal side reservations keep the title centered in the *window*, not in
+/// the space left over by asymmetric controls. Each blank region is draggable.
+pub(crate) fn bar(
+    window: &Window,
+    cx: &App,
+    left: Option<AnyElement>,
+    title: AnyElement,
+    right: Option<AnyElement>,
+) -> gpui::Div {
     let colors = Theme::global(cx).colors;
+    let controls = client_controls(window);
+    let reserve: f32 = if controls { 132. } else { 64. };
+    let side = reserve.min(f32::from(window.viewport_size().width) / 2.);
     div()
         .flex()
         .items_center()
         .flex_shrink_0()
-        .h(px(36.))
-        .pl_3()
-        .pr_1()
-        .bg(colors.sidebar)
+        .h(px(HEIGHT))
+        .bg(crate::appearance::themes::surface(
+            crate::appearance::themes::Surface::Toolbar, cx,
+        ))
         .border_b_1()
         .border_color(colors.border)
-        .child(
-            drag_area(window)
-                .flex_1()
-                .flex()
-                .items_center()
-                .child(PRODUCT_NAME),
-        )
-        .child(buttons(window, cx))
+        .child(div().flex().items_center().h_full().w(px(side)).flex_shrink_0()
+            .children(left)
+            .child(drag_area(window, "title-drag-left").flex_1()))
+        .child(drag_area(window, "title-drag-center")
+            .flex_1().flex().items_center().justify_center().overflow_hidden()
+            .child(title))
+        .child(div().flex().items_center().h_full().w(px(side)).flex_shrink_0()
+            .child(drag_area(window, "title-drag-right").flex_1())
+            .children(right)
+            .when(controls, |row| row.child(buttons(window, cx))))
 }
+
+pub(crate) fn login_bar(window: &Window, cx: &App) -> gpui::Div {
+    bar(window, cx, None, div().truncate().text_sm().child(PRODUCT_NAME).into_any_element(), None)
+}
+
 
 pub(crate) fn resize_handles(window: &Window) -> Vec<gpui::Stateful<gpui::Div>> {
     let Decorations::Client { tiling } = window.window_decorations() else {

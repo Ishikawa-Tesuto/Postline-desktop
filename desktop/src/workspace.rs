@@ -40,6 +40,7 @@ mod selection;
 mod server_settings;
 mod smooth_scroll;
 mod theme_workshop;
+mod title_navigation;
 mod updates;
 mod voice;
 mod voice_chat;
@@ -348,6 +349,7 @@ pub struct Workspace {
     read_state: read_state::ReadState,
     positions: HashMap<String, HistoryScrollBookmark>,
     pending_dm_restore: Option<String>,
+    title_history: title_navigation::TitleHistory,
     server_revision: u64,
     channel_revision: u64,
     presence_activity: Option<watch::Sender<bool>>,
@@ -606,6 +608,7 @@ impl Workspace {
             read_state: Default::default(),
             positions: HashMap::new(),
             pending_dm_restore: None,
+            title_history: Default::default(),
             server_revision: 0,
             channel_revision: 0,
             presence_activity: None,
@@ -1664,6 +1667,8 @@ impl Workspace {
     }
 
     fn select_server(&mut self, server: Server, window: &mut Window, cx: &mut Context<Self>) {
+        if self.server.as_ref().is_some_and(|active| active.id == server.id) { return; }
+        self.record_title_navigation(title_navigation::Destination::Server { id: server.id.clone(), channel: None });
         self.pending_message_jump = None;
         self.select_server_preferring(server, None, window, cx);
     }

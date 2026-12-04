@@ -416,15 +416,19 @@ impl Workspace {
         let open = self.inbox.open.as_ref()?;
         let progress = open.motion.frame(window, surface);
         let width = (f32::from(window.viewport_size().width) - 24.).clamp(200., 480.);
-        let height = (f32::from(window.viewport_size().height) - 62.).clamp(140., 700.);
+        let anchor = self.inbox.trigger.lock().ok().and_then(|bounds| *bounds);
+        let top = anchor.map_or(px(crate::title_bar::HEIGHT + 4.), |bounds| bounds.bottom() + px(4.));
+        let right = anchor.map_or(px(12.), |bounds| (window.viewport_size().width - bounds.right()).max(px(8.)));
+        let width = width.min((f32::from(window.viewport_size().width - right) - 8.).max(1.));
+        let height = (f32::from(window.viewport_size().height - top) - 12.).clamp(140., 700.);
         let colors = Theme::global(cx).colors;
         Some(
             div()
                 .id("inbox-popover")
                 .debug_selector(|| "inbox-popover".into())
                 .absolute()
-                .right(px(12.))
-                .top(px(44.))
+                .right(right)
+                .top(top)
                 .w(px(width))
                 .h(px(height))
                 .min_w(px(0.))

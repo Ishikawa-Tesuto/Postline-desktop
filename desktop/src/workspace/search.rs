@@ -423,7 +423,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn quick_search_layer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn quick_search_layer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let scope = self.search.scope;
         let current_server = self.server.is_some();
@@ -436,16 +436,18 @@ impl Workspace {
             .unwrap_or_default();
         let has_query = query_text.trim().chars().count() >= 2;
         let show_results = self.search.searched && self.search.applied.is_some();
-        // Match the search input edge in the 42px top bar. Keep the popup out of
-        // normal layout so opening it never resizes the workspace or the chat.
+        let anchor = self.popover_triggers.quick_search.lock().ok().and_then(|bounds| *bounds);
+        let top = anchor.map_or(px(crate::title_bar::HEIGHT + 44.), |bounds| bounds.bottom() + px(4.));
+        let right = anchor.map_or(px(12.), |bounds| (window.viewport_size().width - bounds.right()).max(px(8.)));
+        // Keep the popup outside normal layout and aligned with the live trigger.
         div()
             .id("postline-quick-search")
             .debug_selector(|| "postline-quick-search".into())
             .absolute()
-            .top(px(43.0))
-            .right(px(12.0))
+            .top(top)
+            .right(right)
             .w(px(325.0))
-            .max_w(gpui::relative(0.90))
+            .max_w(px((f32::from(window.viewport_size().width - right) - 8.).max(1.).min(325.)))
             .max_h(px(510.0))
             .p_2()
             .flex()
