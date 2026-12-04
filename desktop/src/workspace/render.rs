@@ -407,12 +407,7 @@ impl Workspace {
         } else {
             Panel::Conversations
         };
-        let layout = PanelLayout::for_window(
-            window.viewport_size().width.into(),
-            self.panel_widths(cx),
-            left_panel,
-            show_members,
-        );
+        let layout = self.workspace_panel_layout(window, cx, left_panel, show_members);
         div()
             .flex()
             .flex_col()
@@ -510,8 +505,8 @@ impl Workspace {
             )
     }
 
-    /// Conversation tools live alongside the conversation title, below the
-    /// native drag region. The search field stays at the right edge.
+    /// Conversation tools use the full shared header width, not chat width.
+    /// Member visibility and member resizing cannot move the search trigger.
     pub(super) fn conversation_tools(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let show_members = self.members_visible(window, cx);
         let colors = Theme::global(cx).colors;
@@ -614,53 +609,58 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        use crate::appearance::themes::{columns, Column, ThemeLibrary};
+        use crate::appearance::themes::{columns, Column, Side, ThemeLibrary};
         let positions = ThemeLibrary::layout(cx).positions;
-        div()
+        let navigation_column = self.left_navigation(layout.left, window, cx).into_any_element();
+        let navigation_handle = self.panel_handle(navigation, layout.left, layout.limit(navigation), cx).into_any_element();
+        let header = self.conversation_header(layout.conversation, window, cx).into_any_element();
+        let content = div()
             .flex()
             .flex_1()
+            .min_w(px(0.))
             .min_h(px(0.))
-            .children(columns(positions, members).into_iter().map(|slot| {
+            .children(columns(positions, members).into_iter().filter_map(|slot| {
                 match slot {
-                    Column::Navigation => self
-                        .left_navigation(layout.left, window, cx)
-                        .into_any_element(),
-                    Column::NavigationHandle => self
-                        .panel_handle(navigation, layout.left, layout.limit(navigation), cx)
-                        .into_any_element(),
-                    Column::Members => self.member_sidebar(layout.right, cx).into_any_element(),
-                    Column::MembersHandle => self
-                        .panel_handle(
-                            Panel::Members,
-                            layout.right,
-                            layout.limit(Panel::Members),
-                            cx,
-                        )
-                        .into_any_element(),
-                    Column::Center => div()
+                    Column::Navigation | Column::NavigationHandle => None,
+                    Column::Members => Some(self.member_sidebar(layout.right, cx).into_any_element()),
+                    Column::MembersHandle => Some(self.panel_handle(
+                        Panel::Members,
+                        layout.right,
+                        layout.limit(Panel::Members),
+                        cx,
+                    ).into_any_element()),
+                    Column::Center => Some(div()
                         .flex()
                         .flex_col()
                         .flex_1()
                         .min_w(px(0.))
                         .min_h(px(0.))
-                        .bg(crate::appearance::themes::surface(
-                            crate::appearance::themes::Surface::Canvas,
-                            cx,
-                        ))
                         .child(self.invite_feedback(cx))
-                        .when(self.channel.is_none(), |center| center.child(
-                            div().h(px(44.)).flex_shrink_0().flex().items_center().justify_end()
-                                .px_3().border_b_1().border_color(Theme::global(cx).colors.border)
-                                .child(self.conversation_tools(layout.center, window, cx))
-                        ))
                         .child(if self.server.is_none() && self.channel.is_none() {
                             self.home_page(layout, cx).into_any_element()
                         } else {
                             self.chat(layout.center, window, cx).into_any_element()
                         })
-                        .into_any_element(),
+                        .into_any_element()),
                 }
-            }))
+            }));
+        let conversation = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .bg(crate::appearance::themes::surface(
+                crate::appearance::themes::Surface::Canvas, cx,
+            ))
+            .child(header)
+            .child(content);
+        let row = div().flex().flex_1().min_h(px(0.)).min_w(px(0.));
+        if positions.navigation == Side::Left {
+            row.child(navigation_column).child(navigation_handle).child(conversation)
+        } else {
+            row.child(conversation).child(navigation_handle).child(navigation_column)
+        }
     }
 
     fn left_navigation(

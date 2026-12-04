@@ -1058,18 +1058,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use super::panels::{PanelLayout, RAIL_WIDTH};
+        use super::panels::RAIL_WIDTH;
         use crate::appearance::{
             themes::{Side, ThemeLibrary},
             Panel,
         };
 
         let width = f32::from(window.viewport_size().width);
-        let layout = PanelLayout::for_window(
-            width,
-            self.panel_widths(cx),
-            Panel::Channels,
-            self.members_visible(window, cx),
+        let layout = self.workspace_panel_layout(
+            window, cx, Panel::Channels, self.members_visible(window, cx),
         );
         let edge = RAIL_WIDTH + layout.left + 8.;
         let (x, corner) = match ThemeLibrary::layout(cx).positions.navigation {

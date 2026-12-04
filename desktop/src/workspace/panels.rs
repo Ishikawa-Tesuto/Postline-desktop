@@ -12,6 +12,7 @@ pub(super) struct PanelLayout {
     pub(super) left: f32,
     pub(super) right: f32,
     pub(super) center: f32,
+    pub(super) conversation: f32,
     left_limit: f32,
     right_limit: f32,
     friends_limit: f32,
@@ -24,13 +25,30 @@ impl PanelLayout {
         left_panel: Panel,
         members: bool,
     ) -> Self {
+        Self::for_window_with_stable_navigation(width, widths, left_panel, members, members)
+    }
+
+    fn for_window_with_stable_navigation(
+        width: f32,
+        widths: PanelWidths,
+        left_panel: Panel,
+        members: bool,
+        members_available: bool,
+    ) -> Self {
         let available =
             (width - RAIL_WIDTH - HANDLE_WIDTH * if members { 2.0 } else { 1.0 }).max(0.0);
         let center = (available * 0.5).min(320.0);
         let side_budget = available - center;
-        let left_limit = (side_budget
-            - if members {
-                Panel::Members.min_width().min(side_budget * 0.5)
+        // Use the same navigation budget with and without the optional members
+        // column. Otherwise a narrow window (especially navigation on the right)
+        // can still move the shared header when members are toggled.
+        let reserve_members = members || members_available;
+        let navigation_available = (width - RAIL_WIDTH
+            - HANDLE_WIDTH * if reserve_members { 2.0 } else { 1.0 }).max(0.0);
+        let navigation_budget = navigation_available - (navigation_available * 0.5).min(320.0);
+        let left_limit = (navigation_budget
+            - if reserve_members {
+                Panel::Members.min_width().min(navigation_budget * 0.5)
             } else {
                 0.0
             })
@@ -47,6 +65,7 @@ impl PanelLayout {
             left,
             right,
             center: available - left - right,
+            conversation: (width - RAIL_WIDTH - HANDLE_WIDTH - left).max(0.0),
             left_limit,
             right_limit,
             friends_limit,
@@ -72,6 +91,22 @@ pub(super) struct PanelDrag {
 }
 
 impl Workspace {
+    pub(super) fn workspace_panel_layout(
+        &self,
+        window: &gpui::Window,
+        cx: &Context<Self>,
+        navigation: Panel,
+        members: bool,
+    ) -> PanelLayout {
+        PanelLayout::for_window_with_stable_navigation(
+            window.viewport_size().width.into(),
+            self.panel_widths(cx),
+            navigation,
+            members,
+            self.has_member_panel(),
+        )
+    }
+
     pub(super) fn panel_widths(&self, cx: &Context<Self>) -> PanelWidths {
         let mut widths = crate::appearance::themes::ThemeLibrary::layout(cx).widths;
         if let Some(drag) = &self.panel_drag {
@@ -179,6 +214,34 @@ impl Workspace {
                 });
             }
             cx.notify();
+        }
+    }
+}
+
+#[cfg(test)]
+mod shared_header_tests {
+    use super::*;
+
+    #[test]
+    fn member_toggle_and_resize_preserve_navigation_and_header_widths() {
+        for navigation in [Panel::Channels, Panel::Conversations] {
+            for width in [380., 520., 640., 780., 1080., 1600.] {
+                let mut widths = PanelWidths::default();
+                widths.set(navigation, 320.);
+                let hidden = PanelLayout::for_window_with_stable_navigation(
+                    width, widths, navigation, false, true,
+                );
+                for member_width in [148., 220., 420.] {
+                    widths.set(Panel::Members, member_width);
+                    let visible = PanelLayout::for_window_with_stable_navigation(
+                        width, widths, navigation, true, true,
+                    );
+                    assert_eq!(hidden.left, visible.left);
+                    assert_eq!(hidden.conversation, visible.conversation);
+                    assert!(visible.center <= hidden.center);
+                    assert_eq!(visible.center + visible.right + HANDLE_WIDTH, visible.conversation);
+                }
+            }
         }
     }
 }

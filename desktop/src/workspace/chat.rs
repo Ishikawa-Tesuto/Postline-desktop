@@ -146,6 +146,103 @@ impl Workspace {
         cx.stop_propagation();
     }
 
+    /// The shared toolbar spans the chat and the optional member column.
+    /// Its width is independent of member visibility and member resizing.
+    pub(super) fn conversation_header(
+        &self,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = Theme::global(cx).colors;
+        let channel = self.channel.as_ref();
+        let voice_room = channel.and_then(|channel| self.voice_room_for_chat(&channel.id));
+        div()
+            .id("channel-toolbar")
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_shrink_0()
+            .h(px(44.0))
+            .gap_2()
+            .px_3()
+            .border_b_1()
+            .border_color(colors.border)
+            .when_some(channel.filter(|_| voice_room.is_none()), |header, channel| {
+                let channel_id = channel.id.clone();
+                header.on_drop(cx.listener(move |view, paths: &gpui::ExternalPaths, _, cx| {
+                    view.drop_attachment_paths(Surface::History, channel_id.clone(), paths, cx);
+                }))
+            })
+            .child(if let Some(channel) = channel.filter(|_| self.server.is_some()) {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(channel_title(voice_room.unwrap_or(channel)).font_weight(gpui::FontWeight::BOLD))
+                    .children(channel.topic.as_ref().map(|topic| {
+                        let text = topic.clone();
+                        div()
+                            .id("channel-topic")
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(text.clone())
+                                    .max_w(px(420.0))
+                                    .build(window, cx)
+                            })
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .border_l_1()
+                            .border_color(colors.border)
+                            .pl_3()
+                            .child(topic.lines().next().unwrap_or_default().to_owned())
+                    }))
+                    .into_any_element()
+            } else if let Some(channel) = channel {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .children(self.conversation_portrait(cx))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(channel.name.clone()),
+                    )
+                    .into_any_element()
+            } else {
+                div().flex_1().min_w(px(0.)).into_any_element()
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .when(channel.is_some() && width >= 600. && !self.live && !self.connection.is_empty(), |tools| {
+                        tools.child(
+                            div()
+                                .text_xs()
+                                .truncate()
+                                .max_w(px(150.0))
+                                .text_color(colors.muted_foreground)
+                                .child(self.connection.render()),
+                        )
+                    })
+                    .when(channel.is_some() && voice_room.is_none(), |tools| {
+                        tools.children(self.older_history_button(HistoryView::Main, self.live, cx))
+                    })
+                    .when(voice_room.is_some(), |tools| tools.child(self.voice_fullscreen_button(window)))
+                    .child(self.conversation_tools(width, window, cx)),
+            )
+    }
+
     pub(super) fn chat(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let area = div()
@@ -175,88 +272,11 @@ impl Workspace {
         };
 
         let voice_room = self.voice_room_for_chat(&channel.id);
-        let header = div()
-            .id("channel-toolbar")
-            .flex()
-            .items_center()
-            .justify_between()
-            .flex_shrink_0()
-            .h(px(44.0))
-            .gap_2()
-            .px_3()
-            .border_b_1()
-            .border_color(colors.border)
-            .child(if self.server.is_some() {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(channel_title(voice_room.unwrap_or(channel)).font_weight(gpui::FontWeight::BOLD))
-                    .children(channel.topic.as_ref().map(|topic| {
-                        let text = topic.clone();
-                        div()
-                            .id("channel-topic")
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(text.clone())
-                                    .max_w(px(420.0))
-                                    .build(window, cx)
-                            })
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_xs()
-                            .text_color(colors.muted_foreground)
-                            .border_l_1()
-                            .border_color(colors.border)
-                            .pl_3()
-                            .child(topic.lines().next().unwrap_or_default().to_owned())
-                    }))
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .children(self.conversation_portrait(cx))
-                    .child(
-                        div()
-                            .truncate()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child(channel.name.clone()),
-                    )
-                    .into_any_element()
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_shrink_0()
-                    .gap_2()
-                    .when(width >= 600. && !self.live && !self.connection.is_empty(), |tools| {
-                        tools.child(
-                            div()
-                                .text_xs()
-                                .truncate()
-                                .max_w(px(150.0))
-                                .text_color(colors.muted_foreground)
-                                .child(self.connection.render()),
-                        )
-                    })
-                    .when(voice_room.is_none(), |tools| {
-                        tools.children(self.older_history_button(HistoryView::Main, self.live, cx))
-                    })
-                    .when(voice_room.is_some(), |tools| tools.child(self.voice_fullscreen_button(window)))
-                    .child(self.conversation_tools(width, window, cx)),
-            );
-
         // The linked text channel shares the normal chat pipeline, but its
         // primary workspace is the Voice Stage. Its text remains available
         // through the chat popout until shared dock/pane rendering is wired.
         if let Some(room) = voice_room {
-            return area.child(header)
+            return area
                 .children(self.notice.iter().cloned().map(|text| notice(text, colors.danger)))
                 .child(self.voice_stage(room, width, window, cx));
         }
@@ -264,7 +284,7 @@ impl Workspace {
         let drop_channel = channel.id.clone();
         area.on_drop(cx.listener(move |view, paths: &gpui::ExternalPaths, _, cx| {
             view.drop_attachment_paths(Surface::History, drop_channel.clone(), paths, cx);
-        })).child(header)
+        }))
             .when(self.live && self.history.timeline.items().is_empty(), |area| {
                 area.child(
                     div()
