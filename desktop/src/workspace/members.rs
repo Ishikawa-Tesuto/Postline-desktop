@@ -174,7 +174,7 @@ impl Workspace {
             .flex_shrink_0()
             .w(px(width))
             .min_h(px(0.0))
-            .rounded(crate::appearance::themes::ThemeLibrary::frame_radius(cx, px(0.)))
+            .rounded(crate::appearance::themes::FrameTarget::Members.current(cx))
             .overflow_hidden()
             .bg(crate::appearance::themes::surface(
                 crate::appearance::themes::Surface::Panel,

@@ -11,7 +11,7 @@ use std::{
 };
 
 use postline_core::{
-    watch_channel, watch_presence, Api, GatewayEvent, History, Message,
+    watch_channel_measured, watch_presence, Api, GatewayEvent, History, Message,
     NotificationPreferences, PresenceEvent, Session, Timeline,
 };
 use tokio::{
@@ -133,6 +133,17 @@ impl ChannelStream {
         }
     }
 
+    /// Called with State locked: install the subscriber at the exact point
+    /// represented by the returned snapshot, before another event can arrive.
+    fn attach_view(&mut self, surface: ChannelView, tx: mpsc::Sender<GatewayEvent>) -> Option<History> {
+        let snapshot = self.cache.ready_snapshot();
+        if snapshot.is_none() {
+            self.cache.replay_to(&tx);
+        }
+        self.ui_updates[surface as usize] = Some(tx);
+        snapshot
+    }
+
     fn has_view(&self) -> bool {
         self.ui_updates.iter().flatten().any(|ui| !ui.is_closed())
     }
@@ -186,6 +197,16 @@ impl ChannelCache {
             let keep_from = self.timeline.items().len() - MAX_CHANNEL_MESSAGES;
             let recent = self.timeline.items()[keep_from..].to_vec();
             self.timeline.replace(recent);
+        }
+    }
+
+    /// Only a live, subscribed channel can provide an immediate history.
+    /// Called under the account-state lock, before registering the UI receiver.
+    fn ready_snapshot(&self) -> Option<History> {
+        if self.has_snapshot && matches!(&self.status, ChannelStatus::Ready) {
+            Some(History { items: self.timeline.items().to_vec() })
+        } else {
+            None
         }
     }
 
@@ -514,7 +535,7 @@ impl BackgroundGateway {
         channel_id: String,
         server_id: Option<String>,
         surface: ChannelView,
-    ) -> mpsc::Receiver<GatewayEvent> {
+    ) -> (Option<History>, mpsc::Receiver<GatewayEvent>) {
         let (tx, rx) = mpsc::channel(256);
         let current = self.current_state();
         let mut state = current.lock().unwrap();
@@ -522,16 +543,18 @@ impl BackgroundGateway {
         if !state.session.as_ref().is_some_and(|active| {
             active.details.id == session.details.id && active.user.id == session.user.id
         }) {
-            return rx;
+            return (None, rx);
         }
         if state.channels.get(&channel_id).is_some_and(|channel| {
             channel.session_id == session.details.id && !channel.worker.is_finished()
         }) {
             state.touch_channel(&channel_id);
             let channel = state.channels.get_mut(&channel_id).unwrap();
-            channel.cache.replay_to(&tx);
-            channel.ui_updates[surface as usize] = Some(tx);
-            return rx;
+            // Extract the ready snapshot and install the receiver atomically.
+            // All later deltas follow it in the queue; do not enqueue the same
+            // snapshot again or let a deferred replay replace fresh UI state.
+            let snapshot = channel.attach_view(surface, tx);
+            return (snapshot, rx);
         }
         state.forget_channel(&channel_id);
         while state.channels.len() >= MAX_LIVE_CHANNELS {
@@ -547,7 +570,13 @@ impl BackgroundGateway {
         let stream_id = channel_id.clone();
         let session_id = session.details.id.clone();
         let worker = self.runtime.spawn(async move {
-            let stream = watch_channel(api, session, stream_id.clone(), network_tx);
+            let timing: Option<postline_core::ChannelTiming> = gpui::postline_perf::timer().map(|_| {
+                let report: postline_core::ChannelTiming = |name, started| {
+                    gpui::postline_perf::record_since(name, Some(started));
+                };
+                report
+            });
+            let stream = watch_channel_measured(api, session, stream_id.clone(), network_tx, timing);
             tokio::pin!(stream);
             let publish = |event| {
                 let Some(arc) = weak_state.upgrade() else { return false; };
@@ -585,7 +614,7 @@ impl BackgroundGateway {
             cache: ChannelCache::default(),
         });
         state.touch_channel(&channel_id);
-        rx
+        (None, rx)
     }
 
     /// UI navigation detaches only the receiver; the socket continues in the
@@ -1044,6 +1073,48 @@ mod tests {
         stream.cache.replay_to(&reopened_tx);
         assert!(matches!(reopened_rx.try_recv(), Ok(GatewayEvent::ChannelUnavailable)));
         assert!(reopened_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn immediate_snapshot_requires_a_ready_stream_and_contains_latest_deltas() {
+        let mut cache = ChannelCache::default();
+        assert!(cache.ready_snapshot().is_none());
+        cache.record(&GatewayEvent::Snapshot(History { items: vec![message(1, "old")] }));
+        cache.record(&GatewayEvent::Delta(Delta::Update(message(1, "new"))));
+        assert_eq!(cache.ready_snapshot().unwrap().items[0].content, "new");
+        cache.record(&GatewayEvent::Retrying("offline".into()));
+        assert!(cache.ready_snapshot().is_none());
+        cache.record(&GatewayEvent::Snapshot(History { items: vec![] }));
+        assert!(cache.ready_snapshot().unwrap().items.is_empty());
+        cache.record(&GatewayEvent::ChannelUnavailable);
+        assert!(cache.ready_snapshot().is_none());
+        cache.record(&GatewayEvent::SessionEnded);
+        assert!(cache.ready_snapshot().is_none());
+    }
+
+    #[test]
+    fn immediate_attachment_delivers_only_subsequent_events() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut stream = ChannelStream {
+            session_id: "session".into(), server_id: None, generation: 1,
+            worker: runtime.spawn(std::future::pending::<()>()).abort_handle(),
+            ui_updates: [None, None], cache: ChannelCache::default(),
+        };
+        stream.publish(GatewayEvent::Snapshot(History { items: vec![message(1, "before")] }));
+        let (tx, mut rx) = mpsc::channel(8);
+        let snapshot = stream.attach_view(ChannelView::Main, tx).unwrap();
+        assert_eq!(snapshot.items[0].content, "before");
+        assert!(rx.try_recv().is_err(), "snapshot must not be replayed twice");
+        stream.publish(GatewayEvent::Delta(Delta::Update(message(1, "after"))));
+        let GatewayEvent::Delta(Delta::Update(updated)) = rx.try_recv().unwrap() else {
+            panic!("the next queued event must be the live update");
+        };
+        assert_eq!(updated.content, "after");
+        stream.publish(GatewayEvent::ChannelUnavailable);
+        assert!(matches!(rx.try_recv(), Ok(GatewayEvent::ChannelUnavailable)));
+        let (tx, mut rx) = mpsc::channel(8);
+        assert!(stream.attach_view(ChannelView::VoiceChat, tx).is_none());
+        assert!(matches!(rx.try_recv(), Ok(GatewayEvent::ChannelUnavailable)));
     }
 
     #[test]

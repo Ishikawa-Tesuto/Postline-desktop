@@ -506,12 +506,14 @@ impl Workspace {
             return;
         };
         if self.home.loading {
+            self.startup_prefetch.home_started();
             // An explicit post-mutation refresh must not be lost to a pending
             // request started before the mutation. Coalesce to one rerun.
             self.home.refresh_queued = true;
             return;
         }
         if self.home.busy { return; }
+        self.startup_prefetch.home_started();
         self.home.loading = true;
         self.home.refresh_queued = false;
         self.home.refresh_pending = 3;
@@ -526,7 +528,9 @@ impl Workspace {
         let friend_session = session.clone();
         let task = self.runtime.spawn(async move {
             let started = Instant::now();
+            let perf = gpui::postline_perf::span("network.home_friends");
             let result = api.friends(&friend_session).await;
+            drop(perf);
             (result, started.elapsed(), Instant::now())
         });
         cx.spawn_in(window, async move |view, cx| {
@@ -567,7 +571,9 @@ impl Workspace {
         let dm_session = session.clone();
         let task = self.runtime.spawn(async move {
             let started = Instant::now();
+            let perf = gpui::postline_perf::span("network.home_dms");
             let result = api.direct_messages(&dm_session).await;
+            drop(perf);
             (result, started.elapsed(), Instant::now())
         });
         cx.spawn_in(window, async move |view, cx| {
@@ -621,7 +627,9 @@ impl Workspace {
         let api = self.api.clone();
         let task = self.runtime.spawn(async move {
             let started = Instant::now();
+            let perf = gpui::postline_perf::span("network.home_folders");
             let result = api.dm_folders(&session).await;
+            drop(perf);
             (result, started.elapsed(), Instant::now())
         });
         cx.spawn_in(window, async move |view, cx| {
@@ -1033,6 +1041,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.record_title_navigation(super::title_navigation::Destination::Dm(dm.id.clone()));
+        if self.live && self.server.is_none() && self.home.view == HomeView::Chats
+            && self.channel.as_ref().is_some_and(|channel| channel.id == dm.id) {
+            return;
+        }
         self.select_dm_restored(dm, window, cx);
     }
 

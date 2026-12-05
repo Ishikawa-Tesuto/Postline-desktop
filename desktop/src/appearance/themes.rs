@@ -282,17 +282,156 @@ impl ControlAppearance {
         Ok(())
     }
 }
+/// Optional per-mode surface colors. Missing values inherit the base palette.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SurfacePalette {
+    pub panel_start: Option<String>,
+    pub panel_end: Option<String>,
+    pub toolbar_start: Option<String>,
+    pub toolbar_end: Option<String>,
+}
+impl SurfacePalette {
+    pub fn values(&self) -> [&Option<String>; 4] {
+        [&self.panel_start, &self.panel_end, &self.toolbar_start, &self.toolbar_end]
+    }
+    pub fn set(&mut self, index: usize, value: Option<String>) {
+        *match index {
+            0 => &mut self.panel_start,
+            1 => &mut self.panel_end,
+            2 => &mut self.toolbar_start,
+            _ => &mut self.toolbar_end,
+        } = value;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SurfaceAppearance {
+    pub canvas_angle: u16,
+    pub panel_angle: u16,
+    pub toolbar_angle: u16,
+    pub panel_lift: Option<u8>,
+    pub toolbar_lift: Option<u8>,
+    pub light: SurfacePalette,
+    pub dark: SurfacePalette,
+}
+impl Default for SurfaceAppearance {
+    fn default() -> Self {
+        Self {
+            canvas_angle: 135, panel_angle: 180, toolbar_angle: 180,
+            panel_lift: None, toolbar_lift: None,
+            light: SurfacePalette::default(), dark: SurfacePalette::default(),
+        }
+    }
+}
+impl SurfaceAppearance {
+    pub fn lift(&self, toolbar: bool, gloss: bool) -> u8 {
+        if toolbar { self.toolbar_lift.unwrap_or(if gloss { 18 } else { 0 }) }
+        else { self.panel_lift.unwrap_or(if gloss { 7 } else { 0 }) }
+    }
+    fn validate(&self) -> Result<(), String> {
+        if [self.canvas_angle, self.panel_angle, self.toolbar_angle].into_iter().any(|v| v > 360)
+            || [self.panel_lift, self.toolbar_lift].into_iter().flatten().any(|v| v > 100) {
+            return Err(tr("themes.invalid_surface_parameters").into());
+        }
+        if self.light.values().into_iter().chain(self.dark.values()).flatten().any(|v| parse_hex(v).is_none()) {
+            return Err(tr("themes.invalid_surface_color").into());
+        }
+        Ok(())
+    }
+}
+/// Optional geometry for individual frame types. None retains the previous
+/// shared frame / component radius, including for imported version-1 themes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrameTarget { Navigation, Members, Dock, VoiceTile, VoiceChat }
+impl FrameTarget {
+    pub const ALL: [Self; 5] = [Self::Navigation, Self::Members, Self::Dock, Self::VoiceTile, Self::VoiceChat];
+    pub fn label(self) -> &'static str {
+        tr(match self {
+            Self::Navigation => "themes.frame_navigation",
+            Self::Members => "themes.frame_members",
+            Self::Dock => "themes.frame_dock",
+            Self::VoiceTile => "themes.frame_voice_tile",
+            Self::VoiceChat => "themes.frame_voice_chat",
+        })
+    }
+    pub fn radius(self, document: &Document) -> u8 {
+        let g = &document.geometry;
+        let inherited = match self {
+            Self::Navigation | Self::Members => g.frame_radius.unwrap_or(0),
+            Self::Dock => g.frame_radius.unwrap_or(g.radius),
+            Self::VoiceTile => g.radius,
+            Self::VoiceChat => g.frame_radius.unwrap_or(g.large_radius),
+        };
+        document.components.frames.get(self).unwrap_or(inherited)
+    }
+    pub fn current(self, cx: &App) -> gpui::Pixels {
+        gpui::px(f32::from(self.radius(cx.global::<ThemeLibrary>().effective_ref())))
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct FrameAppearance {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub navigation: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub members: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dock: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_tile: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_chat: Option<u8>,
+}
+impl FrameAppearance {
+    pub fn get(&self, target: FrameTarget) -> Option<u8> {
+        match target {
+            FrameTarget::Navigation => self.navigation,
+            FrameTarget::Members => self.members,
+            FrameTarget::Dock => self.dock,
+            FrameTarget::VoiceTile => self.voice_tile,
+            FrameTarget::VoiceChat => self.voice_chat,
+        }
+    }
+    pub fn set(&mut self, target: FrameTarget, radius: Option<u8>) {
+        let slot = match target {
+            FrameTarget::Navigation => &mut self.navigation,
+            FrameTarget::Members => &mut self.members,
+            FrameTarget::Dock => &mut self.dock,
+            FrameTarget::VoiceTile => &mut self.voice_tile,
+            FrameTarget::VoiceChat => &mut self.voice_chat,
+        };
+        *slot = radius;
+    }
+    fn is_default(&self) -> bool { *self == Self::default() }
+    fn validate(&self) -> Result<(), String> {
+        if FrameTarget::ALL.into_iter().any(|target| self.get(target).is_some_and(|radius| radius > 32)) {
+            return Err(tr("themes.invalid_geometry").into());
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Components {
     pub menu: PopupAppearance,
     pub popover: PopupAppearance,
     pub controls: ControlAppearance,
+    #[serde(skip_serializing_if = "surface_defaults")]
+    pub surfaces: SurfaceAppearance,
+    #[serde(skip_serializing_if = "FrameAppearance::is_default")]
+    pub frames: FrameAppearance,
+}
+fn surface_defaults(style: &SurfaceAppearance) -> bool {
+    *style == SurfaceAppearance::default()
 }
 impl Default for Components {
     fn default() -> Self {
         Self {
             controls: ControlAppearance::default(),
+            surfaces: SurfaceAppearance::default(),
+            frames: FrameAppearance::default(),
             menu: PopupAppearance::default(),
             popover: PopupAppearance {
                 padding: 16,
@@ -305,7 +444,9 @@ impl Components {
     fn validate(&self) -> Result<(), String> {
         self.menu.validate()?;
         self.popover.validate()?;
-        self.controls.validate()
+        self.controls.validate()?;
+        self.surfaces.validate()?;
+        self.frames.validate()
     }
 }
 
@@ -690,33 +831,39 @@ pub(crate) enum Surface {
 }
 pub(crate) fn surface(kind: Surface, cx: &App) -> Background {
     let doc = cx.global::<ThemeLibrary>().effective_ref();
-    let p = doc.palette(Theme::global(cx).mode.is_dark());
-    match kind {
-        Surface::Canvas if p.get("background") != p.get("gradient") => linear_gradient(
-            135.,
-            linear_color_stop(p.color("background"), 0.),
-            linear_color_stop(p.color("gradient"), 1.),
-        )
-        .into(),
-        Surface::Panel | Surface::Toolbar if doc.geometry.gloss => {
-            let mut rgba = Rgba::from(p.color("panel"));
-            let lift = if matches!(kind, Surface::Toolbar) {
-                0.18
-            } else {
-                0.07
-            };
-            rgba.r += (1. - rgba.r) * lift;
-            rgba.g += (1. - rgba.g) * lift;
-            rgba.b += (1. - rgba.b) * lift;
-            linear_gradient(
-                180.,
-                linear_color_stop(rgba, 0.),
-                linear_color_stop(p.color("panel"), 1.),
-            )
-            .into()
-        }
-        Surface::Canvas => p.color("background").into(),
-        _ => p.color("panel").into(),
+    surface_for(kind, doc, Theme::global(cx).mode.is_dark())
+}
+
+/// Used by the real workspace and the workshop's surface samples alike.
+pub(crate) fn surface_colors(kind: Surface, doc: &Document, dark: bool) -> (Hsla, Hsla, u16) {
+    let p = doc.palette(dark);
+    let style = &doc.components.surfaces;
+    if matches!(kind, Surface::Canvas) {
+        return (p.color("background"), p.color("gradient"), style.canvas_angle);
+    }
+    let toolbar = matches!(kind, Surface::Toolbar);
+    let overrides = if dark { &style.dark } else { &style.light };
+    let (start, end, angle) = if toolbar {
+        (&overrides.toolbar_start, &overrides.toolbar_end, style.toolbar_angle)
+    } else {
+        (&overrides.panel_start, &overrides.panel_end, style.panel_angle)
+    };
+    let base = p.color("panel");
+    let lift = f32::from(style.lift(toolbar, doc.geometry.gloss)) / 100.;
+    let lifted = if lift == 0. { base } else {
+        let mut rgba = Rgba::from(base);
+        rgba.r += (1. - rgba.r) * lift;
+        rgba.g += (1. - rgba.g) * lift;
+        rgba.b += (1. - rgba.b) * lift;
+        rgba.into()
+    };
+    (start.as_deref().and_then(parse_hex).unwrap_or(lifted),
+        end.as_deref().and_then(parse_hex).unwrap_or(base), angle)
+}
+pub(crate) fn surface_for(kind: Surface, doc: &Document, dark: bool) -> Background {
+    let (start, end, angle) = surface_colors(kind, doc, dark);
+    if start == end { start.into() } else {
+        linear_gradient(f32::from(angle), linear_color_stop(start, 0.), linear_color_stop(end, 1.)).into()
     }
 }
 fn read_limited(path: &Path) -> io::Result<Vec<u8>> {
@@ -807,6 +954,32 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn surface_defaults_preserve_legacy_themes_and_overrides_round_trip() {
+        let mut legacy: Document = serde_json::from_value(serde_json::to_value(aero()).unwrap()).unwrap();
+        assert_eq!(legacy.components.surfaces, SurfaceAppearance::default());
+        assert_eq!(legacy.components.surfaces.lift(false, true), 7);
+        assert_eq!(legacy.components.surfaces.lift(true, true), 18);
+        assert_eq!(paper().components.surfaces.lift(true, false), 0);
+        legacy.components.surfaces.toolbar_lift = Some(0);
+        legacy.components.surfaces.dark.toolbar_start = Some("#123456".into());
+        legacy.components.surfaces.toolbar_angle = 90;
+        let (start, _, angle) = surface_colors(Surface::Toolbar, &legacy, true);
+        assert_eq!(start, parse_hex("#123456").unwrap());
+        assert_eq!(angle, 90);
+        assert_eq!(legacy.components.surfaces.lift(true, true), 0);
+        assert!(legacy.validate().is_ok());
+        let restored: Document = serde_json::from_slice(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(restored, legacy);
+        legacy.components.surfaces.canvas_angle = 361;
+        assert!(legacy.validate().is_err());
+        legacy.components.surfaces.canvas_angle = 135;
+        legacy.components.surfaces.panel_lift = Some(101);
+        assert!(legacy.validate().is_err());
+        legacy.components.surfaces.panel_lift = None;
+        legacy.components.surfaces.light.panel_end = Some("invalid".into());
+        assert!(legacy.validate().is_err());
+    }
     #[test]
     fn previous_component_themes_inherit_controls_and_validate_control_overrides() {
         let mut previous = serde_json::to_value(aero()).unwrap();
@@ -1011,4 +1184,25 @@ mod tests {
         );
         assert!(base.radius.is_none());
     }
+    #[test]
+    fn frame_targets_inherit_independently_and_round_trip() {
+        let mut doc = aero();
+        assert_eq!(FrameTarget::Dock.radius(&doc), doc.geometry.radius);
+        assert_eq!(FrameTarget::VoiceChat.radius(&doc), doc.geometry.large_radius);
+        doc.geometry.frame_radius = Some(14);
+        assert_eq!(FrameTarget::Dock.radius(&doc), 14);
+        doc.components.frames.set(FrameTarget::Dock, Some(0));
+        assert_eq!(FrameTarget::Dock.radius(&doc), 0);
+        assert_eq!(FrameTarget::VoiceChat.radius(&doc), 14);
+        assert_eq!(FrameTarget::VoiceTile.radius(&doc), doc.geometry.radius);
+        let encoded = serde_json::to_string(&doc).unwrap();
+        let decoded: Document = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.components.frames, doc.components.frames);
+        doc.components.frames.set(FrameTarget::Dock, None);
+        assert_eq!(FrameTarget::Dock.radius(&doc), 14);
+        doc.components.frames.set(FrameTarget::Dock, Some(33));
+        assert!(doc.validate().is_err());
+        assert!(FrameTarget::ALL.into_iter().all(|target| target.radius(&paper()) == 0));
+    }
+
 }

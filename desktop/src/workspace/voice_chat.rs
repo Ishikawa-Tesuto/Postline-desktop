@@ -219,14 +219,13 @@ impl Workspace {
         self.voice_chat.generation = self.voice_chat.generation.wrapping_add(1);
         let generation = self.voice_chat.generation;
         let account_revision = self.account_revision;
-        let mut receiver = self.background.attach_channel(
+        let (cached, mut receiver) = self.background.attach_channel(
             self.api.clone(), session, id, self.voice_chat.server_id.clone(), ChannelView::VoiceChat,
         );
-        // The hot history is already queued when attach_channel returns.
-        // Paint it on the first frame instead of showing a loading placeholder.
-        while let Ok(event) = receiver.try_recv() {
-            if !self.apply_voice_chat_event(event, window, cx) { return; }
+        if let Some(history) = cached {
+            if !self.apply_voice_chat_event(GatewayEvent::Snapshot(history), window, cx) { return; }
         }
+        // Subsequent events use the same ordered receiver as the main chat.
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = receiver.recv().await {
                 let result = this.update_in(cx, |view, window, cx| {
@@ -475,7 +474,7 @@ impl Workspace {
             .top(px(y)).left(px(x))
             .w(px(width)).h(px(height))
             .flex().flex_col().min_h(px(0.0))
-            .rounded(themes::ThemeLibrary::frame_radius(cx, theme.radius_lg))
+            .rounded(themes::FrameTarget::VoiceChat.current(cx))
             .bg(themes::surface(themes::Surface::Canvas, cx))
             .overflow_hidden()
             .border_1().border_color(colors.border)

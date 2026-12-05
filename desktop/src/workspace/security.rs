@@ -427,10 +427,15 @@ impl Workspace {
         let Some(session) = self.background.session() else {
             if !self.account_add_mode {
                 self.restore_login(window, cx);
+            } else {
+                self.restore_pending = false;
+                cx.notify();
             }
             return;
         };
         self.login_pending = true;
+        self.restore_pending = true;
+        cx.notify();
         let api = self.background.api().unwrap_or_else(|| self.api.clone());
         self.api = api.clone();
         let already_saved = self.security.saved;
@@ -443,6 +448,7 @@ impl Workspace {
             let result = request.await;
             let _ = view.update_in(cx, |view, window, cx| {
                 view.login_pending = false;
+                view.restore_pending = false;
                 match result {
                     Ok((session, Ok(servers))) => {
                         view.open_session(session, servers, already_saved, window, cx);
@@ -473,6 +479,7 @@ impl Workspace {
         let selected = match accounts::selected(&api) {
             Ok(record) => record,
             Err(error) => {
+                self.restore_pending = false;
                 self.restore_retry = true;
                 self.notice = Some(format!("Postline account directory: {error:#}"));
                 cx.notify();
@@ -485,28 +492,54 @@ impl Workspace {
             .unwrap_or_else(|| api.credential_key());
         let selected_user_id = selected.as_ref().map(|record| record.user_id.clone());
         let expected_user_id = selected_user_id.clone();
+        let saved_server = selected_user_id.as_deref()
+            .and_then(|id| navigation::load(&api, id).ok().flatten())
+            .and_then(|nav| nav.server_id);
+        self.restore_server_hint = saved_server.is_some();
+        // Only prefetch on a cold restore. Parked accounts already have their
+        // own invalidation stream; don't race an account-switch replay.
+        let startup_server = saved_server.filter(|_| self.account_revision == 0
+            && self.background.session().is_none());
         self.login_pending = true;
         self.restore_pending = true;
         self.restore_retry = false;
         self.notice = None;
         let runtime = self.runtime.clone();
+        let restore_started = gpui::postline_perf::timer();
+        let keyring_started = gpui::postline_perf::timer();
         let read = cx.read_credentials(&key);
         cx.spawn_in(window, async move |view, cx| {
-            let result = match read.await {
+            let credential = read.await;
+            gpui::postline_perf::record_since("session.keyring_read", keyring_started);
+            let result = match credential {
                 Ok(Some((_, secret))) => match String::from_utf8(secret) {
                     Ok(secret) => runtime
                         .spawn({
                             let api = api.clone();
                             async move {
-                                let session = api.restore_session(secret).await?;
+                                let refresh_started = gpui::postline_perf::timer();
+                                let restored = api.restore_session(secret).await;
+                                gpui::postline_perf::record_since("session.token_refresh", refresh_started);
+                                let session = restored?;
                                 if let Some(expected) = expected_user_id.as_deref() {
                                     anyhow::ensure!(
                                         session.user.id == expected,
                                         "Saved credential belongs to another Postline account"
                                     );
                                 }
-                                let servers = api.servers(&session).await?;
-                                Ok(Some((session, servers)))
+                                gpui::postline_perf::mark("startup.session_verified");
+                                // Start the saved server's authorized layout alongside
+                                // the server list; never wait for it before opening UI.
+                                let startup_layout = startup_server.map(|id| {
+                                    gpui::postline_perf::mark("startup.layout_request_started");
+                                    super::channel_layout::StartupLayoutRequest::start(
+                                        api.clone(), session.clone(), id,
+                                    )
+                                });
+                                let servers_started = gpui::postline_perf::timer();
+                                let servers = api.servers(&session).await;
+                                gpui::postline_perf::record_since("session.server_list", servers_started);
+                                Ok(Some((session, servers?, startup_layout)))
                             }
                         })
                         .await
@@ -519,6 +552,7 @@ impl Workspace {
                     "security.the_system_keyring_is_unavailable"
                 ))),
             };
+            gpui::postline_perf::record_since("session.restore_request", restore_started);
             let ended = result.as_ref().err().is_some_and(is_unauthorized);
             let missing = matches!(&result, Ok(None));
             if ended || (missing && !legacy) {
@@ -533,7 +567,7 @@ impl Workspace {
             }
             let mut migrated = false;
             if legacy {
-                if let Ok(Some((session, _))) = &result {
+                if let Ok(Some((session, _, _))) = &result {
                     // Commit the new key and directory BEFORE deleting the old key.
                     let scoped_key = accounts::credential_key(&api, &session.user.id);
                     let wrote = match cx.update(|_, cx| {
@@ -562,7 +596,8 @@ impl Workspace {
                 view.restore_pending = false;
                 view.saved_accounts = accounts::list(&view.api).unwrap_or_default();
                 match result {
-                    Ok(Some((session, servers))) => {
+                    Ok(Some((session, servers, startup_layout))) => {
+                        view.startup_layout = startup_layout;
                         view.open_session(session, servers, true, window, cx);
                         view.security.legacy_credential = legacy && !migrated;
                     }
@@ -596,7 +631,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let _perf = gpui::postline_perf::span("session.open_ui");
         self.login_pending = false;
+        self.restore_pending = false;
         self.restore_retry = false;
         self.notice = None;
         self.auth_info = None;
@@ -676,6 +713,9 @@ impl Workspace {
         if let Some(navigation) = navigation {
             self.restore_navigation(navigation, window, cx);
         }
+        // If the server was removed, the saved selection changed, or navigation
+        // couldn't be read, the speculative task is not used and is aborted.
+        self.startup_layout = None;
         // A cached DM can be restored before the HTTP reconciliation finishes.
         if self.server.is_none() {
             if let Some(dm) = self.pending_dm_restore.as_ref()
@@ -683,9 +723,23 @@ impl Workspace {
                 self.select_dm_restored(dm, window, cx);
             }
         }
-        let active_server = self.server.as_ref().map(|server| server.id.clone());
-        self.prewarm_server_layouts(active_server.as_deref(), cx);
-        self.refresh_home(window, cx);
+        // Give the visible channel (or Home/DM restoration) a head start.
+        // Home is still loaded immediately when it is the selected surface.
+        // The fallback also covers rules, empty servers and network failures.
+        self.startup_prefetch.begin(self.server.is_some());
+        if !self.startup_prefetch.home_deferred() {
+            self.refresh_home(window, cx);
+        }
+        let revision = self.account_revision;
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |view, cx| {
+            executor.timer(Duration::from_secs(5)).await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.account_revision == revision {
+                    view.finish_startup_prefetch(window, cx);
+                }
+            });
+        }).detach();
         self.start_home_refresh(window, cx);
         if std::env::var_os("POSTLINE_PERF_DEBUG").is_some() {
             eprintln!("Postline perf: open_session navigation setup: {:?}", started.elapsed());
@@ -702,6 +756,7 @@ impl Workspace {
         if let Some(identifier) = self.pending_external_invite.take() {
             self.open_external_invite(identifier, window, cx);
         }
+        gpui::postline_perf::first_session();
         if !saved {
             self.notice = Some(
                 tr("security.your_session_lasts_until_you_close_the_app_the_keyring_is_unavailable")
@@ -936,6 +991,9 @@ impl Workspace {
         self.persist_navigation();
         self.flush_drafts();
         self.account_revision += 1;
+        self.startup_prefetch = Default::default();
+        self.startup_layout = None;
+        self.restore_server_hint = false;
         self.title_history = Default::default();
         self.message_edits.clear();
         self.read_state = Default::default();
@@ -997,6 +1055,7 @@ impl Workspace {
         self.presence_mode = "online".into();
         self.own_effective_presence = None;
         self.session = None;
+        self.restore_pending = false;
         self.embed_drafts.clear();
         self.embed_editor = None;
         self.security = SecurityState::default();

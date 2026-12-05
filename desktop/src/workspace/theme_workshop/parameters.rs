@@ -1,6 +1,7 @@
 use super::*;
 
-pub(super) const COLOR_COUNT: usize = COLOR_KEYS.len() + 15;
+pub(super) const SURFACE_COLOR_START: usize = COLOR_KEYS.len() + 15;
+pub(super) const COLOR_COUNT: usize = SURFACE_COLOR_START + 4;
 
 impl Section {
     pub(super) fn color_range(self) -> std::ops::Range<usize> {
@@ -9,8 +10,9 @@ impl Section {
             Self::Palette => 0..base,
             Self::Menus => base..base + 4,
             Self::Popovers => base + 4..base + 8,
-            Self::Controls => base + 8..COLOR_COUNT,
-            Self::Layout | Self::Geometry => 0..0,
+            Self::Controls => base + 8..SURFACE_COLOR_START,
+            Self::Surfaces => SURFACE_COLOR_START..COLOR_COUNT,
+            Self::Layout | Self::Geometry | Self::Frames => 0..0,
         }
     }
 }
@@ -19,7 +21,7 @@ impl Metric {
     pub(super) fn range(self) -> (f32, f32) {
         match self {
             Self::Radius | Self::Control(ControlMetric::Radius) => (0., 24.),
-            Self::LargeRadius | Self::FrameRadius | Self::Presence | Self::Popup(_, PopupMetric::Radius) => (0., 32.),
+            Self::LargeRadius | Self::FrameRadius | Self::Presence | Self::Frame(_) | Self::Popup(_, PopupMetric::Radius) => (0., 32.),
             Self::Font => (12., 22.),
             Self::Width(panel) => (panel.min_width(), panel.max_width()),
             Self::Popup(_, PopupMetric::Row) => (24., 48.),
@@ -28,6 +30,8 @@ impl Metric {
             Self::Control(ControlMetric::Height) => (28., 44.),
             Self::Control(ControlMetric::Row) => (32., 52.),
             Self::Control(ControlMetric::Padding) => (0., 20.),
+            Self::Surface(SurfaceMetric::PanelLift | SurfaceMetric::ToolbarLift) => (0., 100.),
+            Self::Surface(_) => (0., 360.),
         }
     }
 
@@ -39,6 +43,17 @@ impl Metric {
             Self::Presence => document.geometry.presence_radius.into(),
             Self::Font => document.geometry.font_size.into(),
             Self::Width(panel) => document.layout.widths.get(panel),
+            Self::Frame(target) => return document.components.frames.get(target).map(f32::from),
+            Self::Surface(metric) => {
+                let style = &document.components.surfaces;
+                match metric {
+                    SurfaceMetric::CanvasAngle => style.canvas_angle.into(),
+                    SurfaceMetric::PanelAngle => style.panel_angle.into(),
+                    SurfaceMetric::ToolbarAngle => style.toolbar_angle.into(),
+                    SurfaceMetric::PanelLift => return style.panel_lift.map(f32::from),
+                    SurfaceMetric::ToolbarLift => return style.toolbar_lift.map(f32::from),
+                }
+            }
             Self::Popup(menu, metric) => {
                 let style = if menu { &document.components.menu } else { &document.components.popover };
                 match metric {
@@ -64,7 +79,11 @@ impl Metric {
 
     pub(super) fn value(self, document: &Document) -> f32 {
         self.raw(document).unwrap_or_else(|| {
-            if matches!(self, Self::FrameRadius) {
+            if let Self::Frame(target) = self {
+                target.radius(document).into()
+            } else if let Self::Surface(metric) = self {
+                document.components.surfaces.lift(metric == SurfaceMetric::ToolbarLift, document.geometry.gloss).into()
+            } else if matches!(self, Self::FrameRadius) {
                 document.geometry.large_radius.into()
             } else {
                 document.geometry.radius.into()
@@ -81,6 +100,17 @@ impl Metric {
             Self::Presence => document.geometry.presence_radius = number as u8,
             Self::Font => document.geometry.font_size = number as u8,
             Self::Width(panel) => document.layout.widths.set(panel, number),
+            Self::Frame(target) => document.components.frames.set(target, value.map(|v| v as u8)),
+            Self::Surface(metric) => {
+                let style = &mut document.components.surfaces;
+                match metric {
+                    SurfaceMetric::CanvasAngle => style.canvas_angle = number as u16,
+                    SurfaceMetric::PanelAngle => style.panel_angle = number as u16,
+                    SurfaceMetric::ToolbarAngle => style.toolbar_angle = number as u16,
+                    SurfaceMetric::PanelLift => style.panel_lift = value.map(|v| v as u8),
+                    SurfaceMetric::ToolbarLift => style.toolbar_lift = value.map(|v| v as u8),
+                }
+            }
             Self::Popup(menu, metric) => {
                 let style = if menu { &mut document.components.menu } else { &mut document.components.popover };
                 match metric {
@@ -112,6 +142,14 @@ impl Metric {
             Self::Presence => "themes.status_indicator_radius",
             Self::Font => "themes.font_size",
             Self::Width(panel) => return panel_label(panel),
+            Self::Frame(target) => return target.label(),
+            Self::Surface(metric) => match metric {
+                SurfaceMetric::CanvasAngle => "themes.canvas_gradient_angle",
+                SurfaceMetric::PanelAngle => "themes.panel_gradient_angle",
+                SurfaceMetric::ToolbarAngle => "themes.toolbar_gradient_angle",
+                SurfaceMetric::PanelLift => "themes.panel_gloss_strength",
+                SurfaceMetric::ToolbarLift => "themes.toolbar_gloss_strength",
+            },
             Self::Popup(_, metric) => match metric {
                 PopupMetric::Radius => "themes.radius",
                 PopupMetric::Row => "themes.row_height_2",
@@ -130,9 +168,33 @@ impl Metric {
     }
 }
 
+pub(super) fn field_label(index: usize) -> String {
+    if index >= SURFACE_COLOR_START {
+        tr(["themes.panel_gradient_start", "themes.panel_gradient_end", "themes.toolbar_gradient_start", "themes.toolbar_gradient_end"][index - SURFACE_COLOR_START]).to_owned()
+    } else {
+        COLOR_KEYS.get(index).map_or_else(|| component_color_label(index - COLOR_KEYS.len()), |(_, key)| tr(key).to_owned())
+    }
+}
+
+pub(super) fn inherited_color(document: &Document, dark: bool, index: usize, cx: &gpui::App) -> gpui::Hsla {
+    if index >= SURFACE_COLOR_START {
+        let offset = index - SURFACE_COLOR_START;
+        let kind = if offset < 2 { themes::Surface::Panel } else { themes::Surface::Toolbar };
+        let (start, end, _) = themes::surface_colors(kind, document, dark);
+        if offset % 2 == 0 { start } else { end }
+    } else {
+        COLOR_KEYS.get(index).map_or(Theme::global(cx).colors.popover, |(key, _)| document.palette(dark).color(key))
+    }
+}
+
 pub(super) fn color_value(document: &Document, dark: bool, index: usize) -> &str {
     if let Some((key, _)) = COLOR_KEYS.get(index) {
         return document.palette(dark).get(key);
+    }
+    if index >= SURFACE_COLOR_START {
+        let style = &document.components.surfaces;
+        let palette = if dark { &style.dark } else { &style.light };
+        return palette.values()[index - SURFACE_COLOR_START].as_deref().unwrap_or_default();
     }
     let component = index - COLOR_KEYS.len();
     if component < 8 {
@@ -152,6 +214,12 @@ pub(super) fn set_color(document: &mut Document, dark: bool, index: usize, value
         return;
     }
     let value = (!value.is_empty()).then_some(value);
+    if index >= SURFACE_COLOR_START {
+        let style = &mut document.components.surfaces;
+        let palette = if dark { &mut style.dark } else { &mut style.light };
+        palette.set(index - SURFACE_COLOR_START, value);
+        return;
+    }
     let component = index - COLOR_KEYS.len();
     if component < 8 {
         let style = if component < 4 { &mut document.components.menu } else { &mut document.components.popover };
@@ -186,6 +254,22 @@ pub(super) fn preview_document(mut draft: Document, fallback: &Document) -> Docu
 mod tests {
     use super::*;
 
+    #[test]
+    fn surface_metrics_and_optional_palette_preserve_inheritance() {
+        let mut document = themes::aero();
+        let lift = Metric::Surface(SurfaceMetric::PanelLift);
+        assert_eq!(lift.raw(&document), None);
+        assert_eq!(lift.value(&document), 7.);
+        lift.set(&mut document, Some(0.));
+        assert_eq!(lift.value(&document), 0.);
+        lift.set(&mut document, None);
+        assert_eq!(lift.value(&document), 7.);
+        set_color(&mut document, true, SURFACE_COLOR_START, "#123456".into());
+        assert_eq!(color_value(&document, true, SURFACE_COLOR_START), "#123456");
+        assert_eq!(color_value(&document, false, SURFACE_COLOR_START), "");
+        set_color(&mut document, true, SURFACE_COLOR_START, String::new());
+        assert_eq!(color_value(&document, true, SURFACE_COLOR_START), "");
+    }
     #[test]
     fn incomplete_colors_do_not_block_other_preview_changes() {
         let original = themes::paper();

@@ -992,6 +992,13 @@ impl Window {
         let needs_present = Rc::new(Cell::new(false));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let last_input_timestamp = Rc::new(Cell::new(Instant::now()));
+        // Keep a short VRR tail, but avoid submitting identical scenes for a
+        // whole second after every input. Read once at window creation.
+        let present_keepalive = Duration::from_millis(
+            std::env::var("POSTLINE_PRESENT_KEEPALIVE_MS").ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(100).min(1000),
+        );
 
         platform_window
             .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
@@ -1034,17 +1041,18 @@ impl Window {
                         .log_err();
                 }
 
-                // Keep presenting the current scene for 1 extra second since the
-                // last input to prevent the display from underclocking the refresh rate.
+                // Real animations still invalidate/request frames. Only the
+                // optional repeat of an unchanged scene uses this short tail.
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
                     || (active.get()
-                        && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
+                        && last_input_timestamp.get().elapsed() < present_keepalive);
 
                 if invalidator.is_dirty() || request_frame_options.force_render {
                     measure("frame duration", || {
                         handle
                             .update(&mut cx, |_, window, cx| {
+                                let _perf = crate::postline_perf::span("frame.redraw");
                                 let arena_clear_needed = window.draw(cx);
                                 window.present();
                                 // drop the arena elements after present to reduce latency
@@ -1053,11 +1061,16 @@ impl Window {
                             .log_err();
                     })
                 } else if needs_present {
+                    let _perf = crate::postline_perf::span("frame.repeat_present");
                     handle
                         .update(&mut cx, |_, window, _| window.present())
                         .log_err();
+                } else {
+                    // Count callbacks without any scene submission separately.
+                    let _perf = crate::postline_perf::span("frame.idle_callback");
                 }
 
+                let _perf = crate::postline_perf::span("frame.complete");
                 handle
                     .update(&mut cx, |_, window, _| {
                         window.complete_frame();
@@ -1912,6 +1925,7 @@ impl Window {
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        let _perf = crate::postline_perf::span("frame.draw");
         self.invalidate_entities();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
@@ -2005,7 +2019,9 @@ impl Window {
 
     #[profiling::function]
     fn present(&self) {
+        let _perf = crate::postline_perf::span("frame.present");
         self.platform_window.draw(&self.rendered_frame.scene);
+        crate::postline_perf::first_present();
         self.needs_present.set(false);
         profiling::finish_frame!();
     }
@@ -3579,6 +3595,7 @@ impl Window {
     /// Dispatch a mouse or keyboard event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        let _perf = crate::postline_perf::span("input.dispatch");
         self.last_input_timestamp.set(Instant::now());
         // Handlers may set this to false by calling `stop_propagation`.
         cx.propagate_event = true;

@@ -483,6 +483,9 @@ impl Workspace {
 
     pub(super) fn history_list(&self, history_view: HistoryView, cx: &mut Context<Self>) -> impl IntoElement {
         let history = self.history(history_view);
+        let loading_older = history.loading_older();
+        let loading_newer = history.loading_newer();
+        let newer_failed = history.newer_failed();
         let surface = match history_view {
             HistoryView::Main => Surface::History,
             HistoryView::VoiceChat => Surface::VoiceChat,
@@ -561,7 +564,8 @@ impl Workspace {
                 let at_bottom = bottom_state.logical_scroll_top().item_ix >= bottom_state.item_count();
                 let read = visible.filter(|id| workspace.reads_visible_history(history_view, window)
                     && workspace.should_record_visible_read(history_view, *id));
-                if read.is_none() && history.at_bottom == at_bottom {
+                let auto = workspace.reads_visible_history(history_view, window) && history.can_auto_page();
+                if read.is_none() && history.at_bottom == at_bottom && !auto {
                     return;
                 }
                 let view = view.clone();
@@ -575,10 +579,13 @@ impl Workspace {
                         let history = workspace.history_mut(history_view);
                         if history.at_bottom != at_bottom {
                             history.at_bottom = at_bottom;
-                            if at_bottom && history_view == HistoryView::Main {
+                            if at_bottom && !history.browsing_history() && history_view == HistoryView::Main {
                                 workspace.new_messages_away = 0;
                             }
                             cx.notify();
+                        }
+                        if auto && workspace.reads_visible_history(history_view, window) {
+                            workspace.auto_page_history(history_view, cx);
                         }
                         if let Some(id) = read {
                             if workspace.reads_visible_history(history_view, window)
@@ -591,6 +598,13 @@ impl Workspace {
                     });
                 });
             }).absolute().inset_0())
+            .when(loading_older, |area| area.child(history_skeleton(true, cx)))
+            .when(loading_newer, |area| area.child(history_skeleton(false, cx)))
+            .when(newer_failed && !loading_newer, |area| area.child(
+                div().absolute().bottom(px(48.)).left_4().right_4().flex().justify_center()
+                    .child(Button::new("retry-newer-history").label(tr("messages.retry_newer_history"))
+                        .on_click(cx.listener(move |workspace, _, _, cx| workspace.retry_newer_history(history_view, cx))))
+            ))
     }
 
     pub(super) fn older_history_button(
@@ -1346,6 +1360,23 @@ impl Workspace {
                     ),
             )
     }
+}
+
+// A bounded loading surface, not a fake page of messages. Keep it out of
+// ListState so cursor and message indices are unchanged while loading.
+fn history_skeleton(older: bool, cx: &App) -> gpui::Div {
+    let theme = Theme::global(cx);
+    let colors = theme.colors;
+    let radius = theme.radius;
+    let panel = div().absolute().left_3().right_3().p_2().gap_2().flex().items_center()
+        .bg(colors.background).border_1().border_color(colors.border).rounded(radius)
+        .child(div().size(px(28.)).flex_shrink_0()
+            .rounded(super::people::portrait_radius(px(28.), cx)).bg(colors.muted_foreground.opacity(0.15)))
+        .child(div().flex().flex_col().gap_1().flex_1().min_w(px(0.))
+            .child(div().w(px(82.)).max_w_full().h(px(7.)).rounded(radius).bg(colors.muted_foreground.opacity(0.25)))
+            .child(div().w(px(190.)).max_w_full().h(px(7.)).rounded(radius).bg(colors.muted_foreground.opacity(0.12)))
+            .child(div().text_xs().text_color(colors.muted_foreground).child(tr("messages.loading_history_page"))));
+    if older { panel.top_2() } else { panel.bottom(px(48.)) }
 }
 
 fn message_row(

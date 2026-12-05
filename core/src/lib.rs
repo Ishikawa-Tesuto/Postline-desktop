@@ -20,7 +20,7 @@ pub use api::{
     ServerAccess, ServerPatch, ServerProfile,
     Session, SessionDetails, User, PAGE_SIZE,
 };
-pub use gateway::{watch_channel, watch_presence, GatewayEvent, PresenceEvent};
+pub use gateway::{watch_channel, watch_channel_measured, watch_presence, ChannelTiming, GatewayEvent, PresenceEvent};
 pub use timeline::{Delta, Message, Timeline, TimelineChange};
 
 mod notifications;

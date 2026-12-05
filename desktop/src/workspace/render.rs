@@ -19,6 +19,7 @@ use crate::{
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _perf = gpui::postline_perf::span("ui.workspace");
         self.sync_account_popup(window, cx);
         self.sync_folder_popup(window, cx);
         let colors = Theme::global(cx).colors;
@@ -117,14 +118,35 @@ impl Render for WorkspaceSurface {
             Self::ModalContent(_) => "modal-content",
             Self::Inbox(_) => "inbox",
             Self::InboxContent(_) => "inbox-content",
-            _ => "overlay",
+            Self::Menu(_) => "menu",
+            Self::ProfileMenu(_) => "profile-menu",
+            Self::MiniProfile(_) => "mini-profile",
+            Self::AccountPopup(_) => "account-popup",
+            Self::FolderPopup(_) => "folder-popup",
         };
+        let _perf = gpui::postline_perf::span(match kind {
+            "base" => "ui.base",
+            "history" => "ui.history",
+            "modal" => "ui.modal",
+            "modal-content" => "ui.modal_content",
+            "inbox" => "ui.inbox",
+            "inbox-content" => "ui.inbox_content",
+            "menu" => "ui.menu",
+            "profile-menu" => "ui.profile_menu",
+            "mini-profile" => "ui.mini_profile",
+            "account-popup" => "ui.account_popup",
+            _ => "ui.folder_popup",
+        });
         let surface = cx.entity().entity_id();
         let rendered = match self {
             Self::Base(view) => view
                 .update(cx, |view, cx| {
                     if view.session.is_some() {
-                        view.workspace(window, cx).into_any_element()
+                        let content = view.workspace(window, cx).into_any_element();
+                        gpui::postline_perf::first_authenticated_base();
+                        content
+                    } else if view.restore_pending {
+                        view.pending_workspace(window, cx).into_any_element()
                     } else {
                         div().size_full().flex().flex_col()
                             .when(crate::title_bar::client_controls(window), |root| {
@@ -191,6 +213,9 @@ impl Render for WorkspaceSurface {
                 .flatten()
                 .unwrap_or_else(|| div().into_any_element()),
         };
+        if matches!(self, Self::Base(_)) {
+            gpui::postline_perf::first_base();
+        }
         static PERF_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *PERF_ENABLED.get_or_init(|| std::env::var_os("POSTLINE_PERF_DEBUG").is_some()) {
             let duration = started.elapsed();
@@ -203,6 +228,54 @@ impl Render for WorkspaceSurface {
 }
 
 impl Workspace {
+    /// Paint the ordinary workspace's geometry immediately, without a separate
+    /// auth/restoration page. No private names, messages, avatars or actionable
+    /// chat controls are mounted until the server has verified the session.
+    fn pending_workspace(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        use crate::appearance::themes::{FrameTarget, Side, Surface, ThemeLibrary, surface};
+        let theme = Theme::global(cx);
+        let colors = theme.colors;
+        let positions = ThemeLibrary::layout(cx).positions;
+        let width = f32::from(window.viewport_size().width);
+        let members = self.restore_server_hint && positions.members_at_width(width);
+        let panel = if self.restore_server_hint { Panel::Channels } else { Panel::Conversations };
+        let layout = PanelLayout::for_window(width, self.panel_widths(cx), panel, members);
+        let nav = div().flex().flex_shrink_0().min_h(px(0.))
+            .w(px(RAIL_WIDTH + layout.left))
+            .rounded(FrameTarget::Navigation.current(cx))
+            .overflow_hidden().bg(surface(Surface::Panel, cx))
+            .when(positions.navigation == Side::Right, |row| row.flex_row_reverse())
+            .child(div().w(px(RAIL_WIDTH)).flex_shrink_0().h_full()
+                .border_color(colors.border)
+                .when(positions.navigation == Side::Left, |rail| rail.border_r_1())
+                .when(positions.navigation == Side::Right, |rail| rail.border_l_1()))
+            .child(div().flex_1().min_w(px(0.)));
+        let divider = || div().w(px(7.)).h_full().flex_shrink_0()
+            .flex().items_center().justify_center().bg(colors.background)
+            .child(div().w(px(1.)).h_full().bg(colors.border));
+        let member_panel = || div().w(px(layout.right)).flex_shrink_0()
+            .min_h(px(0.)).rounded(FrameTarget::Members.current(cx))
+            .bg(surface(Surface::Panel, cx));
+        let chat = div().flex_1().min_w(px(0.)).min_h(px(0.));
+        let content = div().flex().flex_1().min_w(px(0.)).min_h(px(0.));
+        let content = if members && positions.members == Side::Left {
+            content.child(member_panel()).child(divider()).child(chat)
+        } else if members {
+            content.child(chat).child(divider()).child(member_panel())
+        } else { content.child(chat) };
+        let conversation = div().flex().flex_col().flex_1().min_w(px(0.)).min_h(px(0.))
+            .bg(surface(Surface::Canvas, cx))
+            .child(div().h(px(44.)).flex_shrink_0().border_b_1().border_color(colors.border))
+            .child(content);
+        let row = div().flex().flex_1().min_h(px(0.)).min_w(px(0.));
+        let row = if positions.navigation == Side::Left {
+            row.child(nav).child(divider()).child(conversation)
+        } else { row.child(conversation).child(divider()).child(nav) };
+        div().size_full().flex().flex_col()
+            .child(crate::title_bar::login_bar(window, cx))
+            .child(row)
+    }
+
     fn login(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::global(cx);
         let colors = theme.colors;
@@ -269,9 +342,7 @@ impl Workspace {
                         panel.child(
                             Button::new("sign-in")
                                 .primary()
-                                .label(if self.restore_pending {
-                                    tr("app.restoring_session")
-                                } else if self.login_pending {
+                                .label(if self.login_pending {
                                     tr("app.connecting")
                                 } else {
                                     tr("app.sign_in")
@@ -671,7 +742,7 @@ impl Workspace {
     ) -> impl IntoElement {
         use crate::appearance::themes::{Side, ThemeLibrary};
         let on_right = ThemeLibrary::layout(cx).positions.navigation == Side::Right;
-        let radius = ThemeLibrary::frame_radius(cx, px(0.));
+        let radius = crate::appearance::themes::FrameTarget::Navigation.current(cx);
         // GPUI's overflow mask is rectangular. Inset opaque children just
         // enough to keep them inside the rounded corners of the frame.
         let inset = (f32::from(radius) * (1.0 - std::f32::consts::FRAC_1_SQRT_2)).ceil();
@@ -714,7 +785,7 @@ impl Workspace {
         let (x, y) = self.account_dock_position(window);
         let (width, _) = self.account_dock_size(window);
         let colors = Theme::global(cx).colors;
-        let radius = Theme::global(cx).radius;
+        let radius = crate::appearance::themes::FrameTarget::Dock.current(cx);
 
         // One placement, one width, one frame. Voice and account are not
         // independent absolute overlays: they move together in Layout Editor.
@@ -733,7 +804,7 @@ impl Workspace {
                             .w_full()
                             .flex()
                             .flex_col()
-                            .rounded(crate::appearance::themes::ThemeLibrary::frame_radius(cx, radius))
+                            .rounded(radius)
                             .border_1()
                             .border_color(colors.border)
                             .bg(colors.background)

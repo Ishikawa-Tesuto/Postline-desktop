@@ -14,6 +14,7 @@ pub(super) enum HistoryView {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Request {
     Before(u64),
+    After(u64),
     Through(u64),
     Latest,
 }
@@ -22,6 +23,7 @@ impl Request {
     async fn fetch(self, api: Api, session: Session, channel: String) -> anyhow::Result<History> {
         match self {
             Self::Before(id) => api.history(&session, &channel, Some(id)).await,
+            Self::After(id) => api.history_after(&session, &channel, id).await,
             Self::Through(id) => api.history_through(&session, &channel, id).await,
             Self::Latest => api.history(&session, &channel, None).await,
         }
@@ -30,6 +32,7 @@ impl Request {
     fn includes(self, delta: &Delta) -> bool {
         match self {
             Self::Before(before) => delta.id() < before,
+            Self::After(after) => delta.id() > after,
             Self::Through(target) => delta.id() <= target,
             Self::Latest => true,
         }
@@ -45,6 +48,7 @@ struct Pending {
 #[derive(PartialEq, Eq, Debug)]
 enum Applied {
     Prepended,
+    Appended,
     Jumped,
     Latest,
     MissingMessage,
@@ -60,6 +64,8 @@ pub(super) struct ChatHistory {
     pub(super) selection: Option<Selection>,
     pub(super) drag_scroll: super::history_drag::DragScroll,
     before: Option<u64>,
+    failed_before: Option<u64>,
+    failed_after: Option<u64>,
     /// Upper bound of a historic page, so live creates cannot bridge its gap
     /// to the latest messages. Edits and deletes within the page still apply.
     through: Option<u64>,
@@ -79,6 +85,8 @@ impl ChatHistory {
             selection: None,
             drag_scroll: Default::default(),
             before: None,
+            failed_before: None,
+            failed_after: None,
             through: None,
             next_request: 0,
             pending: None,
@@ -121,7 +129,7 @@ impl ChatHistory {
     pub(super) fn pending_jump_target(&self) -> Option<u64> {
         match self.pending.as_ref()?.request {
             Request::Through(id) => Some(id),
-            Request::Before(_) | Request::Latest => None,
+            Request::Before(_) | Request::After(_) | Request::Latest => None,
         }
     }
 
@@ -131,6 +139,50 @@ impl ChatHistory {
 
     pub(super) fn busy(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub(super) fn loading_older(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| matches!(p.request, Request::Before(_)))
+    }
+
+    pub(super) fn loading_newer(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| matches!(p.request, Request::After(_)))
+    }
+
+    pub(super) fn newer_failed(&self) -> bool {
+        self.through.is_some() && self.failed_after == self.through
+    }
+
+    fn automatic_request(&self) -> Option<Request> {
+        if self.busy() || self.finding_unread || self.timeline.items().is_empty()
+            || self.list.viewport_bounds().size.height <= px(0.) {
+            return None;
+        }
+        let index = self.list.logical_scroll_top().item_ix;
+        let at_bottom = index >= self.list.item_count();
+        let max = self.list.max_offset_for_scrollbar().height;
+        self.edge_request(index, at_bottom, max <= px(0.))
+    }
+
+    fn edge_request(&self, index: usize, at_bottom: bool, fits_viewport: bool) -> Option<Request> {
+        if self.busy() || self.finding_unread {
+            return None;
+        }
+        // A historical window has a real gap below it. At its bottom,
+        // load the adjacent page, not a replacement snapshot of the latest.
+        if at_bottom {
+            if let Some(after) = self.through.filter(|id| Some(*id) != self.failed_after) {
+                return Some(Request::After(after));
+            }
+        }
+        if (!at_bottom && index <= 6) || fits_viewport {
+            return self.before.filter(|id| Some(*id) != self.failed_before).map(Request::Before);
+        }
+        None
+    }
+
+    pub(super) fn can_auto_page(&self) -> bool {
+        self.automatic_request().is_some()
     }
 
     pub(super) fn browsing_history(&self) -> bool {
@@ -231,6 +283,33 @@ impl ChatHistory {
                 }
                 Applied::Prepended
             }
+            Request::After(cursor) => {
+                // The server returns the closest newer messages in ascending ID
+                // order. A full page still has an unverified gap above its end.
+                let end = history.items.iter().map(|message| message.id).filter(|id| *id > cursor).max();
+                let more = history.items.len() >= PAGE_SIZE && end.is_some();
+                let mut page = Timeline::default();
+                let items = history.items.into_iter().filter(|message| message.id > cursor).collect();
+                let replay = pending.replay.into_iter().filter(|event| {
+                    event.id() > cursor && (!more || end.is_some_and(|id| event.id() <= id))
+                }).collect();
+                page.replace_and_replay(items, replay);
+                // Bottom-aligned ListState normally follows appended rows.
+                // Convert that sentinel to a logical viewport anchor first.
+                if self.list.logical_scroll_top().item_ix >= self.list.item_count()
+                    && self.list.viewport_bounds().size.height > px(0.) {
+                    self.list.scroll_by(-self.list.viewport_bounds().size.height);
+                }
+                for message in page.items().iter().cloned() {
+                    if let Some(TimelineChange::Insert(index)) = self.timeline.apply(Delta::Create(message)) {
+                        self.list.splice(index..index, 1);
+                        self.refresh_row(index + 1);
+                    }
+                }
+                self.through = if more { end } else { None };
+                self.at_bottom = false;
+                Applied::Appended
+            }
             Request::Through(target) => {
                 let mut timeline = Timeline::default();
                 timeline.replace_and_replay(history.items, pending.replay);
@@ -264,6 +343,8 @@ impl ChatHistory {
         self.timeline = timeline;
         self.before = before;
         self.through = through;
+        self.failed_before = None;
+        self.failed_after = None;
         self.list.reset(self.timeline.items().len());
     }
 }
@@ -309,9 +390,27 @@ impl Workspace {
         }
     }
 
+    pub(super) fn auto_page_history(&mut self, view: HistoryView, cx: &mut Context<Self>) {
+        let live = match view { HistoryView::Main => self.live, HistoryView::VoiceChat => self.voice_chat.live };
+        if live {
+            if let Some(request) = self.history(view).automatic_request() {
+                self.request_history(view, request, cx);
+            }
+        }
+    }
+
+    pub(super) fn retry_newer_history(&mut self, view: HistoryView, cx: &mut Context<Self>) {
+        let live = match view { HistoryView::Main => self.live, HistoryView::VoiceChat => self.voice_chat.live };
+        if live {
+            if let Some(after) = self.history(view).through {
+                self.request_history(view, Request::After(after), cx);
+            }
+        }
+    }
+
     pub(super) fn jump_in_history(&mut self, view: HistoryView, id: u64, cx: &mut Context<Self>) {
         if self.history(view).reveal(id) {
-            if self.history(view).pending.as_ref().is_some_and(|p| !matches!(p.request, Request::Before(_))) {
+            if self.history(view).pending.as_ref().is_some_and(|p| !matches!(p.request, Request::Before(_) | Request::After(_))) {
                 self.history_mut(view).cancel_request();
             }
             let history = self.history_mut(view);
@@ -333,22 +432,31 @@ impl Workspace {
             return;
         };
         let Some(id) = self.history_mut(view).start(request) else { return; };
+        match request {
+            Request::Before(_) => self.history_mut(view).failed_before = None,
+            Request::After(_) => self.history_mut(view).failed_after = None,
+            _ => {}
+        }
         if !matches!(request, Request::Before(_)) {
             self.history_mut(view).finding_unread = false;
         }
         *self.history_notice(view) = None;
         let api = self.api.clone();
-        let task = self.runtime.spawn(request.fetch(api, session, channel));
+        let task = self.runtime.spawn(async move {
+            let _perf = gpui::postline_perf::span("history.page_request");
+            request.fetch(api, session, channel).await
+        });
         cx.spawn(async move |workspace, cx| {
             let result = task.await;
             let _ = workspace.update(cx, |workspace, cx| {
                 let Some(pending) = workspace.history_mut(view).take(id) else { return; };
+                let _perf = gpui::postline_perf::span("history.page_apply");
                 let result = match result {
                     Ok(Ok(history)) => Ok(workspace.history_mut(view).apply_page(history, pending)),
-                    Ok(Err(error)) if matches!(request, Request::Before(_)) => {
+                    Ok(Err(error)) if matches!(request, Request::Before(_) | Request::After(_)) => {
                         Err(crate::locale::tf!("app.history", error = error))
                     }
-                    Err(error) if matches!(request, Request::Before(_)) => {
+                    Err(error) if matches!(request, Request::Before(_) | Request::After(_)) => {
                         Err(crate::locale::tf!("app.loading_history_was_interrupted", error = error))
                     }
                     Ok(Err(error)) => Err(error.to_string()),
@@ -366,7 +474,13 @@ impl Workspace {
                     }
                     Ok(_) => {}
                     Err(error) => {
-                        workspace.history_mut(view).finding_unread = false;
+                        let history = workspace.history_mut(view);
+                        history.finding_unread = false;
+                        match request {
+                            Request::Before(id) => history.failed_before = Some(id),
+                            Request::After(id) => history.failed_after = Some(id),
+                            _ => {}
+                        }
                         *workspace.history_notice(view) = Some(error);
                     }
                 }
@@ -490,4 +604,43 @@ mod tests {
         assert!(history.take(next_channel).is_some());
         assert_eq!(ids(&history), vec![800, 801]);
     }
+    #[test]
+    fn automatic_paging_is_bounded_and_stops_after_failure() {
+        let mut history = ChatHistory::new(px(240.));
+        history.reset(page(500..500 + PAGE_SIZE as u64));
+        assert!(matches!(history.edge_request(5, false, false), Some(Request::Before(500))));
+        assert!(history.edge_request(7, false, false).is_none());
+        assert!(history.edge_request(PAGE_SIZE, true, false).is_none());
+        let id = history.start(Request::Before(500)).unwrap();
+        assert!(history.edge_request(0, false, false).is_none());
+        history.take(id).unwrap();
+        history.failed_before = Some(500);
+        assert!(history.edge_request(0, false, false).is_none());
+        history.through = Some(600);
+        assert!(matches!(history.edge_request(PAGE_SIZE, true, false), Some(Request::After(600))));
+        history.failed_after = Some(600);
+        assert!(history.edge_request(PAGE_SIZE, true, false).is_none());
+    }
+
+    #[test]
+    fn newer_pages_extend_history_without_bridging_a_gap() {
+        let mut history = ChatHistory::new(px(240.));
+        let jump = history.start(Request::Through(100)).unwrap();
+        complete(&mut history, jump, page([99, 100]));
+        let request = history.start(Request::After(100)).unwrap();
+        let end = 100 + PAGE_SIZE as u64;
+        history.apply_delta(delete(101));
+        history.apply_delta(Delta::Create(message(end + 5)));
+        assert_eq!(complete(&mut history, request, page(101..=end)), Applied::Appended);
+        assert_eq!(history.through, Some(end));
+        assert!(!ids(&history).contains(&101));
+        assert!(!ids(&history).contains(&(end + 5)));
+        let request = history.start(Request::After(end)).unwrap();
+        history.apply_delta(Delta::Create(message(end + 6)));
+        assert_eq!(complete(&mut history, request, page([end + 5])), Applied::Appended);
+        assert!(!history.browsing_history());
+        assert_eq!(&ids(&history)[ids(&history).len()-2..], &[end + 5, end + 6]);
+        assert_eq!(history.timeline.items().len(), history.list.item_count());
+    }
+
 }

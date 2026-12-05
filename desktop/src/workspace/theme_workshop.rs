@@ -11,7 +11,7 @@ use crate::{
         AppearancePreferences, Panel,
     },
     locale::tr,
-    server_icons::{COPY, ROTATE_LEFT, TRASH},
+    server_icons::{ROTATE_LEFT, TRASH},
 };
 use gpui::{
     div, prelude::*, px, Context, Entity, IntoElement, PathPromptOptions, SharedString, Window,
@@ -42,7 +42,11 @@ enum Metric {
     Width(Panel),
     Popup(bool, PopupMetric),
     Control(ControlMetric),
+    Surface(SurfaceMetric),
+    Frame(themes::FrameTarget),
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SurfaceMetric { CanvasAngle, PanelAngle, ToolbarAngle, PanelLift, ToolbarLift }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PopupMetric {
     Radius,
@@ -67,6 +71,7 @@ pub(super) struct Workshop {
     selected: String,
     dark: bool,
     section: Section,
+    advanced: bool,
     picker: Option<usize>,
     delete_target: Option<String>,
     hue: f32,
@@ -84,7 +89,9 @@ pub(super) struct Workshop {
 enum Section {
     #[default]
     Palette,
+    Surfaces,
     Geometry,
+    Frames,
     Layout,
     Controls,
     Menus,
@@ -92,15 +99,23 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 6] = [
-        Self::Palette, Self::Geometry, Self::Layout, Self::Controls, Self::Menus, Self::Popovers,
+    const ALL: [Self; 8] = [
+        Self::Palette, Self::Surfaces, Self::Geometry, Self::Frames, Self::Layout, Self::Controls, Self::Menus, Self::Popovers,
     ];
+
+    const BASIC: [Self; 3] = [Self::Palette, Self::Geometry, Self::Layout];
+
+    fn visible(advanced: bool) -> &'static [Self] {
+        if advanced { &Self::ALL } else { &Self::BASIC }
+    }
 
     fn label(self) -> &'static str {
         tr(match self {
             Self::Palette => "themes.colors",
-            Self::Geometry => "themes.geometry",
-            Self::Layout => "themes.colors.panels",
+            Self::Surfaces => "themes.surfaces",
+            Self::Geometry => "themes.ux.shape_and_text",
+            Self::Frames => "themes.component_frames",
+            Self::Layout => "themes.ux.layout",
             Self::Controls => "themes.controls",
             Self::Menus => "themes.menus",
             Self::Popovers => "themes.popovers",
@@ -111,7 +126,9 @@ impl Section {
         match metric {
             Metric::Radius | Metric::LargeRadius | Metric::FrameRadius | Metric::Presence | Metric::Font => self == Self::Geometry,
             Metric::Width(_) => self == Self::Layout,
+            Metric::Frame(_) => self == Self::Frames,
             Metric::Control(_) => self == Self::Controls,
+            Metric::Surface(_) => self == Self::Surfaces,
             Metric::Popup(true, _) => self == Self::Menus,
             Metric::Popup(false, _) => self == Self::Popovers,
         }
@@ -193,6 +210,10 @@ impl Editor {
         ] {
             metrics.push(Metric::Control(metric));
         }
+        for metric in [SurfaceMetric::CanvasAngle, SurfaceMetric::PanelAngle, SurfaceMetric::ToolbarAngle, SurfaceMetric::PanelLift, SurfaceMetric::ToolbarLift] {
+            metrics.push(Metric::Surface(metric));
+        }
+        metrics.extend(themes::FrameTarget::ALL.map(Metric::Frame));
         let id = document.id.clone();
         let sliders = metrics
             .into_iter()
@@ -744,6 +765,7 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let _perf = gpui::postline_perf::span("ui.theme_workshop");
         let colors = Theme::global(cx).colors;
         let busy = self.workshop_busy(cx);
         let state = &self.theme_workshop;
@@ -754,13 +776,15 @@ impl Workspace {
                 documents.push(editor.draft.clone());
             }
         }
+        let active_id = cx.global::<ThemeLibrary>().catalog.active.clone();
         let tabs = div()
             .flex()
             .flex_col()
             .gap_1()
             .children(documents.into_iter().map(|document| {
                 let id = document.id.clone();
-                controls::navigation_row(SharedString::from(format!("theme-{id}")), document.name)
+                let label = if id == active_id { format!("{} · {}", document.name, tr("themes.currently_active")) } else { document.name };
+                controls::navigation_row(SharedString::from(format!("theme-{id}")), label)
                     .selected(id == state.selected)
                     .disabled(busy)
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -773,6 +797,14 @@ impl Workspace {
         let document = editor.document(cx);
         let validation = document.validate().err();
         let dirty = document != editor.original;
+        let wide = window.viewport_size().width >= px(1100.);
+        let sections = Section::visible(state.advanced);
+        let color_indices: Vec<_> = if !state.advanced && state.section == Section::Palette {
+            // Start with recognizable surfaces and text, not interaction-state tokens.
+            [0, 1, 2, 7, 8, 9].to_vec()
+        } else {
+            state.section.color_range().collect()
+        };
         let content = div()
             .flex()
             .flex_col()
@@ -786,8 +818,8 @@ impl Workspace {
                     .min_w(px(0.))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.))
+                            .flex_1().min_w(px(0.)).flex().flex_col().gap_1()
+                            .child(div().text_sm().child(tr("themes.ux.name")))
                             .child(Input::new(&editor.name).disabled(busy)),
                     )
                     .when(dirty, |body| {
@@ -799,6 +831,7 @@ impl Workspace {
                         )
                     }),
             )
+            .child(div().text_sm().text_color(colors.muted_foreground).child(tr("themes.ux.palette_mode")))
             .child(controls::segmented_control(
                 "workshop-mode",
                 [
@@ -818,33 +851,53 @@ impl Workspace {
                 },
             ))
             .child(
-                div().flex().items_start().gap_1()
-                    .child(controls::segmented_control(
+                div().flex().items_center().gap_2()
+                    .child(div().flex_1().min_w(px(0.)).text_base().font_weight(gpui::FontWeight::SEMIBOLD).child(state.section.label()))
+                    .when(state.advanced, |row| row.child(controls::icon_action("reset-theme-section", tr("themes.reset_section"), ROTATE_LEFT)
+                        .disabled(busy || !editor.section_changed(state.section, state.dark, &document))
+                        .on_click(cx.listener(|view, _, window, cx| view.reset_workshop_section(window, cx))))),
+            )
+            .when(!wide, |content| content.child(controls::segmented_control(
                         "workshop-section",
-                        Section::ALL.map(|section| (section.label(), state.section == section)),
+                        sections.iter().map(|section| (section.label(), state.section == *section)),
                         cx,
                         |index, button| {
+                            let section = sections[index];
                             button.disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
-                                view.select_workshop_section(Section::ALL[index], window, cx);
+                                view.select_workshop_section(section, window, cx);
                             }))
                         },
-                    ).flex_1().min_w(px(0.)))
-                    .child(
-                        controls::icon_action("reset-theme-section", tr("themes.reset_section"), ROTATE_LEFT)
-                            .disabled(busy || !editor.section_changed(state.section, state.dark, &document))
-                            .on_click(cx.listener(|view, _, window, cx| view.reset_workshop_section(window, cx))),
-                    ),
-            )
-            .children(editor.sliders.iter().filter_map(|(metric, slider)| {
+                    )))
+            .when(state.section == Section::Surfaces, |content| content.child(
+                div().text_sm().text_color(colors.muted_foreground).child(tr("themes.surfaces_description"))
+            ))
+            .when(!state.advanced, |body| body.child(
+                div().text_sm().text_color(colors.muted_foreground).child(tr(match state.section {
+                    Section::Geometry => "themes.ux.geometry_help",
+                    Section::Layout => "themes.ux.layout_help",
+                    _ => "themes.ux.color_help",
+                }))
+            ))
+            .when(state.advanced, |body| body.children(editor.sliders.iter().filter_map(|(metric, slider)| {
                 state.section.includes(*metric).then(|| self.workshop_metric(editor, *metric, slider, busy, cx))
-            }))
+            })))
+            .when(!state.advanced && state.section == Section::Geometry, |body| {
+                body.child(self.workshop_quick_metric(editor, Metric::Radius, busy, cx))
+                    .child(self.workshop_quick_metric(editor, Metric::LargeRadius, busy, cx))
+                    .child(self.workshop_quick_metric(editor, Metric::Font, busy, cx))
+            })
             .when(state.section != Section::Palette && !state.section.color_range().is_empty(), |body| {
                 body.child(div().text_sm().text_color(colors.muted_foreground).child(tr("themes.inherit_colors")))
             })
             .when(!state.section.color_range().is_empty(), |body| {
-                body.child(
-                    div().flex().flex_wrap().gap_3().children(
-                        state.section.color_range().map(|index| self.workshop_color(editor, index, busy, cx)),
+                body.when(state.advanced, |body| body.child(controls::labelled_action("workshop-copy-palette", if state.dark {
+                    tr("themes.copy_section_from_light")
+                } else { tr("themes.copy_section_from_dark") })
+                    .disabled(busy)
+                    .on_click(cx.listener(|view, _, window, cx| view.copy_workshop_section_colors(window, cx)))))
+                .child(
+                    div().flex().flex_col().gap_3().children(
+                        color_indices.iter().copied().map(|index| self.workshop_color(editor, index, busy, cx)),
                     ),
                 )
             })
@@ -1008,16 +1061,30 @@ impl Workspace {
                     .text_color(colors.danger)
                     .child(error.clone())
             }));
-        let wide = window.viewport_size().width >= px(1000.);
         let library = div()
             .id("workshop-library")
             .debug_selector(|| "workshop-library".into())
+            .flex().flex_col().gap_1()
             .min_w(px(0.))
             .flex_shrink_0()
-            .overflow_y_scroll()
-            .child(tabs)
-            .when(wide, |pane| pane.w(px(156.)).h_full())
-            .when(!wide, |pane| pane.w_full().max_h(px(60.)));
+            .when(wide, |pane| pane.child(div().text_xs().text_color(colors.muted_foreground).child(tr("themes.library_heading"))))
+            .child(div().id("workshop-theme-list").min_h(px(0.)).overflow_y_scroll()
+                .when(wide, |list| list.max_h(px(180.)))
+                .when(!wide, |list| list.max_h(px(96.)))
+                .child(tabs))
+            .when(wide, |pane| pane.overflow_y_scroll())
+            .when(wide, |pane| pane
+                .child(div().h(px(1.)).my_2().bg(colors.border))
+                .child(div().text_xs().text_color(colors.muted_foreground).child(tr("themes.editor_pane")))
+                .children(sections.iter().copied().enumerate().map(|(index, section)| {
+                    let changed = editor.section_changed(section, state.dark, &document);
+                    let label = if changed { format!("{} ·", section.label()) } else { section.label().to_owned() };
+                    controls::navigation_row(("workshop-nav-section", index), label)
+                        .selected(section == state.section).disabled(busy)
+                        .on_click(cx.listener(move |view, _, window, cx| view.select_workshop_section(section, window, cx)))
+                }))
+                .w(px(168.)).h_full())
+            .when(!wide, |pane| pane.w_full().max_h(px(96.)));
         let editor = div()
             .id(("workshop-editor", state.section as usize))
             .debug_selector(|| "workshop-editor".into())
@@ -1031,12 +1098,12 @@ impl Workspace {
         preview_document.layout = ThemeLibrary::layout(cx);
         let preview_dark = Theme::global(cx).mode.is_dark();
         let sample = match state.section {
-            Section::Palette | Section::Geometry => self.theme_preview_card(&preview_document, preview_dark, cx).into_any_element(),
-            Section::Layout => self.theme_layout_preview(
-                &preview_document,
-                preview_dark,
-                window.viewport_size().width.into(),
-            ).into_any_element(),
+            Section::Frames => self.frame_preview(&preview_document, preview_dark).into_any_element(),
+            Section::Surfaces | Section::Palette | Section::Geometry => self.theme_preview_card(&preview_document, preview_dark, cx).into_any_element(),
+            Section::Layout => div().flex().flex_col().gap_3()
+                .child(self.theme_preview_card(&preview_document, preview_dark, cx))
+                .child(self.theme_layout_preview(&preview_document, preview_dark, window.viewport_size().width.into()))
+                .into_any_element(),
             Section::Controls | Section::Menus | Section::Popovers => self.workbench_body(cx),
         };
         let preview = div()
@@ -1052,8 +1119,9 @@ impl Workspace {
             .border_1()
             .border_color(colors.border)
             .bg(colors.sidebar)
-            .when(wide, |pane| pane.child(div().text_sm().child(tr("themes.preview_pane"))))
-            .child(controls::segmented_control(
+            .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(tr("themes.preview_pane")))
+            .child(div().text_xs().text_color(colors.muted_foreground).child(tr("themes.ux.preview_help")))
+            .when(state.advanced, |pane| pane.child(controls::segmented_control(
                 "workshop-preview-source",
                 Preview::ALL.map(|(preview, key)| (tr(key), state.preview == preview)),
                 cx,
@@ -1062,7 +1130,7 @@ impl Workspace {
                         view.select_workshop_preview(Preview::ALL[index].0, window, cx);
                     }))
                 },
-            ))
+            )))
             .child(
                 div()
                     .id(("workshop-preview-scroll", state.section as usize))
@@ -1087,7 +1155,7 @@ impl Workspace {
                             .child(sample),
                     ),
             )
-            .when(wide, |pane| pane.flex_shrink_0().w(px(350.)).h_full())
+            .when(wide, |pane| pane.flex_shrink_0().w(px(340.)).h_full())
             .when(!wide, |pane| pane.w_full().flex_1());
         let body = div()
             .size_full()
@@ -1119,6 +1187,22 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_3()
+            .child(controls::segmented_control(
+                "workshop-complexity",
+                [(tr("themes.ux.basic"), !state.advanced), (tr("themes.ux.advanced"), state.advanced)],
+                cx,
+                |index, button| button.disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
+                    view.theme_workshop.advanced = index == 1;
+                    if !view.theme_workshop.advanced {
+                        if !Section::BASIC.contains(&view.theme_workshop.section) {
+                            view.select_workshop_section(Section::Palette, window, cx);
+                        }
+                        view.select_workshop_preview(Preview::Draft, window, cx);
+                    }
+                    view.theme_workshop.picker = None;
+                    cx.notify();
+                })),
+            ))
             .child(
                 div()
                     .flex()
@@ -1126,7 +1210,7 @@ impl Workspace {
                     .items_center()
                     .gap_2()
                     .child(
-                        controls::icon_action("theme-copy", tr("themes.create_copy"), COPY)
+                        controls::labelled_action("theme-copy", tr("themes.create_copy"))
                             .disabled(busy)
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.clone_workshop_theme(window, cx)
@@ -1273,149 +1357,73 @@ impl Workspace {
             )
             .into_any_element()
     }
+    fn frame_preview(&self, document: &Document, dark: bool) -> impl IntoElement {
+        use themes::FrameTarget;
+        let palette = document.palette(dark);
+        div().flex().flex_col().gap_3().min_w(px(0.)).flex_shrink_0()
+            .children(FrameTarget::ALL.map(|target| {
+                let radius = px(f32::from(target.radius(document)));
+                let example = match target {
+                    FrameTarget::Navigation => tr("themes.ux.channel_general"),
+                    FrameTarget::Members => "Alex · Postline",
+                    FrameTarget::Dock => tr("themes.ux.channel_voice"),
+                    FrameTarget::VoiceTile => "Alex",
+                    FrameTarget::VoiceChat => tr("themes.ux.sample_message_one"),
+                };
+                div().flex().flex_col().gap_1().min_w(px(0.))
+                    .child(div().text_sm().child(target.label()))
+                    .child(div().min_h(px(56.)).w_full().rounded(radius).p_3().flex().items_center()
+                        .border_1().border_color(palette.color("border"))
+                        .text_color(palette.color("text"))
+                        .bg(themes::surface_for(themes::Surface::Panel, document, dark)).child(example))
+            }))
+    }
     fn theme_preview_card(&self, document: &Document, dark: bool, cx: &gpui::App) -> impl IntoElement {
         let palette = document.palette(dark);
-        let radius = px(document.geometry.radius as f32);
-        let avatar_radius = if document.geometry.round_avatars {
-            px(18.)
-        } else {
-            px(0.)
+        let radius = px(f32::from(document.geometry.radius));
+        let frame = px(f32::from(document.geometry.large_radius));
+        let nav_radius = px(f32::from(themes::FrameTarget::Navigation.radius(document)));
+        let text = palette.color("text");
+        let muted = palette.color("muted");
+        let message = |name: &'static str, key: &'static str| {
+            div().flex().items_start().gap_2().min_w(px(0.))
+                .child(super::people::portrait(name, px(30.), None, cx))
+                .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap_1()
+                    .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(name))
+                    .child(div().text_size(px(f32::from(document.geometry.font_size))).child(tr(key))))
         };
-        div()
-            .debug_selector(|| "workshop-preview".into())
-            .w_full()
-            .min_w(px(0.))
-            .flex_shrink_0()
-            .p_3()
-            .rounded(px(document.geometry.large_radius as f32))
-            .border_1()
-            .border_color(palette.color("border"))
-            .bg(themes::surface(themes::Surface::Canvas, cx))
+        div().debug_selector(|| "workshop-preview".into()).w_full().min_w(px(0.)).flex_shrink_0()
+            .flex().flex_col().rounded(frame).overflow_hidden().border_1().border_color(palette.color("border"))
+            .text_color(text).bg(themes::surface_for(themes::Surface::Canvas, document, dark))
             .when(document.geometry.shadows, |card| card.shadow_lg())
-            .flex()
-            .gap_3()
-            .when(document.layout.positions.navigation == Side::Right, |row| {
-                row.flex_row_reverse()
-            })
-            .child(
-                div()
-                    .w(px(42.))
-                    .flex_shrink_0()
-                    .rounded(radius)
-                    .bg(themes::surface(themes::Surface::Panel, cx))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_2()
-                    .children(
-                        ["accent", "highlight", "selection"]
-                            .map(|key| div().h(px(12.)).rounded(radius).bg(palette.color(key))),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .relative()
-                                    .size(px(36.))
-                                    .flex_shrink_0()
-                                    .rounded(avatar_radius)
-                                    .bg(palette.color("highlight"))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_color(palette.color("text"))
-                                    .child("P")
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .left(px(1.))
-                                            .bottom(px(1.))
-                                            .size(px(11.))
-                                            .rounded(
-                                                px(document.geometry.presence_radius as f32)
-                                                    .min(px(5.5)),
-                                            )
-                                            .border_1()
-                                            .border_color(palette.color("background"))
-                                            .bg(palette.color("online")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .text_size(px(document.geometry.font_size.into()))
-                                    .text_color(palette.color("text"))
-                                    .child(tr("themes.message_preview")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(palette.color("muted"))
-                            .child(tr("themes.this_is_how_messages_will_look")),
-                    )
-                    .when(self.theme_workshop.section == Section::Palette, |content| {
-                        content.child(
-                            div().flex().flex_wrap().gap_2().children([
-                                ("online", "common.online"),
-                                ("idle", "themes.colors.idle"),
-                                ("dnd", "themes.colors.do_not_disturb"),
-                                ("offline", "common.offline"),
-                            ].map(|(key, label)| {
-                                div().flex().items_center().gap_1().text_xs()
-                                    .text_color(palette.color("text"))
-                                    .child(div().size(px(8.))
-                                        .rounded(px(document.geometry.presence_radius.into()).min(px(4.)))
-                                        .bg(palette.color(key)))
-                                    .child(tr(label))
-                            })),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .text_sm()
-                                    .rounded(radius)
-                                    .bg(palette.color("selection"))
-                                    .text_color(palette.color("text"))
-                                    .child(tr("themes.selected_text")),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .text_sm()
-                                    .rounded(radius)
-                                    .bg(palette.color("primary"))
-                                    .text_color(palette.color("primaryText"))
-                                    .child(tr("themes.button")),
-                            )
-                            .child(
-                                div().px_2().py_1().text_sm()
-                                    .text_color(palette.color("danger"))
-                                    .child(tr("themes.error")),
-                            ),
-                    ),
-            )
+            .child(div().px_3().py_2().bg(themes::surface_for(themes::Surface::Toolbar, document, dark))
+                .border_b_1().border_color(palette.color("border")).text_sm().child("Postline"))
+            .child(div().flex().min_w(px(0.)).min_h(px(230.))
+                .when(document.layout.positions.navigation == Side::Right, |row| row.flex_row_reverse())
+                .child(div().w(px(78.)).flex_shrink_0().rounded(nav_radius).p_2().flex().flex_col().gap_2()
+                    .bg(themes::surface_for(themes::Surface::Panel, document, dark))
+                    .child(div().text_xs().text_color(muted).child(tr("themes.channels")))
+                    .child(div().px_1().py_1().rounded(radius).bg(palette.color("selection")).text_xs().child(tr("themes.ux.channel_general")))
+                    .child(div().px_1().text_xs().text_color(muted).child(tr("themes.ux.channel_voice"))))
+                .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap_3().p_2()
+                    .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(tr("themes.ux.channel_general")))
+                    .child(message("Alex", "themes.ux.sample_message_one"))
+                    .child(message("Postline", "themes.ux.sample_message_two"))
+                    .when(self.theme_workshop.advanced, |column| column.child(div().flex().flex_wrap().gap_2().children([
+                        ("online", "common.online"), ("idle", "themes.colors.idle"),
+                        ("dnd", "themes.colors.do_not_disturb"), ("offline", "common.offline"),
+                    ].map(|(status, key)| div().flex().items_center().gap_1().text_xs()
+                        .child(super::people::presence_indicator(status, px(8.), cx)).child(tr(key))))))
+                    .child(div().text_xs().text_color(palette.color("accent")).child(tr("themes.ux.sample_link")))
+                    .child(div().flex_1())
+                    .child(div().px_2().py_2().rounded(radius).border_1().border_color(palette.color("border"))
+                        .bg(palette.color("panel")).text_xs().text_color(muted).child(tr("themes.ux.message_placeholder")))))
+            .child(div().px_3().py_2().flex().items_center().gap_2().justify_end().border_t_1().border_color(palette.color("border"))
+                .child(div().flex_1().min_w(px(0.)).text_xs().text_color(muted).child(tr("themes.ux.button_example")))
+                .child(div().px_3().py_1().rounded(px(f32::from(document.components.controls.radius.unwrap_or(document.geometry.radius))))
+                    .bg(palette.color("primary")).text_color(palette.color("primaryText")).text_sm().child(tr("common.save"))))
     }
+
 }
 fn panel_label(panel: Panel) -> &'static str {
     match panel {
@@ -1438,4 +1446,16 @@ fn component_color_label(index: usize) -> String {
         _ => tr("themes.disabled_text"),
     };
     label.to_owned()
+}
+
+#[cfg(test)]
+mod workshop_ux_tests {
+    use super::*;
+    #[test]
+    fn basic_mode_exposes_common_tasks_and_advanced_retains_all_sections() {
+        assert_eq!(Section::visible(false).len(), 3);
+        assert_eq!(Section::visible(true).len(), 8);
+        assert!(Section::visible(false).iter().all(|section| Section::visible(true).contains(section)));
+        assert!(!Workshop::default().advanced);
+    }
 }

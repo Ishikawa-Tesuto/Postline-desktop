@@ -2148,6 +2148,12 @@ impl Api {
         response(request).await
     }
 
+    /// Fetch the immediately adjacent newer page, in ascending message order.
+    pub async fn history_after(&self, session: &Session, channel_id: &str, after: u64) -> Result<History> {
+        response(self.get(session, &["channels", channel_id, "messages"]).await?
+            .query(&[("limit", PAGE_SIZE.to_string()), ("afterId", after.to_string())])).await
+    }
+
     /// Returns the acknowledged message (and its client nonce), including when
     /// this request replays an already-committed send after a lost HTTP response.
     pub async fn send(

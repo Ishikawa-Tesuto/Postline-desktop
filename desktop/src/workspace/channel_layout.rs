@@ -8,7 +8,7 @@ use gpui_component::{
     switch::Switch,
     Disableable, Selectable, Theme,
 };
-use postline_core::{Category, Channel, ChannelDraft, ChannelKind, ChannelOverwrite, Role};
+use postline_core::{Api, Category, Channel, ChannelDraft, ChannelKind, ChannelOverwrite, Role, Session};
 
 use super::{modals::ModalContent, Workspace};
 
@@ -81,6 +81,47 @@ impl LayoutDialog {
     }
 }
 
+type LayoutResult = anyhow::Result<(Vec<Channel>, Vec<Category>)>;
+
+/// One cold-start request. The selected server must still be found in the
+/// authoritative server list before this response is consumed. Dropping an
+/// unused request cancels it (including on session failure/window teardown).
+pub(super) struct StartupLayoutRequest {
+    server_id: String,
+    task: Option<tokio::task::JoinHandle<LayoutResult>>,
+}
+
+impl StartupLayoutRequest {
+    pub(super) fn start(api: Api, session: Session, server_id: String) -> Self {
+        let id = server_id.clone();
+        let task = tokio::spawn(async move { fetch_layout(&api, &session, &id).await });
+        Self { server_id, task: Some(task) }
+    }
+
+    fn take_for(mut self, server_id: &str) -> Option<tokio::task::JoinHandle<LayoutResult>> {
+        if self.server_id == server_id { self.task.take() } else { None }
+    }
+}
+
+impl Drop for StartupLayoutRequest {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() { task.abort(); }
+    }
+}
+
+async fn fetch_layout(api: &Api, session: &Session, id: &str) -> LayoutResult {
+    tokio::try_join!(
+        async {
+            let _perf = gpui::postline_perf::span("network.layout_channels");
+            api.channels(session, id).await
+        },
+        async {
+            let _perf = gpui::postline_perf::span("network.layout_categories");
+            api.categories(session, id).await
+        }
+    )
+}
+
 impl Workspace {
     pub(super) fn can_manage_channels(&self) -> bool {
         self.server.is_some() && (self.can_manage_server() || self.server_access.manage_channels)
@@ -113,9 +154,14 @@ impl Workspace {
         self.channels_pending = self.channels.is_empty();
         let id = server.id.clone();
         let api = self.api.clone();
-        let request = self.runtime.spawn(async move {
-            tokio::try_join!(api.channels(&session, &id), api.categories(&session, &id))
-        });
+        let startup_request = self.startup_layout.take().and_then(|request| request.take_for(&id));
+        let request = match startup_request {
+            Some(request) => {
+                gpui::postline_perf::mark("startup.layout_request_reused");
+                request
+            }
+            None => self.runtime.spawn(async move { fetch_layout(&api, &session, &id).await }),
+        };
         cx.spawn_in(window, async move |view, cx| {
             let result = request.await;
             let _ = view.update_in(cx, |view, window, cx| {

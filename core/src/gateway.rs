@@ -1,5 +1,5 @@
 use crate::locale::tr;
-use std::time::Duration;
+use std::{future::Future, time::{Duration, Instant}};
 
 use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -53,8 +53,31 @@ pub async fn watch_channel(
     channel: String,
     updates: mpsc::Sender<GatewayEvent>,
 ) {
+    watch_channel_measured(api, session, channel, updates, None).await;
+}
+
+/// Optional elapsed-time network timing hook. The core does not depend on
+/// GPUI or on a particular telemetry backend. Only fixed phase names are sent.
+pub type ChannelTiming = fn(&'static str, Instant);
+
+async fn timed<T>(timing: Option<ChannelTiming>, name: &'static str, future: impl Future<Output = T>) -> T {
+    let started = timing.map(|_| Instant::now());
+    let result = future.await;
+    if let (Some(report), Some(started)) = (timing, started) {
+        report(name, started);
+    }
+    result
+}
+
+pub async fn watch_channel_measured(
+    api: Api,
+    session: Session,
+    channel: String,
+    updates: mpsc::Sender<GatewayEvent>,
+    timing: Option<ChannelTiming>,
+) {
     loop {
-        match watch_once(&api, &session, &channel, &updates).await {
+        match watch_once(&api, &session, &channel, &updates, timing).await {
             Ok(()) => return,
             Err(Failure::Stop(reason)) => {
                 let _ = updates.send(GatewayEvent::Stopped(reason)).await;
@@ -97,32 +120,36 @@ async fn watch_once(
     session: &Session,
     channel: &str,
     updates: &mpsc::Sender<GatewayEvent>,
+    timing: Option<ChannelTiming>,
 ) -> Result<(), Failure> {
     let mut request = api
         .gateway
         .as_str()
         .into_client_request()
         .context(tr("errors.connection.invalid_gateway_address"))?;
-    let mut authorization = format!("Bearer {}", api.access_token(session).await?)
+    let mut authorization = format!("Bearer {}",
+        timed(timing, "network.channel_access_token", api.access_token(session)).await?)
         .parse::<header::HeaderValue>()
         .context(tr("errors.connection.invalid_session"))?;
     authorization.set_sensitive(true);
     request
         .headers_mut()
         .insert(header::AUTHORIZATION, authorization);
-    let (mut socket, _) = time::timeout(Duration::from_secs(10), connect_gateway(api, request))
+    let (mut socket, _) = timed(timing, "network.channel_ws_connect",
+        time::timeout(Duration::from_secs(10), connect_gateway(api, request)))
         .await
         .context(tr("errors.connection.gateway_timed_out"))?
         .context(tr("errors.connection.gateway_unavailable"))?;
 
-    time::timeout(Duration::from_secs(10), subscribe(&mut socket, channel))
+    timed(timing, "network.channel_subscribe",
+        time::timeout(Duration::from_secs(10), subscribe(&mut socket, channel)))
         .await
         .context(tr(
             "errors.connection.gateway_did_not_acknowledge_the_subscription",
         ))??;
     // Read the snapshot after subscribing. Events emitted during the HTTP request
     // are queued on the socket and applied after the snapshot.
-    let history = api.history(session, channel, None).await?;
+    let history = timed(timing, "network.channel_history_http", api.history(session, channel, None)).await?;
     if updates.send(GatewayEvent::Snapshot(history)).await.is_err() {
         return Ok(());
     }
@@ -432,5 +459,26 @@ async fn connect_gateway(
             client_async_tls(request, stream)
                 .await.context("Gateway handshake via proxy failed")
         }
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn network_timing_reports_only_when_enabled_and_preserves_results() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn record(name: &'static str, started: Instant) {
+            assert_eq!(name, "network.test");
+            assert!(started <= Instant::now());
+            CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        assert_eq!(timed(None, "network.test", async { 42 }).await, 42);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+        let result = timed(Some(record), "network.test", async { Err::<(), _>("failure") }).await;
+        assert_eq!(result, Err("failure"));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
     }
 }

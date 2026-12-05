@@ -219,6 +219,31 @@ pub(crate) fn load_proxy_settings() -> postline_core::ProxySettings {
     proxy::load()
 }
 
+/// One-shot scheduling for noncritical startup work. `None` means released
+/// or cancelled; `Some(true)` also defers the nonvisible Home refresh.
+#[derive(Default)]
+struct StartupPrefetch(Option<bool>);
+
+impl StartupPrefetch {
+    fn begin(&mut self, server_visible: bool) {
+        self.0 = Some(server_visible);
+    }
+
+    fn home_deferred(&self) -> bool {
+        self.0 == Some(true)
+    }
+
+    fn home_started(&mut self) {
+        if let Some(deferred) = &mut self.0 {
+            *deferred = false;
+        }
+    }
+
+    fn release(&mut self) -> Option<bool> {
+        self.0.take()
+    }
+}
+
 pub struct Workspace {
     base_surface: Entity<render::WorkspaceSurface>,
     history_surface: Entity<render::WorkspaceSurface>,
@@ -298,6 +323,7 @@ pub struct Workspace {
     /// Never auto-join; open the normal preview after sign-in.
     pending_external_invite: Option<String>,
     account_revision: u64,
+    startup_prefetch: StartupPrefetch,
     invite_pending: bool,
     invite_result: Option<Result<String, String>>,
     session: Option<Session>,
@@ -305,6 +331,8 @@ pub struct Workspace {
     account_settings: account_settings::AccountSettings,
     proxy: proxy::ProxyState,
     restore_pending: bool,
+    restore_server_hint: bool,
+    startup_layout: Option<channel_layout::StartupLayoutRequest>,
     restore_retry: bool,
     account_avatar: Option<Arc<RenderImage>>,
     account_mini_details: Option<postline_core::Profile>,
@@ -375,6 +403,9 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(api: Api, proxy_settings: postline_core::ProxySettings, runtime: Handle, background: BackgroundGateway, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let restore_server_hint = crate::accounts::selected(&api).ok().flatten()
+            .and_then(|account| crate::navigation::load(&api, &account.user_id).ok().flatten())
+            .is_some_and(|nav| nav.server_id.is_some());
         let workspace = cx.entity();
         let handle = window.window_handle();
         let window_keystrokes = cx.observe_keystrokes(move |view, event, window, cx| {
@@ -557,13 +588,18 @@ impl Workspace {
             pending_invite_after_switch: None,
             pending_external_invite: None,
             account_revision: 0,
+            startup_prefetch: StartupPrefetch::default(),
             invite_pending: false,
             invite_result: None,
             session: None,
             security: security::SecurityState::default(),
             account_settings: account_settings::AccountSettings::new(window, cx),
             proxy: proxy::ProxyState::new(proxy_settings, window, cx),
-            restore_pending: false,
+            // The deferred keyring probe has not run yet. Never paint the
+            // sign-in form while the initial restore decision is unresolved.
+            restore_pending: true,
+            restore_server_hint,
+            startup_layout: None,
             restore_retry: false,
             account_avatar: None,
             account_mini_details: None,
@@ -1440,6 +1476,22 @@ impl Workspace {
         self.server_cache.put(id, snapshot);
     }
 
+    /// Release low-priority startup work exactly once, either after the first
+    /// accepted main-chat snapshot or the bounded fallback timer. Account
+    /// switches reset the flags; the timer also checks the account revision.
+    fn finish_startup_prefetch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_none() {
+            return;
+        }
+        let Some(refresh_home) = self.startup_prefetch.release() else { return; };
+        gpui::postline_perf::mark("startup.prefetch_released");
+        let active_server = self.server.as_ref().map(|server| server.id.clone());
+        self.prewarm_server_layouts(active_server.as_deref(), cx);
+        if refresh_home {
+            self.refresh_home(window, cx);
+        }
+    }
+
     /// Prefetch just a few channel trees after login. No history, avatars or
     /// membership requests: sidebar navigation must not flood the server.
     fn prewarm_server_layouts(&mut self, skip_server: Option<&str>, cx: &mut Context<Self>) {
@@ -1689,6 +1741,7 @@ impl Workspace {
         if self.session.is_none() { return; }
         // Clicking the selected rail icon must not destroy an active chat.
         if self.server.as_ref().is_some_and(|active| active.id == server.id) { return; }
+        let _perf = gpui::postline_perf::span("navigation.server_setup");
         let started = Instant::now();
         self.pending_dm_restore = None;
         self.clear_server(window, cx);
@@ -1714,10 +1767,11 @@ impl Workspace {
                 }
             }
         }
-        if self.server_banner.is_none() { self.load_server_banner(cx); }
-        // Stale-while-revalidate: cached sidebar first, authoritative REST next.
-        self.refresh_server_info(cx);
+        // Start the channel tree first: it is needed to attach the main chat.
+        // Auxiliary requests can overlap; they do not gate the selection.
         self.reload_layout(preferred, window, cx);
+        if self.server_banner.is_none() { self.load_server_banner(cx); }
+        self.refresh_server_info(cx);
         self.refresh_server_members(cx);
         if std::env::var_os("POSTLINE_PERF_DEBUG").is_some() && started.elapsed().as_millis() >= 8 {
             eprintln!("Postline perf: switch server UI setup: {:?}", started.elapsed());
@@ -1755,6 +1809,7 @@ impl Workspace {
         if self.session.is_none() {
             return;
         }
+        let _perf = gpui::postline_perf::span("navigation.channel_setup");
         self.clear_channel(window, cx);
         let id = channel.id.clone();
         self.channel = Some(channel);
@@ -1770,9 +1825,18 @@ impl Workspace {
         // Window attachment only: network worker and timeline cache survive X.
         let watched_id = id.clone();
         let server_id = self.server.as_ref().map(|server| server.id.clone());
-        let mut receiver = self.background.attach_channel(
+        let mut first_snapshot = gpui::postline_perf::timer();
+        let (cached, mut receiver) = self.background.attach_channel(
             self.api.clone(), session, id, server_id, crate::background::ChannelView::Main,
         );
+        if let Some(history) = cached {
+            // Apply the account-scoped, live snapshot before the first paint.
+            // Deltas arriving after attachment are queued for the watcher.
+            self.receive(GatewayEvent::Snapshot(history), cx);
+            gpui::postline_perf::record_since("navigation.cached_snapshot", first_snapshot.take());
+            gpui::postline_perf::first_history();
+            self.finish_startup_prefetch(window, cx);
+        }
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = receiver.recv().await {
                 let result = this.update_in(cx, |view, window, cx| {
@@ -1797,7 +1861,13 @@ impl Workspace {
                         cx.notify();
                         return false;
                     }
+                    let snapshot = matches!(&event, GatewayEvent::Snapshot(_));
                     view.receive(event, cx);
+                    if snapshot {
+                        gpui::postline_perf::record_since("navigation.first_snapshot", first_snapshot.take());
+                        gpui::postline_perf::first_history();
+                        view.finish_startup_prefetch(window, cx);
+                    }
                     cx.notify();
                     true
                 });
@@ -1813,6 +1883,7 @@ impl Workspace {
     fn receive(&mut self, event: GatewayEvent, cx: &mut Context<Self>) {
         match event {
             GatewayEvent::Snapshot(history) => {
+                let _perf = gpui::postline_perf::span("history.snapshot_apply");
                 self.remember_interrupted_main_jump();
                 self.reconcile_outbox_history(&history.items, cx);
                 self.history.reset(history);
@@ -2160,5 +2231,39 @@ mod server_cache_tests {
         cache.invalidate("server");
         assert!(!cache.entries.contains_key("server"));
         assert_ne!(cache.generation, old_generation);
+    }
+}
+
+#[cfg(test)]
+mod startup_prefetch_tests {
+    use super::StartupPrefetch;
+
+    #[test]
+    fn server_defers_home_and_releases_only_once() {
+        let mut state = StartupPrefetch::default();
+        state.begin(true);
+        assert!(state.home_deferred());
+        assert_eq!(state.release(), Some(true));
+        assert_eq!(state.release(), None);
+    }
+
+    #[test]
+    fn opening_home_early_avoids_duplicate_refresh() {
+        let mut state = StartupPrefetch::default();
+        state.begin(true);
+        state.home_started();
+        assert!(!state.home_deferred());
+        assert_eq!(state.release(), Some(false));
+    }
+
+    #[test]
+    fn home_start_and_account_reset() {
+        let mut state = StartupPrefetch::default();
+        state.begin(false);
+        assert!(!state.home_deferred());
+        assert_eq!(state.release(), Some(false));
+        state.begin(true);
+        state = StartupPrefetch::default();
+        assert_eq!(state.release(), None);
     }
 }

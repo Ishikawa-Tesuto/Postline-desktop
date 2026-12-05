@@ -29,6 +29,8 @@ mod key_dispatch;
 mod keymap;
 mod path_builder;
 mod platform;
+/// Opt-in Postline performance diagnostics.
+pub mod postline_perf;
 pub mod prelude;
 mod scene;
 mod shared_string;

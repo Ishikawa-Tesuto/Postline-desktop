@@ -194,6 +194,7 @@ mod native_invite_03c_tests {
 }
 
 fn main() -> Result<()> {
+    let _perf = gpui::postline_perf::start();
     let launch_invite = match launch_arguments()? {
         Launch::Show => None,
         Launch::Invite(identifier) => Some(identifier),
@@ -202,11 +203,13 @@ fn main() -> Result<()> {
             return Ok(());
         }
     };
+    gpui::postline_perf::mark("startup.arguments");
     appearance::activate_saved_language();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let runtime_handle = runtime.handle().clone();
+    gpui::postline_perf::mark("startup.runtime_ready");
     // Elect one desktop process per OS user before creating any tray or GPUI
     // window. A second launch only asks the existing process to show itself.
     let (instance_guard, mut instance_commands) =
@@ -214,16 +217,19 @@ fn main() -> Result<()> {
         StartResult::Primary { guard, commands } => (guard, commands),
         StartResult::Existing => return Ok(()),
     };
+    gpui::postline_perf::mark("startup.primary_instance");
     let background = BackgroundGateway::new(runtime_handle.clone());
 
     Application::new()
         .with_assets(server_icons::RailAssets)
         .run(move |cx| {
+            gpui::postline_perf::mark("startup.gpui_enter");
             gpui_component::init(cx);
             ui::menu::init(cx);
             install_paper_a3(cx);
             workspace::modals::init(cx);
             workspace::chat::init(cx);
+            gpui::postline_perf::mark("startup.ui_initialized");
 
             // The shell is kept alive by the event-driven tray task; it doesn't
             // retain the Workspace entity or a window-specific task.
@@ -261,6 +267,7 @@ fn main() -> Result<()> {
                 }
             }).detach();
             let tray = tray::create();
+            gpui::postline_perf::mark("startup.tray_initialized");
             // GPUI 0.2.2 is patched locally to keep its native event loop
             // alive when no windows exist. No fake/invisible windows are used.
             // If the tray cannot be initialized, ordinary close must quit.
@@ -293,6 +300,7 @@ fn main() -> Result<()> {
                 cx.quit();
                 return;
             }
+            gpui::postline_perf::mark("startup.window_open_returned");
             if let Some(tray) = tray {
                 let open_shell = shell.clone();
                 let quit_shell = shell.clone();

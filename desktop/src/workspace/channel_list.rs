@@ -303,6 +303,10 @@ impl Workspace {
         } else if channel.is_voice() {
             self.open_voice_room(channel, window, cx);
         } else {
+            // Re-selecting the current live row keeps the history, draft and scroll.
+            if self.live && self.channel.as_ref().is_some_and(|current| current.id == channel.id) {
+                return;
+            }
             self.select_channel(channel, window, cx);
         }
     }

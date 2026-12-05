@@ -61,6 +61,22 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn copy_workshop_section_colors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workshop_busy(cx) { return; }
+        let state = &self.theme_workshop;
+        let Some(editor) = state.editors.get(&state.selected) else { return; };
+        let dark = state.dark;
+        let values: Vec<_> = state.section.color_range().map(|index| {
+            (editor.color_input(dark, index).clone(), editor.color_input(!dark, index).read(cx).value().to_string())
+        }).collect();
+        for (input, value) in values {
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+        self.theme_workshop.picker = None;
+        self.queue_theme_preview(cx);
+        cx.notify();
+    }
+
     pub(super) fn workshop_color(
         &self,
         editor: &Editor,
@@ -75,17 +91,14 @@ impl Workspace {
         let theme = Theme::global(cx);
         let colors = theme.colors;
         let radius = theme.radius;
-        let label = COLOR_KEYS.get(index)
-            .map_or_else(|| component_color_label(index - COLOR_KEYS.len()), |(_, key)| tr(key).to_owned());
+        let label = parameters::field_label(index);
         let parsed = themes::parse_hex(raw);
-        let fallback = COLOR_KEYS.get(index).map_or(colors.popover, |(key, _)| {
-            cx.global::<ThemeLibrary>().effective_ref().palette(dark).color(key)
-        });
+        let fallback = parameters::inherited_color(cx.global::<ThemeLibrary>().effective_ref(), dark, index, cx);
         let picker_open = self.theme_workshop.picker == Some(index);
         let dirty = raw != parameters::color_value(&editor.original, dark, index);
         div()
             .flex_1()
-            .min_w(px(184.))
+            .min_w(px(0.))
             .flex()
             .flex_col()
             .gap_1()
@@ -95,20 +108,20 @@ impl Workspace {
                     .child(
                         Button::new(("theme-color", index))
                             .ghost()
-                            .size(px(30.))
-                            .p_1()
-                            .tooltip(label)
+                            .when(self.theme_workshop.advanced, |button| button.size(px(30.)).p_1())
+                            .tooltip(label.clone())
                             .disabled(busy)
                             .selected(picker_open)
                             .child(div().size(px(22.)).rounded(radius).border_1()
                                 .border_color(colors.border).bg(parsed.unwrap_or(fallback)))
+                            .when(!self.theme_workshop.advanced, |button| button.child(tr("themes.ux.choose_color")))
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 let picker = &mut view.theme_workshop.picker;
                                 *picker = (*picker != Some(index)).then_some(index);
                                 cx.notify();
                             })),
                     )
-                    .child(div().flex_1().min_w(px(0.)).child(Input::new(field).disabled(busy)))
+                    .when(self.theme_workshop.advanced, |row| row.child(div().flex_1().min_w(px(0.)).child(Input::new(field).disabled(busy))))
                     .child(
                         controls::icon_action(("reset-color", index), tr("themes.reset_parameter"), ROTATE_LEFT)
                             .disabled(busy || !dirty)
@@ -128,7 +141,52 @@ impl Workspace {
             .when(!parameters::valid_color(raw, index), |row| {
                 row.child(div().text_xs().text_color(colors.danger).child("#RRGGBB"))
             })
-            .when(picker_open, |row| row.child(self.workshop_spectrum(cx)))
+            .when(picker_open, |row| row
+                .child(self.workshop_spectrum(cx))
+                .when(!self.theme_workshop.advanced, |row| row.child(Input::new(field).disabled(busy))))
+    }
+
+    pub(super) fn workshop_quick_metric(
+        &self,
+        editor: &Editor,
+        metric: Metric,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (id, options) = match metric {
+            Metric::Font => ("workshop-quick-font", [
+                ("themes.ux.small", 14.), ("themes.ux.medium", 16.), ("themes.ux.large", 20.),
+            ]),
+            Metric::LargeRadius => ("workshop-quick-large-radius", [
+                ("themes.ux.square", 0.), ("themes.ux.soft", 8.), ("themes.ux.round", 20.),
+            ]),
+            _ => ("workshop-quick-radius", [
+                ("themes.ux.square", 0.), ("themes.ux.soft", 8.), ("themes.ux.round", 20.),
+            ]),
+        };
+        let value = metric.value(&editor.draft);
+        let custom = !options.iter().any(|(_, preset)| *preset == value);
+        let muted = Theme::global(cx).colors.muted_foreground;
+        div().flex().flex_col().gap_1().min_w(px(0.))
+            .child(div().text_sm().child(metric.label()))
+            .child(controls::segmented_control(id, options.map(|(key, preset)| (tr(key), value == preset)), cx,
+                |index, button| {
+                    let preset = options[index].1;
+                    button.disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
+                        let state = &mut view.theme_workshop;
+                        if let Some(editor) = state.editors.get_mut(&state.selected) {
+                            metric.set(&mut editor.draft, Some(preset));
+                            if let Some((_, slider)) = editor.sliders.iter().find(|(kind, _)| *kind == metric) {
+                                slider.update(cx, |slider, cx| slider.set_value(preset, window, cx));
+                            }
+                            view.queue_theme_preview(cx);
+                            cx.notify();
+                        }
+                    }))
+                }))
+            .when(custom, |row| row.child(div().text_xs().text_color(muted).child(
+                crate::locale::tf!("themes.ux.custom_value", value = value as u16)
+            )))
     }
 
     pub(super) fn workshop_metric(
@@ -141,7 +199,11 @@ impl Workspace {
     ) -> Div {
         let value = metric.value(&editor.draft);
         let dirty = metric.raw(&editor.draft) != metric.raw(&editor.original);
-        let units = if matches!(metric, Metric::Popup(_, PopupMetric::Enter | PopupMetric::Exit)) {
+        let units = if matches!(metric, Metric::Surface(SurfaceMetric::PanelLift | SurfaceMetric::ToolbarLift)) {
+            "%"
+        } else if matches!(metric, Metric::Surface(_)) {
+            "°"
+        } else if matches!(metric, Metric::Popup(_, PopupMetric::Enter | PopupMetric::Exit)) {
             tr("units.milliseconds")
         } else {
             tr("units.pixels")
@@ -151,7 +213,9 @@ impl Workspace {
             .child(
                 div().flex().items_center().gap_2().text_sm()
                     .child(div().min_w(px(0.)).flex_1().child(metric.label()))
-                    .child(format!("{} {units}", value as u16))
+                    .child(if metric.raw(&editor.draft).is_none() {
+                        format!("{} {units} · {}", value as u16, tr("themes.inherited_value"))
+                    } else { format!("{} {units}", value as u16) })
                     .child(
                         controls::icon_action(("reset-metric", slider_id), tr("themes.reset_parameter"), ROTATE_LEFT)
                             .disabled(busy || !dirty)
@@ -166,6 +230,19 @@ impl Workspace {
                             })),
                     ),
             )
+            .when(matches!(metric, Metric::Frame(_)), |field| field.child(
+                controls::labelled_action(("inherit-frame", slider_id), tr("themes.inherit_frame_radius"))
+                    .disabled(busy || metric.raw(&editor.draft).is_none())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        let state = &mut view.theme_workshop;
+                        if let Some(editor) = state.editors.get_mut(&state.selected) {
+                            metric.set(&mut editor.draft, None);
+                            editor.sync_sliders(state.section, window, cx);
+                            view.queue_theme_preview(cx);
+                            cx.notify();
+                        }
+                    }))
+            ))
             .child(Slider::new(slider).horizontal().disabled(busy))
     }
 }

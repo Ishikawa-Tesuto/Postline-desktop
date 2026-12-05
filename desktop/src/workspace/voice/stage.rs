@@ -169,6 +169,7 @@ impl Workspace {
                 .as_deref()
                 .or_else(|| self.server.as_ref().map(|server| server.id.as_str())),
         );
+        let radius = crate::appearance::themes::FrameTarget::VoiceTile.current(cx);
         let height = width * (9. / 16.);
         let avatar_size = (height / 3.).min(px(96.));
         let channel = room.id.clone();
@@ -185,7 +186,7 @@ impl Workspace {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(theme.radius)
+            .rounded(radius)
             .overflow_hidden()
             .bg(colors.sidebar)
             .border_2()
@@ -199,7 +200,7 @@ impl Workspace {
                 div().absolute().inset_0().child(
                     img(image)
                         .size_full()
-                        .rounded(theme.radius)
+                        .rounded(radius)
                         .object_fit(ObjectFit::Fill)
                         .opacity(0.64),
                 )

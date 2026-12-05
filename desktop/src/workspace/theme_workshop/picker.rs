@@ -1,11 +1,10 @@
 //! Inline spectrum: no nested deferred popovers in a settings modal.
-use super::Workspace;
+use super::{parameters, ThemeLibrary, Workspace};
 use crate::{
     appearance::{
-        themes::{self, COLOR_KEYS},
+        themes,
         Hsv,
     },
-    locale::tr,
 };
 use gpui::{
     canvas, div, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, Bounds, Context,
@@ -20,7 +19,9 @@ impl Workspace {
             return div().into_any_element();
         };
         let raw = editor.color_input(state.dark, index).read(cx).value();
-        let color = themes::parse_hex(raw.trim()).unwrap_or_else(|| rgb(0x9c859b).into());
+        let color = themes::parse_hex(raw.trim()).unwrap_or_else(|| {
+            parameters::inherited_color(cx.global::<ThemeLibrary>().effective_ref(), state.dark, index, cx)
+        });
         let hsv = Hsv::from_rgb(Rgba::from(color), state.hue);
         let hue = |h| Hsv { h, s: 1., v: 1. }.rgb();
         let colors = Theme::global(cx).colors;
@@ -35,11 +36,7 @@ impl Workspace {
             .border_1()
             .border_color(colors.border)
             .bg(colors.sidebar)
-            .child(div().text_sm().child(if index < COLOR_KEYS.len() {
-                tr(COLOR_KEYS[index].1).to_owned()
-            } else {
-                super::component_color_label(index - COLOR_KEYS.len())
-            }))
+            .child(div().text_sm().child(parameters::field_label(index)))
             .child(
                 self.workshop_color_surface(false, hsv, cx)
                     .bg(linear_gradient(
