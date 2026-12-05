@@ -67,11 +67,16 @@ impl Workspace {
             None
         };
         if let Some(content) = desired {
-            if self
-                .account_popup
-                .as_ref()
-                .is_some_and(|popup| popup.content == content && !popup.motion.closing())
-            {
+            if let Some(popup) = self.account_popup.as_mut().filter(|popup| popup.content == content) {
+                if popup.motion.closing() {
+                    self.account_popup_sequence += 1;
+                    popup.sequence = self.account_popup_sequence;
+                    if !popup.focus.contains_focused(window, cx) {
+                        popup.previous = window.focused(cx);
+                    }
+                    popup.focus.focus(window);
+                    popup.motion.reopen(cx.global::<crate::appearance::AppearancePreferences>().options.animate_modals);
+                }
                 return;
             }
             if let Some(popup) = self.account_popup.take() {
@@ -183,7 +188,7 @@ impl Workspace {
             }))
             .child(style.place(
                 div()
-                    .opacity(progress)
+                    .paint_transition(crate::ui::motion::popup_scale(progress), progress)
                     .child(body)
                     .when(popup.motion.closing(), |body| {
                         body.child(div().absolute().inset_0().occlude())
@@ -201,7 +206,7 @@ impl Workspace {
                 let menu_style = Style::get(Kind::Menu, cx);
                 frame.child(menu_style.place(
                     div()
-                        .opacity(progress)
+                        .paint_transition(crate::ui::motion::popup_scale(progress), progress)
                         .child(self.accounts_menu(window, cx))
                         .when(popup.motion.closing(), |body| {
                             body.child(div().absolute().inset_0().occlude())
@@ -237,7 +242,7 @@ impl Workspace {
                     > f32::from(window.viewport_size().width) - 8.;
                 frame.child(menu_style.place(
                     div()
-                        .opacity(progress)
+                        .paint_transition(crate::ui::motion::popup_scale(progress), progress)
                         .child(self.presence_menu(window, cx))
                         .when(popup.motion.closing(), |body| {
                             body.child(div().absolute().inset_0().occlude())

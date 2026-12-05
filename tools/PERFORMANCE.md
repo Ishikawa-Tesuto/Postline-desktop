@@ -128,3 +128,67 @@ Repeat idle CPU/RSS measurements with `POSTLINE_PERF` off and on, after waiting
 window; repeat with keepalive 1000 and 100. Test rapid scrolling, input, modals,
 media, Wayland/X11 and Windows before deciding whether to change the tail further.
 There is no claim that the 100 ms tail alone reduces steady-state idle CPU.
+
+
+## P3A: reversible motion
+
+Shared `Motion` now uses a linear phase and a common smoothstep presentation
+curve. Closing or reopening preserves the currently sampled phase, with the
+remaining duration proportional to the remaining distance. Repeating a target
+does not restart its clock. At most one next-frame callback is queued per Motion
+instance; a dropped instance does not notify its previous surface. The callback
+continues to invalidate only the existing target view, not Workspace directly.
+Existing theme-defined popup durations, geometry, and animation preferences are
+unchanged. Settings and Friends tab reveals use the same easing curve.
+
+Rapid reopen is wired for account/presence popups (same content), DM folder
+menu, Inbox, and the same submenu. Sequence/generation guards invalidate an old
+close timer even after another close. Inbox keeps its existing data and in-flight
+request on reversal; a dirty, nonloading Inbox still refreshes. Other consumers
+benefit from the common shorter interrupted close, but do not gain reopen
+behavior in this pass. Modal scaling, button hover/press transitions and media
+transitions are not part of P3A. No simulated scaling via relayout.
+
+Run `cargo test --locked -p postline-desktop ui::motion::tests` and build release.
+For 20–30 seconds repeatedly toggle Inbox, account card, presence, folders and
+move across nested menu items. Try open–close–open–close faster than the theme
+exit duration; check no lingering popup, stale close, loss of keyboard focus,
+or click-through. Verify theme-specific durations (including zero), animation
+option off, switching popup content, switching accounts, and closing during a
+network request. Repeat settings/friends tab switching and modal closing during
+entry. Compare `ui.workspace`, `ui.base`, `ui.modal`, `ui.menu`, `ui.inbox`,
+`frame.draw` and `frame.redraw` in P0 reports with the same input workload. After
+closing everything wait at least 10 seconds before idle sampling. CPU-side
+metrics are not physical display timing. Test on Linux/Wayland/X11 and Windows.
+
+## P3B: shared microinteractions
+
+Opt-in solid-background transitions in vendored GPUI use the resolved paint
+style (90 ms smoothstep in Postline). Existing stateful element IDs own the
+transition state. The first paint is settled, retargeting samples the current
+color, and the final paint uses the exact target style. Transparent colors use
+premultiplied sRGB interpolation. Gradients and patterns are never flattened.
+There is no timer, and only running transitions request a subsequent frame
+for the owning view. This is not a GPU-only compositor animation: GPUI still
+has to draw that view. No layout or input handling is replaced.
+
+Shared buttons (excluding disabled and forced workbench preview states),
+channel navigation rows, enabled common menu items and toggle tracks opt in.
+The toggle thumb uses the P3A Motion state in a fixed-size layout slot and
+paints one themed quad moving over 120 ms. The existing interface-animations
+preference disables both effects. Existing theme colors, radii and native
+button focus/activation are preserved. No new theme format or dependencies.
+
+Check that rapid hover/press/release and keyboard activation work in the
+channel list, title bar actions, common context menus and settings. Rapidly
+toggle a switch; verify its thumb reverses without relocating text or changing
+the hitbox. Check Paper A3 and rounded themes, light/dark, disabled buttons,
+forced preview states and animations off. Compare P0 `frame.draw`,
+`frame.redraw`, `ui.base` and `ui.workspace` in identical hover/toggle scenarios;
+verify there are no continuing animation redraws 10 seconds after interaction.
+Run `cargo check --workspace --locked`, `cargo build --release --locked -p
+postline-desktop`. The GPUI regression module is `solid_background_motion_tests`
+(standalone vendored GPUI test build requires its development dependencies).
+Postline's existing `ui::motion::tests` covers reversal and reduced motion for
+the thumb. Whole-popup scaling, button press scaling and arbitrary gradient
+transitions are not implemented by P3B.

@@ -824,10 +824,10 @@ impl Workspace {
         } else {
             None
         };
-        let status = if connected {
-            tr("voice.connected")
-        } else {
-            tr("app.connecting")
+        let status = match self.voice.phase {
+            Phase::Connected => tr("voice.connected"),
+            Phase::Connecting => tr("app.connecting"),
+            Phase::Disconnected => tr("voice.disconnected"),
         };
         let mic_icon = if self.voice.microphone_muted {
             MIC_OFF
@@ -961,6 +961,7 @@ impl Workspace {
                     )
                     .child(
                         button("voice-global-disconnect")
+                            .disabled(self.voice.phase == Phase::Disconnected)
                             .tooltip(tr("voice.disconnect"))
                             .child(action_icon(CALL_END).size(px(18.0)))
                             .on_click(cx.listener(|view, _, _, cx| view.leave_voice(cx))),

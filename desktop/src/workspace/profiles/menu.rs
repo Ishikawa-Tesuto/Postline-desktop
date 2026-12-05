@@ -230,7 +230,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_1()
-            .opacity(progress)
+            .paint_transition(crate::ui::motion::popup_scale(progress), progress)
             .on_mouse_down_out(
                 cx.listener(|view, _, window, cx| view.close_profile_popover(window, cx)),
             )

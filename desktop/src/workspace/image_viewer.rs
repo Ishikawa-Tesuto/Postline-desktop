@@ -1,12 +1,13 @@
 //! An independent image surface: zoom/pan never invalidates chat history.
-use super::{controls, media_player::Surface, menus::MenuKind, Workspace};
+use super::{controls, media_player::Surface, media_transition::{Anchor, Flight, Key}, menus::MenuKind, motion::Motion, Workspace};
 use crate::{
+    appearance::AppearancePreferences,
     locale::tr,
     server_icons as icons,
     ui::menu::{Item, Menu},
 };
 use gpui::{
-    div, img, point, prelude::*, px, App, AppContext, ClipboardItem, Context, DismissEvent, Entity,
+    div, img, point, size, prelude::*, px, App, AppContext, Bounds, ClipboardItem, Context, Entity,
     FocusHandle, Focusable, IntoElement, MouseButton, Pixels, Point, Render, RenderImage,
     Subscription, WeakEntity, Window,
 };
@@ -22,6 +23,9 @@ pub(super) struct Source {
     pub source: String,
     pub name: String,
     message: Option<(Surface, u64)>,
+    dimensions: Option<(f32, f32)>,
+    attachment_index: Option<usize>,
+    embed_slot: Option<String>,
 }
 impl Source {
     pub fn new(
@@ -33,13 +37,75 @@ impl Source {
             source: source.into(),
             name: name.into(),
             message,
+            dimensions: None,
+            attachment_index: None,
+            embed_slot: None,
         }
     }
+
+    pub(super) fn from_media(media: &postline_core::Media, surface: Surface, message: u64, index: usize) -> Self {
+        let mut source = Self::new(media.source(), media.name(), Some((surface, message)));
+        source.attachment_index = Some(index);
+        source.dimensions = media.width.zip(media.height)
+            .filter(|(width, height)| *width > 0 && *height > 0)
+            .map(|(width, height)| (width as f32, height as f32));
+        source
+    }
+
+    pub(super) fn with_embed_slot(mut self, slot: String) -> Self {
+        self.embed_slot = Some(slot);
+        self
+    }
+
+    pub(super) fn anchor_key(&self, revision: u64) -> Option<Key> {
+        let (surface, message) = self.message?;
+        Some(Key { revision, surface, message, index: self.attachment_index,
+            embed_slot: self.embed_slot.clone(), source: self.source.clone() })
+    }
+
+    fn same_image(&self, other: &Self) -> bool {
+        self.source == other.source && self.message == other.message
+            && self.attachment_index == other.attachment_index
+            && self.embed_slot == other.embed_slot
+    }
+}
+
+fn visible_gallery(
+    media: &[postline_core::Media],
+    surface: Surface,
+    message: u64,
+    revealed: impl Fn(&postline_core::Media) -> bool,
+) -> Vec<Source> {
+    media.iter().enumerate()
+        .filter(|(_, media)| media.is_image() && !media.source().is_empty()
+            && (!media.spoiler || revealed(media)))
+        .map(|(index, media)| Source::from_media(media, surface, message, index))
+        .collect()
+}
+
+fn gallery_index(images: &[Source], current: &Source) -> Option<usize> {
+    images.iter().position(|image| image.same_image(current))
+}
+
+fn adjacent_index(index: usize, count: usize, step: i32) -> Option<usize> {
+    if index >= count { return None; }
+    let next = match step {
+        -1 => index.checked_sub(1)?,
+        1 => index.checked_add(1)?,
+        _ => return None,
+    };
+    (next < count).then_some(next)
+}
+
+enum Action {
+    Dismiss,
+    Step(i32),
 }
 pub(super) struct Opened {
     pub view: Entity<Viewer>,
-    _dismiss: Subscription,
+    _actions: Subscription,
     restore: Option<FocusHandle>,
+    close_sequence: u64,
 }
 struct Loaded {
     bytes: Arc<Vec<u8>>,
@@ -62,6 +128,13 @@ pub(super) struct Viewer {
     pan: Point<f32>,
     drag: Option<Point<Pixels>>,
     saving: bool,
+    motion: Motion,
+    picture_motion: Motion,
+    flight_anchor: Option<Anchor>,
+    generation: u64,
+    // Only the position is cached; adjacent sources are resolved from the
+    // current authorized message on each navigation action.
+    gallery: Option<(usize, usize)>,
 }
 fn decode(bytes: impl Into<super::media_cache::Bytes>) -> anyhow::Result<Loaded> {
     let bytes = bytes.into();
@@ -246,26 +319,56 @@ fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 impl Workspace {
+    fn viewer_gallery(&self, source: &Source) -> Vec<Source> {
+        let Some((surface, id)) = source.message else { return Vec::new() };
+        let message = match surface {
+            Surface::History => self.message(id),
+            Surface::VoiceChat => self.voice_chat.message(id),
+            Surface::Inbox => self.inbox.items.iter()
+                .find(|item| item.hit.message.id == id)
+                .map(|item| &item.hit.message),
+        };
+        let Some(message) = message else { return Vec::new() };
+        visible_gallery(&message.media, surface, id, |media|
+            self.attachments.spoiler_revealed(id, media.source()))
+    }
+
     pub(super) fn open_image_viewer(
         &mut self,
         source: Source,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.session.is_none() { return; }
         self.dismiss_context_menu_now(window, cx);
-        if let Some(open) = self.image_viewer.take() {
-            open.view.update(cx, |viewer, cx| viewer.release(cx));
-            if let Some(focus) = open.restore {
-                focus.focus(window);
-            }
+        let animated = cx.global::<AppearancePreferences>().options.animate_modals;
+        if let Some(open) = self.image_viewer.as_mut()
+            .filter(|open| open.view.read(cx).source.same_image(&source))
+        {
+            open.close_sequence = open.close_sequence.wrapping_add(1);
+            open.view.update(cx, |viewer, cx| {
+                viewer.motion.reopen(animated);
+                viewer.picture_motion.reopen(animated);
+                viewer.focus.focus(window);
+                cx.notify();
+            });
+            return;
         }
+        self.close_image_viewer_now(window, cx);
         let restore = window.focused(cx);
+        let images = self.viewer_gallery(&source);
+        let gallery = gallery_index(&images, &source).map(|index| (index, images.len()));
         let api = self.api.clone();
         let session = self.session.clone();
         let runtime = self.runtime.clone();
         let cache = self.attachments.downloads.clone();
         let preview = self.image_cache.lock().ok().and_then(|cache|
             cache.get(&source.source, crate::server_icons::decode_attachment));
+        let key = source.anchor_key(self.account_revision);
+        let flight_anchor = key.as_ref().and_then(|key| self.media_anchors.get(key, window));
+        // Leave the original layout intact, but do not show a second bright
+        // copy under the flying image. The tracker remains mounted.
+        self.media_anchors.hide_image(key.filter(|_| flight_anchor.is_some() && preview.is_some() && animated));
         let view = cx.new(|cx| Viewer {
             source,
             api,
@@ -280,38 +383,119 @@ impl Workspace {
             pan: point(0., 0.),
             drag: None,
             saving: false,
+            motion: Motion::new(animated, 200, 160),
+            picture_motion: Motion::new(false, 130, 0),
+            flight_anchor,
+            generation: 0,
+            gallery,
         });
         view.focus_handle(cx).focus(window);
-        let dismiss = cx.subscribe_in(
+        let actions = cx.subscribe_in(
             &view,
             window,
-            |workspace, entity, _: &DismissEvent, window, cx| {
+            |workspace, entity, action: &Action, window, cx| {
                 if workspace
                     .image_viewer
                     .as_ref()
                     .is_some_and(|open| &open.view == entity)
                 {
-                    workspace.close_image_viewer(window, cx);
+                    match action {
+                        Action::Dismiss => workspace.close_image_viewer(window, cx),
+                        Action::Step(step) => workspace.step_image_viewer(*step, window, cx),
+                    }
                 }
             },
         );
         view.update(cx, |view, cx| view.load(cx));
         self.image_viewer = Some(Opened {
             view,
-            _dismiss: dismiss,
+            _actions: actions,
             restore,
+            close_sequence: 0,
         });
         cx.notify();
     }
+    fn step_image_viewer(&mut self, step: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.image_viewer else { return };
+        let view = open.view.clone();
+        if view.read(cx).motion.closing() { return; }
+        let images = self.viewer_gallery(&view.read(cx).source);
+        let index = gallery_index(&images, &view.read(cx).source);
+        let next = index.and_then(|index| adjacent_index(index, images.len(), step));
+        let Some(next) = next else {
+            view.update(cx, |viewer, cx| {
+                viewer.gallery = index.map(|index| (index, images.len()));
+                cx.notify();
+            });
+            return;
+        };
+        let source = images[next].clone();
+        let preview = self.image_cache.lock().ok().and_then(|cache|
+            cache.get(&source.source, crate::server_icons::decode_attachment));
+        let animated = cx.global::<AppearancePreferences>().options.animate_modals;
+        let key = source.anchor_key(self.account_revision).filter(|key|
+            animated && preview.is_some() && self.media_anchors.get(key, window).is_some());
+        self.media_anchors.hide_image(key);
+        view.update(cx, |viewer, cx| {
+            viewer.switch_image(source, preview, (next, images.len()), animated, cx);
+        });
+        cx.notify();
+    }
+
     pub(super) fn close_image_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_context_menu_now(window, cx);
+        let animated = cx.global::<AppearancePreferences>().options.animate_modals;
+        // Re-resolve the origin in the last rendered frame. The message may
+        // have moved, disappeared, or been scrolled out while viewing it.
+        let target = self.image_viewer.as_ref().and_then(|open| {
+            let key = open.view.read(cx).source.anchor_key(self.account_revision)?;
+            self.media_anchors.get(&key, window)
+        });
+        let Some(open) = self.image_viewer.as_mut() else { return };
+        if animated && open.view.read(cx).motion.closing() { return; }
+        let duration = open.view.update(cx, |viewer, cx| {
+            viewer.drag = None;
+            // Preserve the path on an immediate reversal. At rest use the
+            // freshly measured target, including after gallery navigation.
+            if viewer.motion.progress() >= 1. || viewer.flight_anchor.is_none() || target.is_none() {
+                viewer.flight_anchor = target;
+            }
+            let duration = viewer.motion.close(animated);
+            cx.notify();
+            duration
+        });
+        let Some(duration) = duration else {
+            self.close_image_viewer_now(window, cx);
+            return;
+        };
+        open.close_sequence = open.close_sequence.wrapping_add(1);
+        let sequence = open.close_sequence;
+        let id = open.view.entity_id();
+        let timer = cx.background_executor().timer(duration);
+        cx.spawn_in(window, async move |view, cx| {
+            timer.await;
+            let _ = view.update_in(cx, |workspace, window, cx| {
+                if workspace.image_viewer.as_ref().is_some_and(|open|
+                    open.view.entity_id() == id && open.close_sequence == sequence
+                        && open.view.read(cx).motion.closing())
+                {
+                    workspace.close_image_viewer_now(window, cx);
+                }
+            });
+        }).detach();
+    }
+
+    // Channel/account changes must never leave the old image on screen for an
+    // exit animation. Only explicit user dismissals go through Motion.
+    pub(super) fn close_image_viewer_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(open) = self.image_viewer.take() {
+            self.media_anchors.hide_image(None);
             open.view.update(cx, |viewer, cx| viewer.release(cx));
             if let Some(focus) = open.restore {
                 focus.focus(window);
             }
+            cx.notify();
         }
-        cx.notify();
     }
     pub(super) fn open_image_menu(
         &mut self,
@@ -515,7 +699,7 @@ pub(super) fn image_items(
             }),
     )
 }
-impl gpui::EventEmitter<DismissEvent> for Viewer {}
+impl gpui::EventEmitter<Action> for Viewer {}
 impl Focusable for Viewer {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -523,21 +707,58 @@ impl Focusable for Viewer {
 }
 impl Viewer {
     fn release(&mut self, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
         if let Some(loaded) = self.loaded.take() {
-            cx.drop_image(loaded.image.clone(), None);
+            let image = loaded.image.clone();
+            // Defer release until the current window/atlas is back in App.
+            cx.defer(move |cx| cx.drop_image(image, None));
         }
     }
+
+    fn switch_image(&mut self, source: Source, preview: Option<Arc<RenderImage>>,
+        gallery: (usize, usize), animated: bool, cx: &mut Context<Self>)
+    {
+        self.release(cx);
+        self.source = source;
+        // A gallery step is not the opening flight of the previous image.
+        // Settle that transition, then let the new image use its own fade.
+        self.motion.reopen(false);
+        self.flight_anchor = None;
+        self.preview = preview;
+        self.gallery = Some(gallery);
+        self.error = None;
+        self.saving = false;
+        self.zoom = 1.;
+        self.pan = point(0., 0.);
+        self.drag = None;
+        self.picture_motion = Motion::new(animated && self.preview.is_some(), 130, 0);
+        self.load(cx);
+        cx.notify();
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
         let cache = self.cache.clone();
         let api = self.api.clone();
         let session = self.session.clone();
         let runtime = self.runtime.clone();
         let source = self.source.source.clone();
+        let generation = self.generation;
         cx.spawn(async move |view, cx| {
             let result = load(cache, api, session, runtime, source).await;
             let _ = view.update(cx, |view, cx| {
+                if view.generation != generation { return; }
                 match result {
-                    Ok(image) => view.loaded = Some(image),
+                    Ok(image) => {
+                        if view.preview.is_none() {
+                            let animated = cx.global::<AppearancePreferences>().options.animate_modals;
+                            view.picture_motion = Motion::new(animated && !view.motion.closing(), 130, 0);
+                            // A late download must not pop into a closing viewer.
+                            if view.motion.closing() {
+                                let _ = view.picture_motion.close(false);
+                            }
+                        }
+                        view.loaded = Some(image);
+                    },
                     Err(error) => view.error = Some(error.to_string()),
                 }
                 cx.notify();
@@ -545,9 +766,12 @@ impl Viewer {
         })
         .detach();
     }
-    fn area(window: &Window) -> (f32, f32, f32) {
+    fn area(&self, window: &Window) -> (f32, f32, f32) {
         let width = f32::from(window.viewport_size().width);
-        let top = if width < 640. { 104. } else { 64. };
+        let has_gallery = self.gallery.is_some_and(|(_, count)| count > 1);
+        let top = if has_gallery && width < 380. { 140. }
+            else if width < (if has_gallery { 780. } else { 640. }) { 104. }
+            else { 64. };
         (
             width,
             (f32::from(window.viewport_size().height) - top - 16.).max(1.),
@@ -560,12 +784,13 @@ impl Viewer {
         } else {
             let image = self.preview.as_ref()?;
             let size = image.size(0);
-            Some((image.clone(), size.width.0 as f32, size.height.0 as f32))
+            let (width, height) = self.source.dimensions.unwrap_or((size.width.0 as f32, size.height.0 as f32));
+            Some((image.clone(), width, height))
         }
     }
 
     fn fit(&self, window: &Window) -> f32 {
-        let (w, h, _) = Self::area(window);
+        let (w, h, _) = self.area(window);
         self.picture()
             .map(|(_, width, height)| {
                 ((w - 32.).max(1.) / width)
@@ -576,7 +801,7 @@ impl Viewer {
     }
     fn constrain(&mut self, window: &Window) {
         if let Some(image) = &self.loaded {
-            let (w, h, _) = Self::area(window);
+            let (w, h, _) = self.area(window);
             let scale = self.fit(window) * self.zoom;
             self.pan.x = self.pan.x.clamp(
                 -((image.width * scale - w) / 2.).max(0.),
@@ -595,11 +820,12 @@ impl Viewer {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if self.motion.closing() { return; }
         let old = self.zoom;
         self.zoom = (old * factor).clamp(0.1, 16.);
         let ratio = self.zoom / old;
         if let Some(at) = at {
-            let (w, h, top) = Self::area(window);
+            let (w, h, top) = self.area(window);
             let x = f32::from(at.x) - w / 2.;
             let y = f32::from(at.y) - top - h / 2.;
             self.pan = point(
@@ -611,11 +837,14 @@ impl Viewer {
         cx.notify();
     }
     fn reset(&mut self, cx: &mut Context<Self>) {
+        if self.motion.closing() { return; }
         self.zoom = 1.;
         self.pan = point(0., 0.);
         cx.notify();
     }
     fn copy(&mut self, cx: &mut Context<Self>) {
+        if self.motion.closing() { return; }
+        let generation = self.generation;
         let Some(loaded) = self.loaded.clone() else {
             return;
         };
@@ -626,7 +855,8 @@ impl Viewer {
                 match result {
                     Ok(Some(item)) => cx.write_to_clipboard(item),
                     Ok(None) => {}
-                    Err(error) => view.error = Some(error.to_string()),
+                    Err(error) if view.generation == generation => view.error = Some(error.to_string()),
+                    Err(_) => {},
                 }
                 cx.notify();
             });
@@ -634,6 +864,8 @@ impl Viewer {
         .detach();
     }
     fn save(&mut self, cx: &mut Context<Self>) {
+        if self.motion.closing() { return; }
+        let generation = self.generation;
         let Some(loaded) = self.loaded.clone() else {
             return;
         };
@@ -655,6 +887,7 @@ impl Viewer {
             }
             .await;
             let _ = view.update(cx, |view, cx| {
+                if view.generation != generation { return; }
                 view.saving = false;
                 if let Err(error) = result {
                     view.error = Some(error.to_string());
@@ -668,9 +901,17 @@ impl Viewer {
 }
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _perf = gpui::postline_perf::span("ui.image_viewer");
         self.constrain(window);
-        let (w, h, top) = Self::area(window);
-        let ready = self.loaded.is_some();
+        let (w, h, top) = self.area(window);
+        let animated = cx.global::<AppearancePreferences>().options.animate_modals;
+        let closing = self.motion.closing();
+        let progress = if animated { self.motion.frame(window, cx.entity_id()) }
+            else if closing { 0. } else { 1. };
+        let picture_progress = if animated {
+            self.picture_motion.frame(window, cx.entity_id())
+        } else { 1. };
+        let ready = self.loaded.is_some() && !closing;
         let scale = self.fit(window) * self.zoom;
         let tool = |id, label, icon| {
             controls::icon_action(id, label, icon)
@@ -679,7 +920,21 @@ impl Render for Viewer {
                 .min_w(px(28.))
         };
         let image = self.picture();
+        let waiting = image.is_none() && self.error.is_none() && !closing;
         let pan = self.pan;
+        let picture = image.map(|(image, width, height)| {
+            let destination = Bounds::new(
+                point(px((w - width * scale) / 2. + pan.x), px(top + (h - height * scale) / 2. + pan.y)),
+                size(px(width * scale), px(height * scale)),
+            );
+            let clip = Bounds::new(point(px(0.), px(top)), size(px(w), px(h)));
+            let anchor = self.flight_anchor.filter(|anchor| animated && anchor.matches_viewport(window));
+            let (geometry, opacity) = match anchor {
+                Some(anchor) => (Flight::new(anchor, destination, clip, progress), picture_progress),
+                None => (Flight { bounds: destination, clip }, progress * picture_progress),
+            };
+            (geometry, opacity, image)
+        });
         div()
             .id("image-viewer")
             .debug_selector(|| "image-viewer".into())
@@ -688,14 +943,20 @@ impl Render for Viewer {
             .occlude()
             .track_focus(&self.focus)
             .key_context("PostlineImageViewer")
-            .bg(gpui::rgba(0x000000ed))
+            .bg(gpui::Hsla::from(gpui::rgba(0x000000ed)).opacity(progress))
             .text_color(gpui::rgb(0xf2f5f8))
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
+                if view.motion.closing() {
+                    cx.stop_propagation();
+                    return;
+                }
                 let key = event.keystroke.key.as_str();
                 let command =
                     event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
                 match key {
-                    "escape" => cx.emit(DismissEvent),
+                    "escape" => cx.emit(Action::Dismiss),
+                    "left" => cx.emit(Action::Step(-1)),
+                    "right" => cx.emit(Action::Step(1)),
                     "+" | "=" => view.zoom_by(1.25, None, window, cx),
                     "-" => view.zoom_by(0.8, None, window, cx),
                     "0" => view.reset(cx),
@@ -714,7 +975,7 @@ impl Render for Viewer {
                 MouseButton::Left,
                 cx.listener(|_, _, _, cx| {
                     cx.stop_propagation();
-                    cx.emit(DismissEvent);
+                    cx.emit(Action::Dismiss);
                 }),
             )
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -727,7 +988,7 @@ impl Render for Viewer {
             )
             .on_mouse_move(
                 cx.listener(|view, event: &gpui::MouseMoveEvent, window, cx| {
-                    if event.pressed_button != Some(MouseButton::Left) {
+                    if view.motion.closing() || event.pressed_button != Some(MouseButton::Left) {
                         view.drag = None;
                         return;
                     }
@@ -758,37 +1019,34 @@ impl Render for Viewer {
                     .right_0()
                     .bottom(px(16.))
                     .overflow_hidden()
-                    .when_some(image, |area, (image, width, height)| {
-                        area.child(
-                            div()
-                                .id("viewer-image")
-                                .debug_selector(|| "viewer-image".into())
-                                .absolute()
-                                .left(px((w - width * scale) / 2. + pan.x))
-                                .top(px((h - height * scale) / 2. + pan.y))
-                                .w(px(width * scale))
-                                .h(px(height * scale))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
-                                        view.drag = Some(event.position);
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child(
-                                    img(image)
-                                        .size_full()
-                                        .object_fit(gpui::ObjectFit::Contain)
-                                        .id("image-viewer-animation"),
-                                ),
-                        )
+                    .when(waiting, |area| {
+                        area.child(div().size_full().flex().items_center().justify_center()
+                            .text_sm().opacity(progress).child(tr("viewer.loading")))
                     })
                     .when_some(self.error.clone(), |area, error| {
                         area.child(div().size_full().flex().items_center().justify_center()
-                            .text_sm().child(error))
+                            .text_sm().opacity(progress).child(error))
                     }),
             )
+            .when_some(picture, |root, (geometry, opacity, image)| {
+                // The same element hierarchy is used at rest and in flight.
+                // Hit testing follows the displayed rectangle, not its endpoint.
+                root.child(geometry.layer(
+                    div().id("viewer-image")
+                        .debug_selector(|| "viewer-image".into())
+                        .size_full().cursor_pointer().opacity(opacity)
+                        .on_mouse_down(MouseButton::Left,
+                            cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
+                                if !view.motion.closing() {
+                                    view.drag = Some(event.position);
+                                }
+                                cx.stop_propagation();
+                            }))
+                        .child(img(image).size_full()
+                            .rounded(gpui_component::Theme::global(cx).radius)
+                            .object_fit(gpui::ObjectFit::Contain)
+                            .id("image-viewer-animation"))))
+            })
             .child(
                 div()
                     .absolute()
@@ -800,6 +1058,7 @@ impl Render for Viewer {
                     .gap_2()
                     .items_center()
                     .justify_between()
+                    .opacity(progress)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
@@ -812,11 +1071,22 @@ impl Render for Viewer {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
+                            .max_w_full()
                             .items_center()
                             .gap_1()
                             .p_1()
                             .rounded(gpui_component::Theme::global(cx).radius)
                             .bg(gpui::rgba(0x20242beb))
+                            .when_some(self.gallery.filter(|(_, count)| *count > 1), |bar, (index, count)| {
+                                bar.child(tool("viewer-previous", tr("viewer.previous"), icons::BACK)
+                                    .disabled(closing || index == 0)
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Action::Step(-1)))))
+                                    .child(div().text_xs().child(format!("{} / {}", index + 1, count)))
+                                    .child(tool("viewer-next", tr("viewer.next"), icons::FORWARD)
+                                    .disabled(closing || index + 1 == count)
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Action::Step(1)))))
+                            })
                             .child(
                                 tool("viewer-minus", tr("viewer.zoom_out"), icons::ZOOM_OUT)
                                     .disabled(!ready)
@@ -840,6 +1110,7 @@ impl Render for Viewer {
                             )
                             .child(
                                 tool("viewer-fit", tr("viewer.fit"), icons::FIT)
+                                    .disabled(closing)
                                     .on_click(cx.listener(|view, _, _, cx| view.reset(cx))),
                             )
                             .child(
@@ -855,6 +1126,7 @@ impl Render for Viewer {
                             .when(!self.api.is_local_attachment(&self.source.source), |bar| {
                                 bar.child(
                                     tool("viewer-original", tr("viewer.original"), icons::LINK)
+                                        .disabled(closing)
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             if let Ok(url) = view.api.media_url(&view.source.source) {
                                                 cx.open_url(&url);
@@ -864,7 +1136,8 @@ impl Render for Viewer {
                             })
                             .child(
                                 tool("viewer-close", tr("common.close"), icons::CLOSE)
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
+                                    .disabled(closing)
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Action::Dismiss))),
                             ),
                     ),
             )
@@ -874,6 +1147,7 @@ impl Render for Viewer {
                     .bottom_2()
                     .left_4()
                     .text_sm()
+                    .opacity(progress)
                     .child(error.clone())
             }))
     }
@@ -881,6 +1155,45 @@ impl Render for Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gallery_steps_do_not_wrap_or_cross_boundaries() {
+        for count in 1..=10 {
+            for index in 0..count {
+                assert_eq!(adjacent_index(index, count, -1), index.checked_sub(1));
+                assert_eq!(adjacent_index(index, count, 1), (index + 1 < count).then_some(index + 1));
+                assert_eq!(adjacent_index(index, count, 0), None);
+            }
+        }
+        assert_eq!(adjacent_index(0, 0, 1), None);
+    }
+    #[test]
+    fn gallery_identity_is_scoped_to_message_and_surface() {
+        let images = vec![Source::new("a", "a.png", Some((Surface::History, 7)))];
+        assert_eq!(gallery_index(&images, &images[0]), Some(0));
+        assert_eq!(gallery_index(&images, &Source::new("a", "a.png", Some((Surface::History, 8)))), None);
+        assert_eq!(gallery_index(&images, &Source::new("a", "a.png", Some((Surface::VoiceChat, 7)))), None);
+        assert_eq!(gallery_index(&images, &Source::new("b", "b.png", Some((Surface::History, 7)))), None);
+    }
+    #[test]
+    fn gallery_keeps_attachment_identity_and_excludes_unrevealed_spoilers() {
+        let image = postline_core::Media { url: "a.png".into(), mime: "image/png".into(), ..Default::default() };
+        let spoiler = postline_core::Media { url: "hidden.png".into(), spoiler: true, ..image.clone() };
+        let file = postline_core::Media { url: "a.txt".into(), mime: "text/plain".into(), ..Default::default() };
+        let media = [image.clone(), spoiler, file, image];
+        let images = visible_gallery(&media, Surface::History, 7, |_| false);
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].attachment_index, Some(0));
+        assert_eq!(images[1].attachment_index, Some(3));
+        assert_eq!(gallery_index(&images, &images[1]), Some(1));
+        assert_eq!(visible_gallery(&media, Surface::History, 7, |_| true).len(), 3);
+    }
+    #[test]
+    fn preview_uses_valid_original_dimensions_when_available() {
+        let mut media = postline_core::Media { width: Some(4096), height: Some(2048), ..Default::default() };
+        assert_eq!(Source::from_media(&media, Surface::History, 7, 0).dimensions, Some((4096., 2048.)));
+        media.width = Some(0);
+        assert_eq!(Source::from_media(&media, Surface::History, 7, 0).dimensions, None);
+    }
     #[test]
     fn safe_name_preserves_actual_format() {
         assert_eq!(

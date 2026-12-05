@@ -842,7 +842,7 @@ impl Workspace {
                             .child(self.modal_content_surface.clone()),
                     ),
             )
-            .opacity(progress);
+            .paint_transition(crate::ui::motion::modal_scale(progress), progress);
         let scene = ModalScene {
             layer,
             scrim,
@@ -1787,8 +1787,8 @@ impl IntoElement for ModalScene {
     type Element = gpui::Stateful<gpui::Div>;
 
     fn into_element(self) -> Self::Element {
-        // The background and the panel fade independently, with fixed layout.
-        // No per-frame rem resizing, text relayout or changing hit-box sizes.
+        // Fade the full-window scrim separately; the panel and all its painted
+        // descendants scale together around its center, with fixed layout.
         self.layer
             .child(self.scrim.opacity(self.progress))
             .child(self.panel)

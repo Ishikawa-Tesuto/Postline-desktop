@@ -13,6 +13,7 @@ pub(crate) fn row(
     let radius = theme.radius;
     div()
         .id(id.clone())
+        .background_transition(super::controls::microinteraction_ms(cx))
         .group(id)
         .relative()
         .flex()

@@ -9,6 +9,8 @@ pub(super) struct FittedImage {
     pub(super) image: Arc<RenderImage>,
     pub(super) max_width: f32,
     pub(super) max_height: f32,
+    pub(super) anchor: Option<super::super::media_transition::Tracker>,
+    pub(super) hidden: bool,
 }
 impl IntoElement for FittedImage {
     type Element = Self;
@@ -60,11 +62,14 @@ impl Element for FittedImage {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _: &mut (),
-        _: &mut Window,
+        window: &mut Window,
         _: &mut App,
     ) {
+        if let Some(anchor) = &self.anchor {
+            anchor.record(bounds, window);
+        }
     }
     fn paint(
         &mut self,
@@ -74,15 +79,15 @@ impl Element for FittedImage {
         _: &mut (),
         _: &mut (),
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) {
-        if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+        if self.hidden || bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
             return;
         }
         let image_bounds = ObjectFit::Contain.get_bounds(bounds, self.image.size(0));
         let _ = window.paint_image(
             image_bounds,
-            gpui::Corners::all(px(0.)),
+            gpui::Corners::all(gpui_component::Theme::global(cx).radius).clamp_radii_for_quad_size(image_bounds.size),
             self.image.clone(),
             0,
             false,

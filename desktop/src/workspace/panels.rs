@@ -6,7 +6,7 @@ use super::Workspace;
 use crate::appearance::{AppearancePreferences, Panel, PanelWidths};
 
 pub(super) const RAIL_WIDTH: f32 = 60.0;
-const HANDLE_WIDTH: f32 = 7.0;
+pub(super) const HANDLE_WIDTH: f32 = 7.0;
 
 pub(super) struct PanelLayout {
     pub(super) left: f32,
@@ -70,6 +70,17 @@ impl PanelLayout {
             right_limit,
             friends_limit,
         }
+    }
+
+    /// `self` is the fully expanded layout. Keep the saved sidebar width
+    /// for the inner contents, revealing only a fraction of its outer slot.
+    pub(super) fn reveal_members(&mut self, progress: f32) -> f32 {
+        let full = self.right + HANDLE_WIDTH;
+        let visible = full * progress.clamp(0., 1.);
+        let released = full - visible;
+        self.center += released;
+        self.friends_limit += released;
+        visible
     }
 
     pub(super) fn limit(&self, panel: Panel) -> f32 {
@@ -221,6 +232,26 @@ impl Workspace {
 #[cfg(test)]
 mod shared_header_tests {
     use super::*;
+
+    #[test]
+    fn reveal_preserves_header_and_total_width() {
+        for width in [380., 520., 780., 1600.] {
+            let hidden = PanelLayout::for_window_with_stable_navigation(
+                width, PanelWidths::default(), Panel::Channels, false, true,
+            );
+            for i in 0..=100 {
+                let mut layout = PanelLayout::for_window_with_stable_navigation(
+                    width, PanelWidths::default(), Panel::Channels, true, true,
+                );
+                let full = layout.right;
+                let visible = layout.reveal_members(i as f32 / 100.);
+                assert_eq!(layout.left, hidden.left);
+                assert_eq!(layout.conversation, hidden.conversation);
+                assert_eq!(layout.right, full);
+                assert!((layout.center + visible - layout.conversation).abs() < 0.001);
+            }
+        }
+    }
 
     #[test]
     fn member_toggle_and_resize_preserve_navigation_and_header_widths() {

@@ -4,6 +4,7 @@ use crate::{
     appearance::layout::{
         account_dock_dimensions, floating::FloatingBounds, Corner, LayoutStore, Placement, WidgetId, WorkspaceLayout,
         ACCOUNT_MAX_WIDTH, ACCOUNT_MIN_WIDTH, ACCOUNT_WIDTH, MARGIN,
+        VOICE_DOCK_SECTION_HEIGHT, VOICE_DOCK_DIVIDER_HEIGHT,
     },
     locale::tr,
     ui::controls::Button,
@@ -122,14 +123,16 @@ impl LayoutEditor {
     }
 }
 
+fn animated_dock_dimensions(progress: f32, viewport_width: f32, preferred_width: f32) -> (f32, f32) {
+    let (width, height) = account_dock_dimensions(false, viewport_width, preferred_width);
+    (width, height + (VOICE_DOCK_SECTION_HEIGHT + VOICE_DOCK_DIVIDER_HEIGHT) * progress.clamp(0., 1.))
+}
+
 impl Workspace {
     pub(super) fn account_dock_size(&self, window: &Window) -> (f32, f32) {
         let viewport_width = f32::from(window.viewport_size().width);
-        account_dock_dimensions(
-            self.voice.phase != super::voice::Phase::Disconnected,
-            viewport_width,
-            self.layout_editor.current().account_width(),
-        )
+        let progress = self.dock_reveal.progress(self.voice.phase != super::voice::Phase::Disconnected);
+        animated_dock_dimensions(progress, viewport_width, self.layout_editor.current().account_width())
     }
 
     pub(super) fn account_dock_position(&self, window: &Window) -> (f32, f32) {
@@ -521,6 +524,25 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_reveal_preserves_width_and_bottom_anchor() {
+        for viewport in [(260., 400.), (900., 600.), (1920., 1080.)] {
+            for preferred in [ACCOUNT_MIN_WIDTH, ACCOUNT_WIDTH, ACCOUNT_MAX_WIDTH] {
+                let closed = account_dock_dimensions(false, viewport.0, preferred);
+                let open = account_dock_dimensions(true, viewport.0, preferred);
+                assert_eq!(animated_dock_dimensions(0., viewport.0, preferred), closed);
+                assert_eq!(animated_dock_dimensions(1., viewport.0, preferred), open);
+                for i in 0..=100 {
+                    let size = animated_dock_dimensions(i as f32 / 100., viewport.0, preferred);
+                    let position = Placement::default().resolve(viewport, size);
+                    assert_eq!(size.0, closed.0);
+                    assert!((position.1 + size.1 - (viewport.1 - MARGIN)).abs() < 0.001);
+                    assert!((closed.1..=open.1).contains(&size.1));
+                }
+            }
+        }
+    }
 
     #[test]
     fn resize_preserves_corner_anchors_and_free_opposite_edges() {

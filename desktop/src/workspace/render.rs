@@ -7,12 +7,12 @@ use gpui_component::{button::ButtonVariants, input::Input, Disableable, Selectab
 use postline_core::Channel;
 
 use super::{
-    panels::{PanelLayout, RAIL_WIDTH},
+    panels::{PanelLayout, RAIL_WIDTH, HANDLE_WIDTH},
     smooth_scroll::VerticalRegion,
     AuthMode, ServerAction, Workspace,
 };
 use crate::{
-    appearance::layout::{ACCOUNT_ROW_HEIGHT, MARGIN, VOICE_DOCK_DIVIDER_HEIGHT},
+    appearance::layout::{ACCOUNT_ROW_HEIGHT, MARGIN, VOICE_DOCK_SECTION_HEIGHT, VOICE_DOCK_DIVIDER_HEIGHT},
     appearance::{Panel, PRODUCT_NAME},
     server_icons::{action_icon, initial, ADD, JOIN, MAIL, PEOPLE, SETTINGS, SHIELD},
 };
@@ -20,6 +20,10 @@ use crate::{
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _perf = gpui::postline_perf::span("ui.workspace");
+        self.sync_dock_reveal(cx);
+        if self.session.is_none() {
+            self.members_reveal = Default::default();
+        }
         self.sync_account_popup(window, cx);
         self.sync_folder_popup(window, cx);
         let colors = Theme::global(cx).colors;
@@ -42,7 +46,7 @@ impl Render for Workspace {
                 root.child(self.layout_editor_backdrop())
             })
             .when(self.session.is_some(), |root| {
-                root.child(self.floating_account_panel(window, cx))
+                root.child(self.dock_surface.clone())
             })
             .when(self.voice_chat.open && !self.layout_editor.editing(), |root| {
                 root.child(self.floating_voice_chat(window, cx))
@@ -96,6 +100,7 @@ impl Render for Workspace {
 
 pub(super) enum WorkspaceSurface {
     Base(WeakEntity<Workspace>),
+    Dock(WeakEntity<Workspace>),
     History(WeakEntity<Workspace>),
     Inbox(WeakEntity<Workspace>),
     InboxContent(WeakEntity<Workspace>),
@@ -113,6 +118,7 @@ impl Render for WorkspaceSurface {
         let started = std::time::Instant::now();
         let kind = match self {
             Self::Base(_) => "base",
+            Self::Dock(_) => "dock",
             Self::History(_) => "history",
             Self::Modal(_) => "modal",
             Self::ModalContent(_) => "modal-content",
@@ -126,6 +132,7 @@ impl Render for WorkspaceSurface {
         };
         let _perf = gpui::postline_perf::span(match kind {
             "base" => "ui.base",
+            "dock" => "ui.dock",
             "history" => "ui.history",
             "modal" => "ui.modal",
             "modal-content" => "ui.modal_content",
@@ -142,7 +149,7 @@ impl Render for WorkspaceSurface {
             Self::Base(view) => view
                 .update(cx, |view, cx| {
                     if view.session.is_some() {
-                        let content = view.workspace(window, cx).into_any_element();
+                        let content = view.workspace(window, surface, cx).into_any_element();
                         gpui::postline_perf::first_authenticated_base();
                         content
                     } else if view.restore_pending {
@@ -155,6 +162,22 @@ impl Render for WorkspaceSurface {
                             .child(div().flex_1().min_h(px(0.)).child(view.login(cx)))
                             .into_any_element()
                     }
+                })
+                .unwrap_or_else(|_| div().into_any_element()),
+            Self::Dock(view) => view
+                .update(cx, |view, cx| {
+                    if view.session.is_none() {
+                        return div().into_any_element();
+                    }
+                    view.sync_dock_reveal(cx);
+                    // The default bottom-left dock reserves navigation space.
+                    // A freely placed dock animates independently of the base.
+                    let reserve = view.layout_editor.account_is_default()
+                        && crate::appearance::themes::ThemeLibrary::layout(cx).positions.navigation
+                            == crate::appearance::themes::Side::Left;
+                    let base = reserve.then(|| view.base_surface.entity_id());
+                    let progress = view.dock_reveal.frame(window, surface, base);
+                    view.floating_account_panel(window, progress, cx).into_any_element()
                 })
                 .unwrap_or_else(|_| div().into_any_element()),
             Self::History(view) => view
@@ -471,20 +494,40 @@ impl Workspace {
             )
     }
 
-    fn workspace(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sync_dock_reveal(&mut self, cx: &Context<Self>) {
+        if self.session.is_none() {
+            self.dock_reveal = Default::default();
+            return;
+        }
+        let animated = cx.global::<crate::appearance::AppearancePreferences>().options.animate_modals
+            && !self.layout_editor.editing();
+        self.dock_reveal.sync(self.voice.phase != super::voice::Phase::Disconnected, animated);
+    }
+
+    fn workspace(&mut self, window: &Window, surface: gpui::EntityId, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_dock_reveal(cx);
         let show_members = self.members_visible(window, cx);
+        // Do not keep a previous server's list mounted when entering a view
+        // without a members panel (e.g. Voice Stage or an ordinary DM).
+        let animated = self.has_member_panel()
+            && cx.global::<crate::appearance::AppearancePreferences>().options.animate_modals
+            && !self.layout_editor.editing();
+        self.members_reveal.sync(show_members, animated);
+        let progress = self.members_reveal.frame(window, surface, None);
+        let members = progress > 0.;
         let left_panel = if self.server.is_some() {
             Panel::Channels
         } else {
             Panel::Conversations
         };
-        let layout = self.workspace_panel_layout(window, cx, left_panel, show_members);
+        let mut layout = self.workspace_panel_layout(window, cx, left_panel, members);
+        let member_slot = if members { layout.reveal_members(progress) } else { 0. };
         div()
             .flex()
             .flex_col()
             .size_full()
             .child(self.workspace_title_bar(window, cx))
-            .child(self.workspace_columns(&layout, left_panel, show_members, window, cx))
+            .child(self.workspace_columns(&layout, left_panel, member_slot, progress, window, cx))
     }
 
     fn workspace_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
@@ -676,7 +719,8 @@ impl Workspace {
         &self,
         layout: &PanelLayout,
         navigation: Panel,
-        members: bool,
+        member_slot: f32,
+        members_progress: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -690,16 +734,14 @@ impl Workspace {
             .flex_1()
             .min_w(px(0.))
             .min_h(px(0.))
-            .children(columns(positions, members).into_iter().filter_map(|slot| {
+            .children(columns(positions, member_slot > 0.).into_iter().filter_map(|slot| {
                 match slot {
                     Column::Navigation | Column::NavigationHandle => None,
-                    Column::Members => Some(self.member_sidebar(layout.right, cx).into_any_element()),
-                    Column::MembersHandle => Some(self.panel_handle(
-                        Panel::Members,
-                        layout.right,
-                        layout.limit(Panel::Members),
-                        cx,
+                    Column::Members => Some(self.revealed_member_sidebar(
+                        layout, member_slot, members_progress, positions.members, cx,
                     ).into_any_element()),
+                    // The handle belongs to the same clipped, sliding slot.
+                    Column::MembersHandle => None,
                     Column::Center => Some(div()
                         .flex()
                         .flex_col()
@@ -732,6 +774,40 @@ impl Workspace {
         } else {
             row.child(conversation).child(navigation_handle).child(navigation_column)
         }
+    }
+
+    fn revealed_member_sidebar(
+        &self,
+        layout: &PanelLayout,
+        slot_width: f32,
+        progress: f32,
+        side: crate::appearance::themes::Side,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        use crate::appearance::themes::Side;
+        let complete = progress >= 1.;
+        let colors = Theme::global(cx).colors;
+        let handle = if complete {
+            self.panel_handle(Panel::Members, layout.right, layout.limit(Panel::Members), cx)
+                .into_any_element()
+        } else {
+            div().w(px(HANDLE_WIDTH)).h_full().flex_shrink_0().flex()
+                .justify_center().bg(colors.background)
+                .child(div().w(px(1.)).h_full().bg(colors.border)).into_any_element()
+        };
+        // Keep the content at its final width: slide the clipped strip instead
+        // of shrinking names, avatars and rows on every frame. The chat takes
+        // only the remaining space; its shared toolbar never changes width.
+        div().relative().flex_shrink_0().w(px(slot_width)).h_full().min_w(px(0.)).min_h(px(0.))
+            .overflow_hidden()
+            .child(div().absolute().top_0().bottom_0().w(px(layout.right + HANDLE_WIDTH))
+                .flex().min_h(px(0.))
+                .when(side == Side::Left, |row| row.right_0().flex_row_reverse())
+                .when(side == Side::Right, |row| row.left_0())
+                .child(handle)
+                .child(self.member_sidebar(layout.right, cx)))
+            // Avoid selecting a clipped row or resizing a moving divider.
+            .when(!complete, |slot| slot.child(div().absolute().inset_0().occlude()))
     }
 
     fn left_navigation(
@@ -779,9 +855,9 @@ impl Workspace {
             })
     }
 
-    fn floating_account_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn floating_account_panel(&self, window: &Window, progress: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let widget = crate::appearance::layout::WidgetId::AccountPanel;
-        let voice_active = self.voice.phase != super::voice::Phase::Disconnected;
+        let voice_height = VOICE_DOCK_SECTION_HEIGHT + VOICE_DOCK_DIVIDER_HEIGHT;
         let (x, y) = self.account_dock_position(window);
         let (width, _) = self.account_dock_size(window);
         let colors = Theme::global(cx).colors;
@@ -811,14 +887,19 @@ impl Workspace {
                             .shadow_lg()
                             .overflow_hidden()
                             .occlude()
-                            // Voice is an optional upper section, not a different-sized frame.
-                            .when(voice_active, |dock| {
-                                dock.child(self.voice_dock_section(cx))
-                                    .child(div()
-                                        .w_full()
-                                        .h(px(VOICE_DOCK_DIVIDER_HEIGHT))
-                                        .flex_shrink_0()
-                                        .bg(colors.border))
+                            // Reveal a fixed-size upper section inside the same
+                            // frame. Keep the account row and widget width stable.
+                            .when(progress > 0., |dock| {
+                                dock.child(div().relative().w_full().h(px(voice_height * progress))
+                                    .flex_shrink_0().overflow_hidden()
+                                    .child(div().absolute().bottom_0().left_0().right_0()
+                                        .h(px(voice_height)).flex().flex_col().opacity(progress)
+                                        .child(self.voice_dock_section(cx))
+                                        .child(div().w_full().h(px(VOICE_DOCK_DIVIDER_HEIGHT))
+                                            .flex_shrink_0().bg(colors.border)))
+                                    .when(progress < 1., |section| {
+                                        section.child(div().absolute().inset_0().occlude())
+                                    }))
                             })
                             .child(self.account_panel(cx))
                     )

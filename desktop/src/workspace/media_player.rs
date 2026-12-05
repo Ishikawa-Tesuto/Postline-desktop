@@ -3,12 +3,13 @@ use super::{
     media_player_backend::{Command, Phase, Status, Worker},
     media_player_format::{Format, Kind},
     media_previews,
+    media_transition::{self, Anchor, Flight, Key, Registry},
     motion::Motion,
     Workspace,
 };
 use crate::{appearance::AppearancePreferences, locale::tr, server_icons as icons};
 use gpui::{
-    canvas, div, prelude::*, px, App, Context, Corners, Div, Entity, FocusHandle, ObjectFit,
+    canvas, div, point, prelude::*, px, App, Bounds, Context, Corners, Div, Entity, FocusHandle, ObjectFit,
     Pixels, Render, RenderImage, Subscription, Task, WeakEntity, Window,
 };
 use gpui_component::{
@@ -23,7 +24,7 @@ const INLINE_VIDEO_MAX_HEIGHT: f32 = 320.;
 const INLINE_VIDEO_MIN_CONTROL_WIDTH: f32 = 180.;
 const DEFAULT_VIDEO_ASPECT: f32 = 16. / 9.;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(super) enum Surface {
     History,
     Inbox,
@@ -42,11 +43,14 @@ pub(super) struct Opened {
     pub expanded: bool,
     location: Location,
     source: String,
+    resize_sequence: u64,
+    inline_aspect: f32,
     _actions: Subscription,
 }
 
 enum Action {
     Resize,
+    Collapse,
     Close,
 }
 
@@ -58,6 +62,9 @@ pub(super) struct Player {
     focus: FocusHandle,
     expanded: bool,
     motion: Motion,
+    anchors: Registry,
+    anchor_key: Key,
+    flight_anchor: Option<Anchor>,
     seek: Entity<SliderState>,
     volume: Entity<SliderState>,
     download: Option<tokio::task::AbortHandle>,
@@ -92,7 +99,11 @@ impl Workspace {
         self.close_media_player_now(cx);
         let workspace = cx.weak_entity();
         let poster = self.attachments.video_previews.poster(&source);
-        let view = cx.new(|cx| Player::new(&media, workspace, format.kind, poster, cx));
+        let anchors = self.media_anchors.clone();
+        let anchor_key = Key { revision: self.account_revision, surface: location.surface,
+            message: location.message, index: Some(location.index), embed_slot: None, source: source.clone() };
+        let view = cx.new(|cx| Player::new(&media, workspace, format.kind, poster, anchors, anchor_key, cx));
+        let inline_aspect = view.read(cx).aspect();
         view.read(cx).focus.focus(window);
         let actions = cx.subscribe_in(&view, window, |workspace, player, action, window, cx| {
             if !workspace
@@ -103,7 +114,8 @@ impl Workspace {
                 return;
             }
             match action {
-                Action::Resize => workspace.resize_media_player(window, cx),
+                Action::Resize => workspace.resize_media_player(true, window, cx),
+                Action::Collapse => workspace.resize_media_player(false, window, cx),
                 Action::Close => workspace.close_media_player_now(cx),
             }
         });
@@ -123,23 +135,29 @@ impl Workspace {
             expanded: false,
             location,
             source,
+            resize_sequence: 0,
+            inline_aspect,
             _actions: actions,
         });
         self.refresh_media_card(location);
         cx.notify();
     }
 
-    fn resize_media_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn resize_media_player(&mut self, toggle: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = &mut self.media_player else {
             return;
         };
         let animated = cx.global::<AppearancePreferences>().options.animate_modals;
         if !open.expanded {
+            if !toggle { return; }
+            open.resize_sequence = open.resize_sequence.wrapping_add(1);
             open.expanded = true;
             let location = open.location;
+            open.inline_aspect = open.view.read(cx).aspect();
             open.view.update(cx, |player, cx| {
+                player.flight_anchor = player.anchors.get(&player.anchor_key, window);
                 player.expanded = true;
-                player.motion = Motion::new(animated, 140, 110);
+                player.motion = Motion::new(animated, 200, 160);
                 player.focus.focus(window);
                 cx.notify();
             });
@@ -150,9 +168,22 @@ impl Workspace {
 
         let id = open.view.entity_id();
         if open.view.read(cx).motion.closing() {
+            if toggle {
+                open.resize_sequence = open.resize_sequence.wrapping_add(1);
+                open.view.update(cx, |player, cx| {
+                    player.motion.reopen(animated);
+                    cx.notify();
+                });
+            }
             return;
         }
+        open.resize_sequence = open.resize_sequence.wrapping_add(1);
+        let sequence = open.resize_sequence;
         let duration = open.view.update(cx, |player, cx| {
+            let target = player.anchors.get(&player.anchor_key, window);
+            if player.motion.progress() >= 1. || player.flight_anchor.is_none() || target.is_none() {
+                player.flight_anchor = target;
+            }
             let duration = player.motion.close(animated);
             cx.notify();
             duration
@@ -162,25 +193,27 @@ impl Workspace {
             cx.spawn_in(window, async move |view, cx| {
                 timer.await;
                 let _ = view.update_in(cx, |view, window, cx| {
-                    view.collapse_media_player(id, window, cx)
+                    view.collapse_media_player(id, sequence, window, cx)
                 });
             })
             .detach();
         } else {
-            self.collapse_media_player(id, window, cx);
+            self.collapse_media_player(id, sequence, window, cx);
         }
     }
 
     fn collapse_media_player(
         &mut self,
         id: gpui::EntityId,
+        sequence: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(open) = self
             .media_player
             .as_mut()
-            .filter(|open| open.view.entity_id() == id)
+            .filter(|open| open.view.entity_id() == id && open.resize_sequence == sequence
+                && open.view.read(cx).motion.closing())
         else {
             return;
         };
@@ -188,6 +221,7 @@ impl Workspace {
         let location = open.location;
         open.view.update(cx, |player, cx| {
             player.expanded = false;
+            player.flight_anchor = None;
             player.focus.focus(window);
             cx.notify();
         });
@@ -294,7 +328,7 @@ fn video_surface(aspect: Option<f32>, cx: &App) -> Div {
         .rounded(Theme::global(cx).radius)
 }
 
-fn video_frame(frame: Arc<RenderImage>, radius: Pixels) -> impl IntoElement {
+fn video_frame(frame: Arc<RenderImage>, radius: Pixels) -> impl IntoElement + Styled {
     canvas(
         |_, _, _| (),
         move |viewport, (), window, _| {
@@ -401,7 +435,17 @@ pub(super) fn card(
         .filter(|open| open.location == location && open.source == source);
     let video = format.kind == Kind::Video;
     let poster = workspace.attachments.video_previews.poster(&source);
-    let aspect = video_aspect(poster.as_deref(), metadata_aspect(media));
+    // Keep the inline destination at the same size while the actual player
+    // is expanded. Do not bind the chat's render cache to per-video-frame updates.
+    let aspect = active.filter(|open| open.expanded).map_or_else(
+        || video_aspect(poster.as_deref(), metadata_aspect(media)),
+        |open| open.inline_aspect,
+    );
+    let return_tracker = active.filter(|open| open.expanded && video).map(|_| {
+        workspace.media_anchors.tracker(Key { revision: workspace.account_revision,
+            surface: location.surface, message: location.message, index: Some(location.index),
+            embed_slot: None, source: source.clone() }, aspect)
+    });
     let revision = workspace.account_revision;
     let channel_revision = workspace.channel_revision;
     let open = {
@@ -449,19 +493,22 @@ pub(super) fn card(
                         .w(inline_video_width(aspect))
                         .max_w_full()
                         .max_h(px(INLINE_VIDEO_MAX_HEIGHT))
-                        .when_some(poster, |surface, frame| {
-                            surface.child(video_frame(frame, theme.radius))
+                        .when(active.is_none(), |surface| {
+                            surface.when_some(poster, |surface, frame| {
+                                surface.child(video_frame(frame, theme.radius))
+                            })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(play.primary().size(px(40.))),
+                            )
+                            .child(video_download(save, cx))
                         })
-                        .child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(play.primary().size(px(40.))),
-                        )
-                        .child(video_download(save, cx))
+                        .children(return_tracker)
                         .children(request)
                         .into_any_element()
                 } else {
@@ -480,6 +527,8 @@ impl Player {
         workspace: WeakEntity<Workspace>,
         kind: Kind,
         poster: Option<Arc<RenderImage>>,
+        anchors: Registry,
+        anchor_key: Key,
         cx: &mut Context<Self>,
     ) -> Self {
         let seek = cx.new(|_| SliderState::new().step(0.1));
@@ -504,6 +553,9 @@ impl Player {
             focus: cx.focus_handle(),
             expanded: false,
             motion: Motion::new(false, 140, 110),
+            anchors,
+            anchor_key,
+            flight_anchor: None,
             seek,
             volume,
             download: None,
@@ -660,7 +712,7 @@ impl Player {
         }
     }
 
-    fn controls(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn controls(&self, cx: &Context<Self>) -> impl IntoElement + Styled {
         let theme = Theme::global(cx);
         let video = self.kind == Kind::Video;
         let compact = video && !self.expanded;
@@ -816,7 +868,7 @@ impl Player {
         }
     }
 
-    fn panel(&self, cx: &Context<Self>) -> Div {
+    fn panel(&self, flight: Option<Flight>, progress: f32, cx: &Context<Self>) -> Div {
         let theme = Theme::global(cx);
         let save = save_button(
             self.workspace.clone(),
@@ -826,12 +878,17 @@ impl Player {
         let label = self.status_label();
         if self.kind == Kind::Video {
             return video_surface((!self.expanded).then(|| self.aspect()), cx)
-                .when(self.expanded, |surface| surface.size_full())
+                .when(self.expanded, |surface| surface.size_full().bg(gpui::rgba(0x00000000)))
                 .when(!self.expanded, |surface| {
                     surface.max_h(px(INLINE_VIDEO_MAX_HEIGHT))
+                        .child(self.anchors.tracker(self.anchor_key.clone(), self.aspect()))
                 })
                 .when_some(self.picture().cloned(), |surface, frame| {
-                    surface.child(video_frame(frame, theme.radius))
+                    if let Some(flight) = flight {
+                        surface.child(flight.layer(video_frame(frame, theme.radius)))
+                    } else {
+                        surface.child(video_frame(frame, theme.radius).opacity(progress))
+                    }
                 })
                 .when_some(label, |surface, label| {
                     surface.child(
@@ -844,11 +901,12 @@ impl Player {
                             .p_2()
                             .text_center()
                             .text_sm()
+                            .opacity(progress)
                             .child(label),
                     )
                 })
-                .child(video_download(save, cx))
-                .child(self.controls(cx));
+                .child(video_download(save, cx).opacity(progress))
+                .child(self.controls(cx).opacity(progress));
         }
 
         let stop = controls::icon_action("media-close", tr("common.close"), icons::CLOSE).on_click(
@@ -898,7 +956,7 @@ impl Render for Player {
                     let command = match event.keystroke.key.as_str() {
                         "escape" => {
                             cx.emit(if player.expanded {
-                                Action::Resize
+                                Action::Collapse
                             } else {
                                 Action::Close
                             });
@@ -932,22 +990,30 @@ impl Render for Player {
                 .when(self.kind == Kind::Video, |layer| {
                     layer.max_w(inline_video_width(self.aspect()))
                 })
-                .child(self.panel(cx))
+                .child(self.panel(None, 1., cx))
                 .into_any_element();
         }
 
-        let progress = self.motion.frame(window, cx.entity_id());
+        let _perf = gpui::postline_perf::span("ui.media_player_expanded");
+        let animated = cx.global::<AppearancePreferences>().options.animate_modals;
+        let progress = if animated { self.motion.frame(window, cx.entity_id()) }
+            else if self.motion.closing() { 0. } else { 1. };
+        let flight = self.flight_anchor.filter(|anchor| animated && progress < 1. && anchor.matches_viewport(window))
+            .map(|anchor| {
+                let viewport = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+                Flight::new(anchor, media_transition::contain(viewport, self.aspect()), viewport, progress)
+            });
         layer
             .absolute()
             .inset_0()
             .occlude()
             .tab_group()
+            .bg(gpui::Hsla::from(gpui::rgb(0x121217)).opacity(progress))
             .child(
                 div()
                     .id("attachment-player-expanded")
                     .size_full()
-                    .opacity(progress)
-                    .child(self.panel(cx)),
+                    .child(self.panel(flight, progress, cx)),
             )
             .into_any_element()
     }

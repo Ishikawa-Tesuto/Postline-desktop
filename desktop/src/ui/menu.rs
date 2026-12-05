@@ -194,17 +194,27 @@ impl Menu {
         else {
             return;
         };
-        if self.opened != Some(ix) || child.read(cx).motion.as_ref().is_some_and(Motion::closing) {
+        if self.opened == Some(ix) && child.read(cx).motion.as_ref().is_some_and(Motion::closing) {
+            self.child_generation += 1;
+            let animated = cx.global::<crate::appearance::AppearancePreferences>().options.animate_modals;
+            child.update(cx, |child, cx| {
+                if let Some(motion) = child.motion.as_mut() {
+                    motion.reopen(animated);
+                }
+                cx.notify();
+            });
+        } else if self.opened != Some(ix) {
             self.opened = Some(ix);
             self.child_generation += 1;
             let parent = cx.entity().downgrade();
             let style = Style::get(Kind::Menu, cx);
             let motion = style.motion(cx);
-            child.update(cx, |child, _| {
+            child.update(cx, |child, cx| {
                 child.parent = Some(parent);
                 child.motion = Some(motion);
                 child.opened = None;
                 child.selected = None;
+                cx.notify();
             });
         }
         if focus {
@@ -304,6 +314,7 @@ impl Render for Menu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let style = Style::get(Kind::Menu, cx);
         let colors = Theme::global(cx).colors;
+        let transition_ms = super::controls::microinteraction_ms(cx);
         let progress = self
             .motion
             .as_ref()
@@ -325,7 +336,7 @@ impl Render for Menu {
                 .min((window.viewport_size().width - px(16.)).max(px(0.))))
             .max_w(self.max_width.min(window.viewport_size().width - px(16.)))
             .when(self.inline, |body| body.w_full().min_w(px(0.)).max_w_full())
-            .opacity(progress)
+            .paint_transition(crate::ui::motion::popup_scale(progress), progress)
             .top(px(-style.offset * (1. - progress)))
             .on_action(cx.listener(|this, _: &Up, _, cx| this.step(-1, cx)))
             .on_action(cx.listener(|this, _: &Down, _, cx| this.step(1, cx)))
@@ -402,6 +413,7 @@ impl Render for Menu {
                                 let weak = weak.clone();
                                 div()
                                     .id(("menu-item", ix))
+                                    .background_transition(if enabled { transition_ms } else { 0 })
                                     .debug_selector(move || format!("menu-item-{ix}"))
                                     .relative()
                                     .min_w(px(0.))

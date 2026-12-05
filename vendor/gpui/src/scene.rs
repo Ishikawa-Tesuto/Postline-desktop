@@ -20,11 +20,134 @@ pub(crate) type PathVertex_ScaledPixels = PathVertex<ScaledPixels>;
 
 pub(crate) type DrawOrder = u32;
 
+/// Uniform paint-space transform. Coordinates are physical (scaled) pixels.
+/// Unlike changing rem size, this does not change glyph rasterization keys,
+/// layout, scroll offsets or input geometry.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PaintTransition {
+    scale: f32,
+    offset: Point<ScaledPixels>,
+    opacity: f32,
+    clip: Bounds<ScaledPixels>,
+}
+
+impl PaintTransition {
+    fn new(
+        center: Point<ScaledPixels>,
+        scale: f32,
+        opacity: f32,
+        clip: Bounds<ScaledPixels>,
+    ) -> Self {
+        Self {
+            scale,
+            offset: center.map(|v| v * (1. - scale)),
+            opacity,
+            clip,
+        }
+    }
+
+    fn point(self, p: Point<ScaledPixels>) -> Point<ScaledPixels> {
+        p.map(|v| v * self.scale) + self.offset
+    }
+
+    fn bounds(self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: self.point(bounds.origin),
+            size: bounds.size.map(|v| v * self.scale),
+        }
+    }
+
+    fn mask(self, mask: &mut ContentMask<ScaledPixels>) {
+        mask.bounds = self.bounds(mask.bounds).intersect(&self.clip);
+    }
+
+    fn compose(self, child: Self) -> Self {
+        // Child transform first, then the parent's. The child's outer clip
+        // belongs to the parent's coordinate space and must not shrink again.
+        Self {
+            scale: self.scale * child.scale,
+            offset: self.point(child.offset),
+            opacity: self.opacity * child.opacity,
+            clip: self.bounds(child.clip).intersect(&self.clip),
+        }
+    }
+
+    fn sprite_matrix(self, matrix: TransformationMatrix) -> TransformationMatrix {
+        // Bounds are already transformed. Conjugate the sprite's existing
+        // rotation/translation so T * M * p == M' * T * p.
+        if matrix == TransformationMatrix::unit() {
+            return matrix;
+        }
+        let t = self.offset;
+        let mut result = matrix;
+        for (i, offset) in [t.x.0, t.y.0].into_iter().enumerate() {
+            result.translation[i] = self.scale * matrix.translation[i] + offset
+                - matrix.rotation_scale[i][0] * t.x.0
+                - matrix.rotation_scale[i][1] * t.y.0;
+        }
+        result
+    }
+
+    fn apply(self, primitive: &mut Primitive) {
+        match primitive {
+            Primitive::Shadow(p) => {
+                p.bounds = self.bounds(p.bounds);
+                self.mask(&mut p.content_mask);
+                p.blur_radius *= self.scale;
+                p.corner_radii = p.corner_radii.map(|v| *v * self.scale);
+                p.color = p.color.opacity(self.opacity);
+            }
+            Primitive::Quad(p) => {
+                p.bounds = self.bounds(p.bounds);
+                self.mask(&mut p.content_mask);
+                p.corner_radii = p.corner_radii.map(|v| *v * self.scale);
+                p.border_widths = p.border_widths.map(|v| *v * self.scale);
+                p.background = p.background.opacity(self.opacity);
+                p.border_color = p.border_color.opacity(self.opacity);
+            }
+            Primitive::Path(p) => {
+                p.bounds = self.bounds(p.bounds);
+                self.mask(&mut p.content_mask);
+                for vertex in &mut p.vertices {
+                    vertex.xy_position = self.point(vertex.xy_position);
+                }
+                p.start = self.point(p.start);
+                p.current = self.point(p.current);
+                p.color = p.color.opacity(self.opacity);
+            }
+            Primitive::Underline(p) => {
+                p.bounds = self.bounds(p.bounds);
+                self.mask(&mut p.content_mask);
+                p.thickness *= self.scale;
+                p.color = p.color.opacity(self.opacity);
+            }
+            Primitive::MonochromeSprite(p) => {
+                p.bounds = self.bounds(p.bounds);
+                self.mask(&mut p.content_mask);
+                p.transformation = self.sprite_matrix(p.transformation);
+                p.color = p.color.opacity(self.opacity);
+            }
+            Primitive::PolychromeSprite(p) => {
+                p.bounds = self.bounds(p.bounds);
+                self.mask(&mut p.content_mask);
+                p.corner_radii = p.corner_radii.map(|v| *v * self.scale);
+                p.opacity *= self.opacity;
+            }
+            Primitive::Surface(p) => {
+                // The native video surface primitive has no alpha field.
+                p.bounds = self.bounds(p.bounds);
+                self.mask(&mut p.content_mask);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Scene {
     pub(crate) paint_operations: Vec<PaintOperation>,
     primitive_bounds: BoundsTree<ScaledPixels>,
     layer_stack: Vec<DrawOrder>,
+    transition_stack: Vec<PaintTransition>,
     pub(crate) shadows: Vec<Shadow>,
     pub(crate) quads: Vec<Quad>,
     pub(crate) paths: Vec<Path<ScaledPixels>>,
@@ -39,6 +162,7 @@ impl Scene {
         self.paint_operations.clear();
         self.primitive_bounds.clear();
         self.layer_stack.clear();
+        self.transition_stack.clear();
         self.paths.clear();
         self.shadows.clear();
         self.quads.clear();
@@ -53,7 +177,9 @@ impl Scene {
     }
 
     pub fn push_layer(&mut self, bounds: Bounds<ScaledPixels>) {
-        let order = self.primitive_bounds.insert(bounds);
+        let painted_bounds = self.transition_stack.last()
+            .map_or(bounds, |t| t.bounds(bounds));
+        let order = self.primitive_bounds.insert(painted_bounds);
         self.layer_stack.push(order);
         self.paint_operations
             .push(PaintOperation::StartLayer(bounds));
@@ -64,54 +190,85 @@ impl Scene {
         self.paint_operations.push(PaintOperation::EndLayer);
     }
 
-    pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
-        let mut primitive = primitive.into();
-        let clipped_bounds = primitive
-            .bounds()
-            .intersect(&primitive.content_mask().bounds);
+    pub(crate) fn push_transition(
+        &mut self,
+        center: Point<ScaledPixels>,
+        scale: f32,
+        opacity: f32,
+        clip: Bounds<ScaledPixels>,
+    ) {
+        self.begin_transition(PaintTransition::new(center, scale, opacity, clip));
+    }
 
-        if clipped_bounds.is_empty() {
+    fn begin_transition(&mut self, local: PaintTransition) {
+        let composed = self.transition_stack.last()
+            .map_or(local, |parent| parent.compose(local));
+        self.transition_stack.push(composed);
+        self.paint_operations.push(PaintOperation::StartTransition(local));
+    }
+
+    pub(crate) fn pop_transition(&mut self) {
+        debug_assert!(!self.transition_stack.is_empty());
+        self.transition_stack.pop();
+        self.paint_operations.push(PaintOperation::EndTransition);
+    }
+
+    pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
+        let raw = primitive.into();
+        let raw_clipped = raw.bounds().intersect(&raw.content_mask().bounds);
+        if raw_clipped.is_empty() {
             return;
         }
 
-        let order = self
-            .layer_stack
-            .last()
-            .copied()
-            .unwrap_or_else(|| self.primitive_bounds.insert(clipped_bounds));
-        match &mut primitive {
-            Primitive::Shadow(shadow) => {
-                shadow.order = order;
-                self.shadows.push(shadow.clone());
-            }
-            Primitive::Quad(quad) => {
-                quad.order = order;
-                self.quads.push(quad.clone());
-            }
-            Primitive::Path(path) => {
-                path.order = order;
-                path.id = PathId(self.paths.len());
-                self.paths.push(path.clone());
-            }
-            Primitive::Underline(underline) => {
-                underline.order = order;
-                self.underlines.push(underline.clone());
-            }
-            Primitive::MonochromeSprite(sprite) => {
-                sprite.order = order;
-                self.monochrome_sprites.push(sprite.clone());
-            }
-            Primitive::PolychromeSprite(sprite) => {
-                sprite.order = order;
-                self.polychrome_sprites.push(sprite.clone());
-            }
-            Primitive::Surface(surface) => {
-                surface.order = order;
-                self.surfaces.push(surface.clone());
+        // Preserve untransformed paint commands, including commands that are
+        // clipped only by an animated ancestor. Cached child views can replay
+        // them under a new phase, or with the transition removed entirely.
+        let mut primitive = raw.clone();
+        let clipped_bounds = if let Some(transition) = self.transition_stack.last() {
+            transition.apply(&mut primitive);
+            primitive.bounds().intersect(&primitive.content_mask().bounds)
+        } else {
+            raw_clipped
+        };
+        if !clipped_bounds.is_empty() {
+            let order = self
+                .layer_stack
+                .last()
+                .copied()
+                .unwrap_or_else(|| self.primitive_bounds.insert(clipped_bounds));
+            match primitive {
+                Primitive::Shadow(mut p) => {
+                    p.order = order;
+                    self.shadows.push(p);
+                }
+                Primitive::Quad(mut p) => {
+                    p.order = order;
+                    self.quads.push(p);
+                }
+                Primitive::Path(mut p) => {
+                    p.order = order;
+                    p.id = PathId(self.paths.len());
+                    self.paths.push(p);
+                }
+                Primitive::Underline(mut p) => {
+                    p.order = order;
+                    self.underlines.push(p);
+                }
+                Primitive::MonochromeSprite(mut p) => {
+                    p.order = order;
+                    self.monochrome_sprites.push(p);
+                }
+                Primitive::PolychromeSprite(mut p) => {
+                    p.order = order;
+                    self.polychrome_sprites.push(p);
+                }
+                Primitive::Surface(mut p) => {
+                    p.order = order;
+                    self.surfaces.push(p);
+                }
             }
         }
-        self.paint_operations
-            .push(PaintOperation::Primitive(primitive));
+        self.paint_operations.push(PaintOperation::Primitive(raw));
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
@@ -120,11 +277,14 @@ impl Scene {
                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::StartTransition(local) => self.begin_transition(*local),
+                PaintOperation::EndTransition => self.pop_transition(),
             }
         }
     }
 
     pub fn finish(&mut self) {
+        debug_assert!(self.transition_stack.is_empty());
         self.shadows.sort_by_key(|shadow| shadow.order);
         self.quads.sort_by_key(|quad| quad.order);
         self.paths.sort_by_key(|path| path.order);
@@ -193,6 +353,8 @@ pub(crate) enum PaintOperation {
     Primitive(Primitive),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
+    StartTransition(PaintTransition),
+    EndTransition,
 }
 
 #[derive(Clone)]
@@ -829,5 +991,124 @@ impl PathVertex<Pixels> {
             st_position: self.st_position,
             content_mask: self.content_mask.scale(factor),
         }
+    }
+}
+
+
+#[cfg(test)]
+mod paint_transition_tests {
+    use super::*;
+    use crate::{bounds, px, size};
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
+        bounds(point(px(x), px(y)), size(px(w), px(h))).scale(1.)
+    }
+
+    fn sample_quad() -> Quad {
+        Quad {
+            bounds: rect(20., 30., 80., 60.),
+            content_mask: ContentMask { bounds: rect(0., 0., 200., 200.) },
+            background: crate::hsla(0.5, 0.6, 0.5, 0.8).into(),
+            border_color: crate::hsla(0., 0., 1., 1.),
+            corner_radii: Corners { top_left: 8.0.into(), ..Default::default() },
+            border_widths: Edges { top: 2.0.into(), ..Default::default() },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn geometry_and_opacity_share_the_same_transform() {
+        let q = sample_quad();
+        let mut scene = Scene::default();
+        scene.push_transition(q.bounds.center(), 0.5, 0.5, q.content_mask.bounds);
+        scene.insert_primitive(q.clone());
+        scene.pop_transition();
+        scene.finish();
+        let rendered = &scene.quads[0];
+        assert_eq!(rendered.bounds, rect(40., 45., 40., 30.));
+        assert_eq!(rendered.bounds.center(), q.bounds.center());
+        assert_eq!(rendered.corner_radii.top_left, 4.0.into());
+        assert_eq!(rendered.border_widths.top, 1.0.into());
+        assert_eq!(rendered.border_color.a, 0.5);
+        assert_eq!(rendered.background, q.background.opacity(0.5));
+    }
+
+    #[test]
+    fn cached_child_replays_without_old_scale_or_opacity() {
+        let q = sample_quad();
+        let center = q.bounds.center();
+        let clip = q.content_mask.bounds;
+        let mut first = Scene::default();
+        first.push_transition(center, 0.5, 0.5, clip);
+        let start = first.len();
+        first.push_layer(q.bounds);
+        first.insert_primitive(q.clone());
+        first.pop_layer();
+        let end = first.len();
+        first.pop_transition();
+        let mut next = Scene::default();
+        next.push_transition(center, 0.75, 0.8, clip);
+        next.replay(start..end, &first);
+        next.pop_transition();
+        assert_eq!(next.quads[0].bounds, rect(30., 37.5, 60., 45.));
+        assert_eq!(next.quads[0].border_color.a, 0.8);
+        let mut settled = Scene::default();
+        settled.replay(start..end, &first);
+        assert_eq!(settled.quads[0].bounds, q.bounds);
+        assert_eq!(settled.quads[0].background, q.background);
+        // Replaying the whole scope preserves its recorded phase.
+        let mut whole = Scene::default();
+        whole.replay(0..first.len(), &first);
+        assert_eq!(whole.quads[0].bounds, first.quads[0].bounds);
+        assert!(whole.transition_stack.is_empty());
+    }
+
+    #[test]
+    fn nested_scopes_compose_and_do_not_leak_to_siblings() {
+        let q = sample_quad();
+        let center = q.bounds.center();
+        let clip = q.content_mask.bounds;
+        let mut scene = Scene::default();
+        scene.push_transition(center, 0.5, 0.5, clip);
+        scene.push_transition(center, 0.5, 0.5, clip);
+        scene.insert_primitive(q.clone());
+        scene.pop_transition();
+        scene.insert_primitive(q.clone());
+        scene.pop_transition();
+        scene.insert_primitive(q.clone());
+        assert_eq!(scene.quads[0].bounds, rect(50., 52.5, 20., 15.));
+        assert_eq!(scene.quads[0].border_color.a, 0.25);
+        assert_eq!(scene.quads[1].bounds, rect(40., 45., 40., 30.));
+        assert_eq!(scene.quads[2].bounds, q.bounds);
+        assert_eq!(scene.quads[2].border_color.a, 1.);
+        assert!(scene.transition_stack.is_empty());
+    }
+
+    #[test]
+    fn rotated_sprite_keeps_its_transform_in_scaled_coordinates() {
+        let t = PaintTransition::new(point(100.0.into(), 80.0.into()), 0.75, 0.5, rect(0., 0., 200., 200.));
+        let m = TransformationMatrix { rotation_scale: [[0., -1.], [1., 0.]], translation: [12., -7.] };
+        let original = point(px(40.), px(60.));
+        let expected = t.point(m.apply(original).scale(1.));
+        let scaled = t.point(original.scale(1.));
+        let actual = t.sprite_matrix(m).apply(point(px(scaled.x.0), px(scaled.y.0)));
+        assert!((actual.x.0 - expected.x.0).abs() < 0.0001);
+        assert!((actual.y.0 - expected.y.0).abs() < 0.0001);
+        assert_eq!(t.sprite_matrix(TransformationMatrix::unit()), TransformationMatrix::unit());
+    }
+
+    #[test]
+    fn transition_respects_outer_clip_and_preserves_zero_radii() {
+        let q = sample_quad();
+        let mut scene = Scene::default();
+        let clip = rect(45., 50., 20., 20.);
+        scene.push_transition(q.bounds.center(), 0.5, 0.5, clip);
+        scene.insert_primitive(q);
+        scene.pop_transition();
+        assert_eq!(scene.quads[0].content_mask.bounds, clip);
+        assert_eq!(scene.quads[0].corner_radii.bottom_left, 0.0.into());
+        scene.clear();
+        assert!(scene.transition_stack.is_empty());
+        assert_eq!(scene.len(), 0);
     }
 }

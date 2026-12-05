@@ -14,6 +14,7 @@ mod history_drag;
 mod home;
 mod image_viewer;
 mod media_player;
+mod media_transition;
 mod media_player_backend;
 mod media_player_format;
 mod media_previews;
@@ -246,6 +247,9 @@ impl StartupPrefetch {
 
 pub struct Workspace {
     base_surface: Entity<render::WorkspaceSurface>,
+    dock_surface: Entity<render::WorkspaceSurface>,
+    members_reveal: motion::LayoutReveal,
+    dock_reveal: motion::LayoutReveal,
     history_surface: Entity<render::WorkspaceSurface>,
     inbox_surface: Entity<render::WorkspaceSurface>,
     inbox_content_surface: Entity<render::WorkspaceSurface>,
@@ -339,6 +343,7 @@ pub struct Workspace {
     account_mini_banner: Option<Arc<RenderImage>>,
     account_mini_loading: bool,
     image_cache: Arc<std::sync::Mutex<people::ImageCache>>,
+    media_anchors: media_transition::Registry,
     profile_cards: HashMap<String, Entity<modals::ProfileCard>>,
     profile_editor: Option<profiles::ProfileEditor>,
     profile_popover: Option<profiles::ProfilePopover>,
@@ -484,6 +489,15 @@ impl Workspace {
                     .detach();
                 render::WorkspaceSurface::Base(workspace.downgrade())
             }),
+            dock_surface: cx.new(|cx| {
+                cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+                cx.observe_global::<gpui_component::Theme>(|_, cx| cx.notify()).detach();
+                cx.observe_global::<crate::appearance::AppearancePreferences>(|_, cx| cx.notify()).detach();
+                cx.observe_global::<crate::appearance::ThemeOverrides>(|_, cx| cx.notify()).detach();
+                render::WorkspaceSurface::Dock(workspace.downgrade())
+            }),
+            members_reveal: motion::LayoutReveal::default(),
+            dock_reveal: motion::LayoutReveal::default(),
             history_surface: cx.new(|cx| {
                 cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
                 render::WorkspaceSurface::History(workspace.downgrade())
@@ -606,6 +620,7 @@ impl Workspace {
             account_mini_banner: None,
             account_mini_loading: false,
             image_cache: people::new_cache(),
+            media_anchors: Default::default(),
             profile_cards: HashMap::new(),
             profile_editor: None,
             profile_popover: None,
@@ -1710,7 +1725,7 @@ impl Workspace {
         self.history.clear();
         self.connection.clear();
         if self.image_viewer.is_some() {
-            self.close_image_viewer(window, cx);
+            self.close_image_viewer_now(window, cx);
         }
         self.close_media_player_now(cx);
         self.notice = None;

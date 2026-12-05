@@ -94,6 +94,9 @@ impl State {
     pub(super) fn reset_revealed(&mut self) {
         self.revealed.clear();
     }
+    pub(super) fn spoiler_revealed(&self, message: u64, source: &str) -> bool {
+        self.revealed.contains(&(message, source.to_owned()))
+    }
 }
 
 #[derive(Clone)]
@@ -940,10 +943,8 @@ pub(super) fn media_card(
                 height: image_height,
                 blurred: false,
                 frame: Some((image_width, image_height)),
-                inspect: Some(super::image_viewer::Source::new(
-                    media.source(),
-                    media.name(),
-                    Some((location.surface, location.message)),
+                inspect: Some(super::image_viewer::Source::from_media(
+                    media, location.surface, location.message, location.index,
                 )),
             })
         })

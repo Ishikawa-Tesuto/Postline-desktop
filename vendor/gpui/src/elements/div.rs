@@ -17,11 +17,11 @@
 
 use crate::{
     AbsoluteLength, Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, Bounds, ClickEvent,
-    DispatchPhase, Display, Element, ElementId, Entity, FocusHandle, Global, GlobalElementId,
-    Hitbox, HitboxBehavior, HitboxId, InspectorElementId, IntoElement, IsZero, KeyContext,
+    DispatchPhase, Display, Element, ElementId, Entity, Fill, FocusHandle, Global, GlobalElementId,
+    Hitbox, HitboxBehavior, HitboxId, Hsla, InspectorElementId, IntoElement, IsZero, KeyContext,
     KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId, ModifiersChangedEvent,
     MouseButton, MouseClickEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Overflow,
-    ParentElement, Pixels, Point, Render, ScrollWheelEvent, SharedString, Size, Style,
+    ParentElement, Pixels, Point, Render, Rgba, ScrollWheelEvent, SharedString, Size, Style,
     StyleRefinement, Styled, Task, TooltipId, Visibility, Window, WindowControlArea, point, px,
     size,
 };
@@ -38,7 +38,7 @@ use std::{
     mem,
     rc::Rc,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use util::ResultExt;
 
@@ -663,6 +663,25 @@ pub trait InteractiveElement: Sized {
         if let Some(key_context) = key_context.try_into().log_err() {
             self.interactivity().key_context = Some(key_context);
         }
+        self
+    }
+
+    /// Animate changes of this stateful element's solid background at paint time.
+    /// A zero duration disables the transition. Gradients and patterns are not
+    /// interpolated. Layout, hitboxes, text and borders are unchanged.
+    fn background_transition(mut self, duration_ms: u16) -> Self {
+        self.interactivity().background_transition_ms = duration_ms;
+        self
+    }
+
+    /// Apply a paint-only uniform scale around this element's center, with
+    /// multiplied subtree opacity. Does not change layout, hitboxes, or the
+    /// position of separately deferred overlays. Values are clamped to 0.01..=1
+    /// for scale and 0..=1 for opacity. Identity has no paint scope overhead.
+    fn paint_transition(mut self, scale: f32, opacity: f32) -> Self {
+        let scale = if scale.is_finite() { scale.clamp(0.01, 1.) } else { 1. };
+        let opacity = if opacity.is_finite() { opacity.clamp(0., 1.) } else { 1. };
+        self.interactivity().paint_transition = (scale != 1. || opacity != 1.).then_some((scale, opacity));
         self
     }
 
@@ -1498,6 +1517,8 @@ pub struct Interactivity {
     pub(crate) focus_style: Option<Box<StyleRefinement>>,
     pub(crate) in_focus_style: Option<Box<StyleRefinement>>,
     pub(crate) hover_style: Option<Box<StyleRefinement>>,
+    pub(crate) background_transition_ms: u16,
+    pub(crate) paint_transition: Option<(f32, f32)>,
     pub(crate) group_hover_style: Option<GroupStyle>,
     pub(crate) active_style: Option<Box<StyleRefinement>>,
     pub(crate) group_active_style: Option<GroupStyle>,
@@ -1794,7 +1815,14 @@ impl Interactivity {
                 let mut element_state =
                     element_state.map(|element_state| element_state.unwrap_or_default());
 
-                let style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
+                let mut style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
+                if let Some(state) = element_state.as_mut() {
+                    state.apply_background_transition(
+                        &mut style,
+                        self.background_transition_ms,
+                        window,
+                    );
+                }
 
                 #[cfg(any(feature = "test-support", test))]
                 if let Some(debug_selector) = &self.debug_selector {
@@ -1818,67 +1846,69 @@ impl Interactivity {
                     window.next_frame.tab_stops.insert(focus_handle);
                 }
 
-                window.with_element_opacity(style.opacity, |window| {
-                    style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
-                        window.with_text_style(style.text_style().cloned(), |window| {
-                            window.with_content_mask(
-                                style.overflow_mask(bounds, window.rem_size()),
-                                |window| {
-                                    window.with_tab_group(tab_group, |window| {
-                                        if let Some(hitbox) = hitbox {
-                                            #[cfg(debug_assertions)]
-                                            self.paint_debug_info(
-                                                global_id, hitbox, &style, window, cx,
-                                            );
-
-                                            if let Some(drag) = cx.active_drag.as_ref() {
-                                                if let Some(mouse_cursor) = drag.cursor_style {
-                                                    window.set_window_cursor_style(mouse_cursor);
-                                                }
-                                            } else {
-                                                if let Some(mouse_cursor) = style.mouse_cursor {
-                                                    window.set_cursor_style(mouse_cursor, hitbox);
-                                                }
-                                            }
-
-                                            if let Some(group) = self.group.clone() {
-                                                GroupHitboxes::push(group, hitbox.id, cx);
-                                            }
-
-                                            if let Some(area) = self.window_control {
-                                                window.insert_window_control_hitbox(
-                                                    area,
-                                                    hitbox.clone(),
+                window.with_paint_transition(bounds, self.paint_transition, |window| {
+                    window.with_element_opacity(style.opacity, |window| {
+                        style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
+                            window.with_text_style(style.text_style().cloned(), |window| {
+                                window.with_content_mask(
+                                    style.overflow_mask(bounds, window.rem_size()),
+                                    |window| {
+                                        window.with_tab_group(tab_group, |window| {
+                                            if let Some(hitbox) = hitbox {
+                                                #[cfg(debug_assertions)]
+                                                self.paint_debug_info(
+                                                    global_id, hitbox, &style, window, cx,
                                                 );
+
+                                                if let Some(drag) = cx.active_drag.as_ref() {
+                                                    if let Some(mouse_cursor) = drag.cursor_style {
+                                                        window.set_window_cursor_style(mouse_cursor);
+                                                    }
+                                                } else {
+                                                    if let Some(mouse_cursor) = style.mouse_cursor {
+                                                        window.set_cursor_style(mouse_cursor, hitbox);
+                                                    }
+                                                }
+
+                                                if let Some(group) = self.group.clone() {
+                                                    GroupHitboxes::push(group, hitbox.id, cx);
+                                                }
+
+                                                if let Some(area) = self.window_control {
+                                                    window.insert_window_control_hitbox(
+                                                        area,
+                                                        hitbox.clone(),
+                                                    );
+                                                }
+
+                                                self.paint_mouse_listeners(
+                                                    hitbox,
+                                                    element_state.as_mut(),
+                                                    window,
+                                                    cx,
+                                                );
+                                                self.paint_scroll_listener(hitbox, &style, window, cx);
                                             }
 
-                                            self.paint_mouse_listeners(
-                                                hitbox,
-                                                element_state.as_mut(),
-                                                window,
-                                                cx,
-                                            );
-                                            self.paint_scroll_listener(hitbox, &style, window, cx);
-                                        }
+                                            self.paint_keyboard_listeners(window, cx);
+                                            f(&style, window, cx);
 
-                                        self.paint_keyboard_listeners(window, cx);
-                                        f(&style, window, cx);
+                                            if let Some(_hitbox) = hitbox {
+                                                #[cfg(any(feature = "inspector", debug_assertions))]
+                                                window.insert_inspector_hitbox(
+                                                    _hitbox.id,
+                                                    _inspector_id,
+                                                    cx,
+                                                );
 
-                                        if let Some(_hitbox) = hitbox {
-                                            #[cfg(any(feature = "inspector", debug_assertions))]
-                                            window.insert_inspector_hitbox(
-                                                _hitbox.id,
-                                                _inspector_id,
-                                                cx,
-                                            );
-
-                                            if let Some(group) = self.group.as_ref() {
-                                                GroupHitboxes::pop(group, cx);
+                                                if let Some(group) = self.group.as_ref() {
+                                                    GroupHitboxes::pop(group, cx);
+                                                }
                                             }
-                                        }
-                                    })
-                                },
-                            );
+                                        })
+                                    },
+                                );
+                            });
                         });
                     });
                 });
@@ -2572,7 +2602,161 @@ pub struct InteractiveElementState {
     pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
+    background_motion: Option<Box<SolidBackgroundMotion>>,
 }
+
+// State belongs to GPUI's existing GlobalElementId lifetime, not a global map.
+// First paint snaps to the resolved color; subsequent changes retarget from
+// the sampled color, so rapid mouse movement never resets the transition.
+struct SolidBackgroundMotion {
+    from: Hsla,
+    target: Hsla,
+    start: Instant,
+    duration: Duration,
+}
+
+impl SolidBackgroundMotion {
+    fn settled(color: Hsla, now: Instant) -> Self {
+        Self {
+            from: color,
+            target: color,
+            start: now,
+            duration: Duration::ZERO,
+        }
+    }
+
+    fn sample(&self, now: Instant) -> (Hsla, bool) {
+        let elapsed = now.saturating_duration_since(self.start);
+        if self.duration.is_zero() || elapsed >= self.duration {
+            return (self.target, false);
+        }
+        if elapsed.is_zero() {
+            return (self.from, true);
+        }
+        let t = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0., 1.);
+        (
+            mix_solid_background(self.from, self.target, t * t * (3. - 2. * t)),
+            true,
+        )
+    }
+
+    fn retarget(&mut self, target: Hsla, duration: Duration, now: Instant) {
+        if self.target != target {
+            let (current, _) = self.sample(now);
+            self.from = current;
+            self.target = target;
+            self.start = now;
+            self.duration = if current == target {
+                Duration::ZERO
+            } else {
+                duration
+            };
+        }
+    }
+}
+
+// Premultiplied sRGB interpolation keeps transparent ghost buttons from
+// passing through an unintended dark/colored halo when hovering in/out.
+fn mix_solid_background(from: Hsla, to: Hsla, t: f32) -> Hsla {
+    let a = Rgba::from(from);
+    let b = Rgba::from(to);
+    let lerp = |x: f32, y: f32| x + (y - x) * t;
+    let alpha = lerp(a.a, b.a).clamp(0., 1.);
+    if alpha <= f32::EPSILON {
+        return crate::transparent_black();
+    }
+    let channel = |x: f32, y: f32| (lerp(x * a.a, y * b.a) / alpha).clamp(0., 1.);
+    Rgba {
+        r: channel(a.r, b.r),
+        g: channel(a.g, b.g),
+        b: channel(a.b, b.b),
+        a: alpha,
+    }
+    .into()
+}
+
+impl InteractiveElementState {
+    fn apply_background_transition(
+        &mut self,
+        style: &mut Style,
+        duration_ms: u16,
+        window: &Window,
+    ) {
+        if duration_ms == 0 || style.visibility == Visibility::Hidden {
+            self.background_motion = None;
+            return;
+        }
+        let target = match style.background.as_ref().and_then(Fill::color) {
+            None => crate::transparent_black(),
+            Some(background) if background.tag == crate::color::BackgroundTag::Solid => {
+                background.solid
+            }
+            Some(_) => {
+                // Do not replace gradients or patterns with a flat color.
+                self.background_motion = None;
+                return;
+            }
+        };
+        let now = Instant::now();
+        let motion = self.background_motion.get_or_insert_with(|| {
+            Box::new(SolidBackgroundMotion::settled(target, now))
+        });
+        motion.retarget(target, Duration::from_millis(u64::from(duration_ms)), now);
+        let (color, running) = motion.sample(now);
+        if running {
+            style.background = Some(color.into());
+            // Invalidate only the owning view (including cached surfaces).
+            // No timer, input handler replacement, or window.refresh().
+            window.request_animation_frame();
+        }
+        // On completion keep the exact resolved style (including None).
+    }
+}
+
+#[cfg(test)]
+mod solid_background_motion_tests {
+    use super::*;
+
+    #[test]
+    fn first_paint_is_settled_and_end_is_exact() {
+        let start = Instant::now();
+        let a = crate::rgb(0x151515).into();
+        let b = crate::rgb(0xf0f0f0).into();
+        let mut motion = SolidBackgroundMotion::settled(a, start);
+        assert_eq!(motion.sample(start), (a, false));
+        motion.retarget(b, Duration::from_millis(90), start);
+        assert_eq!(motion.sample(start), (a, true));
+        assert_eq!(motion.sample(start + Duration::from_millis(90)), (b, false));
+    }
+
+    #[test]
+    fn retarget_is_continuous_and_same_target_does_not_restart() {
+        let start = Instant::now();
+        let a = crate::rgb(0x282828).into();
+        let b = crate::rgb(0xafafaf).into();
+        let duration = Duration::from_millis(90);
+        let mut motion = SolidBackgroundMotion::settled(a, start);
+        motion.retarget(b, duration, start);
+        let halfway = start + Duration::from_millis(45);
+        let before = motion.sample(halfway).0;
+        motion.retarget(b, duration, halfway);
+        assert_eq!(motion.start, start);
+        motion.retarget(a, duration, halfway);
+        assert_eq!(motion.sample(halfway), (before, true));
+        assert_eq!(motion.sample(halfway + duration), (a, false));
+    }
+
+    #[test]
+    fn transparent_to_solid_preserves_visible_rgb() {
+        let color = crate::rgb(0xff6600);
+        let sample = Rgba::from(mix_solid_background(crate::transparent_black(), color.into(), 0.5));
+        assert!((sample.r - color.r).abs() < 0.0001);
+        assert!((sample.g - color.g).abs() < 0.0001);
+        assert!((sample.b - color.b).abs() < 0.0001);
+        assert!((sample.a - 0.5).abs() < 0.0001);
+    }
+}
+
 
 /// Whether or not the element or a group that contains it is clicked by the mouse.
 #[derive(Copy, Clone, Default, Eq, PartialEq)]

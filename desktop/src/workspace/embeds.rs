@@ -679,7 +679,7 @@ impl RenderOnce for EmbedCard {
                     url,
                     tr("viewer.image"),
                     self.message,
-                ))
+                ).with_embed_slot(format!("{key}-{width}-{height}")))
             } else {
                 None
             },
@@ -810,7 +810,7 @@ impl RenderOnce for EmbedCard {
             body = body.child(footer);
         }
         let card_view = div()
-            .id(SharedString::from(key))
+            .id(SharedString::from(key.clone()))
             .my_2()
             .max_w(px(560.))
             .min_w(px(0.))
@@ -868,23 +868,39 @@ impl RenderOnce for EmbedImage {
             })
             .ok()
             .flatten();
+        let tracking = loaded.as_ref().and_then(|image| {
+            let source = self.inspect.as_ref()?;
+            let (registry, revision) = self.view.read_with(cx, |workspace, _|
+                (workspace.media_anchors.clone(), workspace.account_revision)).ok()?;
+            let key = source.anchor_key(revision)?;
+            let dimensions = image.size(0);
+            let aspect = u32::from(dimensions.width) as f32 / u32::from(dimensions.height) as f32;
+            let hidden = registry.image_hidden(&key);
+            Some((registry.observer(key, aspect), hidden))
+        });
+        let hidden = tracking.as_ref().is_some_and(|(_, hidden)| *hidden);
+        let tracker = tracking.map(|(tracker, _)| tracker);
         let animation_id = format!("embed-animation-{}-{}", self.source, self.blurred);
         let element = if let Some((width, height)) = self.frame {
             let contents = match loaded {
                 Some(image) => gpui::img(image)
                     .size_full()
                     .object_fit(gpui::ObjectFit::Contain)
+                    .rounded(gpui_component::Theme::global(cx).radius)
+                    .opacity(if hidden { 0. } else { 1. })
                     .id(SharedString::from(animation_id))
                     .into_any_element(),
                 None => div().size_full().into_any_element(),
             };
             div()
+                .relative()
                 .w(px(width))
                 .h(px(height))
                 .max_w_full()
                 .flex_shrink_0()
                 .overflow_hidden()
                 .child(contents)
+                .children(tracker.map(super::media_transition::Tracker::element))
                 .into_any_element()
         } else {
             match loaded {
@@ -892,6 +908,8 @@ impl RenderOnce for EmbedImage {
                     image,
                     max_width: self.width,
                     max_height: self.height,
+                    anchor: tracker,
+                    hidden,
                 }
                 .into_any_element(),
                 None => div()
@@ -908,6 +926,7 @@ impl RenderOnce for EmbedImage {
             let menu_view = self.view;
             div()
                 .id(gpui::SharedString::from(format!("image-{}", source.source)))
+                .relative()
                 .flex()
                 .flex_col()
                 .items_start()

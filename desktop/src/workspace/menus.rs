@@ -146,7 +146,7 @@ impl Workspace {
                     div()
                         .relative()
                         .occlude()
-                        .opacity(progress)
+                        .paint_transition(crate::ui::motion::popup_scale(progress), progress)
                         .child(menu.popup.clone())
                         .when(menu.motion.closing(), |body| {
                             body.child(div().absolute().inset_0().occlude())

@@ -15,6 +15,16 @@ use gpui_component::{
     Disableable, Selectable, StyledExt, Theme,
 };
 
+/// Shared microinteraction timing. Use the existing interface animation
+/// preference so reduced motion disables these effects as well as popups.
+pub(crate) fn microinteraction_ms(cx: &App) -> u16 {
+    if cx.global::<crate::appearance::AppearancePreferences>().options.animate_modals {
+        90
+    } else {
+        0
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum State {
     #[default]
@@ -264,7 +274,13 @@ impl RenderOnce for Button {
             .refine_style(&caller_style);
         // The wrapper is also used by the workbench. Forced states are passive
         // visuals of the exact same color resolver as real hover/active states.
+        let duration = if disabled || self.state != State::Normal {
+            0
+        } else {
+            microinteraction_ms(cx)
+        };
         self.inner
+            .background_transition(duration)
             .custom(variant)
             .when(matches!(self.variant, ButtonVariant::Link), |button| {
                 button.link()
@@ -312,6 +328,8 @@ pub(crate) fn toggle(
             .child(div().flex_1().min_w(px(0.)).text_sm().child(label.into()))
             .child(
                 div()
+                    .id("toggle-track")
+                    .background_transition(microinteraction_ms(cx))
                     .w(px(36.))
                     .h(px(20.))
                     .flex_shrink_0()
@@ -324,15 +342,104 @@ pub(crate) fn toggle(
                     } else {
                         colors.switch
                     })
-                    .when(checked, |track| track.justify_end())
-                    .child(
-                        div()
-                            .size(px(16.))
-                            .rounded(geometry.radius)
-                            .bg(colors.switch_thumb),
-                    ),
+                    .child(SwitchThumb {
+                        checked,
+                        animated: microinteraction_ms(cx) != 0,
+                        radius: geometry.radius,
+                        color: colors.switch_thumb,
+                    }),
             ),
     )
+}
+
+/// The thumb occupies a fixed 32x16 layout slot. Only its painted quad
+/// moves, leaving the parent button's hitbox and text layout untouched.
+struct SwitchThumb {
+    checked: bool,
+    animated: bool,
+    radius: gpui::Pixels,
+    color: Hsla,
+}
+
+impl IntoElement for SwitchThumb {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl gpui::Element for SwitchThumb {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some("toggle-thumb".into())
+    }
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        let mut style = gpui::Style::default();
+        style.size = gpui::size(px(32.).into(), px(16.).into());
+        style.flex_shrink = 0.;
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        let phase = if let Some(id) = id {
+            window.with_element_state(id, |previous: Option<super::motion::Motion>, window| {
+                let mut motion = previous.unwrap_or_else(|| {
+                    let mut motion = super::motion::Motion::new(false, 120, 120);
+                    if !self.checked {
+                        let _ = motion.close(false);
+                    }
+                    motion
+                });
+                if self.checked {
+                    motion.reopen(self.animated);
+                } else {
+                    let _ = motion.close(self.animated);
+                }
+                (motion.frame(window, window.current_view()), motion)
+            })
+        } else if self.checked {
+            1.
+        } else {
+            0.
+        };
+        let side = bounds.size.width.min(bounds.size.height).max(px(0.));
+        let travel = (bounds.size.width - side).max(px(0.));
+        let origin = bounds.origin + gpui::point(travel * phase, (bounds.size.height - side) * 0.5);
+        let thumb = gpui::Bounds::new(origin, gpui::size(side, side));
+        window.paint_quad(gpui::fill(thumb, self.color).corner_radii(self.radius.min(side * 0.5)));
+    }
 }
 
 #[derive(IntoElement)]

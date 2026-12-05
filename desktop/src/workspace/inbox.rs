@@ -124,11 +124,25 @@ impl Workspace {
         self.dismiss_mini_profile_now(window, cx);
         self.dismiss_account_popup_now(window, cx);
         self.dismiss_folder_popup_now(window, cx);
-        self.dismiss_inbox_now(window, cx);
         self.dismiss_context_menu_now(window, cx);
         self.search.quick_open = false;
         self.presence_menu_open = false;
         self.inbox.sequence += 1;
+        if let Some(open) = self.inbox.open.as_mut() {
+            // Closing did not yet discard the contents, focus or media. Reuse
+            // them rather than flickering and issuing another HTTP request.
+            open.sequence = self.inbox.sequence;
+            if !open.focus.contains_focused(window, cx) {
+                open.previous = window.focused(cx);
+            }
+            open.focus.focus(window);
+            open.motion.reopen(cx.global::<AppearancePreferences>().options.animate_modals);
+            if self.inbox.dirty && !self.inbox.loading {
+                self.load_inbox(false, cx);
+            }
+            cx.notify();
+            return;
+        }
         let focus = cx.focus_handle();
         let previous = window.focused(cx);
         focus.focus(window);
@@ -461,9 +475,9 @@ impl Workspace {
                 .border_color(colors.border)
                 .rounded(Theme::global(cx).radius)
                 .shadow_lg()
-                .opacity(progress)
-                // GPUI 0.2.2 paint caching does not key on inherited opacity.
-                // Keep this small surface live; the workspace beneath is cached.
+                .paint_transition(crate::ui::motion::popup_scale(progress), progress)
+                // Keep this content surface live; the workspace beneath is cached.
+                // The paint transition affects the entire popup subtree.
                 .child(self.inbox_content_surface.clone())
                 .when(open.motion.closing(), |body| {
                     body.child(div().absolute().inset_0().occlude())

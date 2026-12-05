@@ -2816,6 +2816,32 @@ impl Window {
         result
     }
 
+    /// Paint a subtree with a uniform scale about its center and multiplied
+    /// primitive opacity. Layout, hitboxes and deferred overlay placement keep
+    /// their final coordinates. Cached child paint stays in local coordinates.
+    pub(crate) fn with_paint_transition<R>(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        transition: Option<(f32, f32)>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        let Some((scale, opacity)) = transition else {
+            return f(self);
+        };
+        if scale == 1. && opacity == 1. {
+            return f(self);
+        }
+        let device_scale = self.scale_factor();
+        let clip = self.content_mask().bounds.scale(device_scale);
+        self.next_frame.scene.push_transition(
+            bounds.center().scale(device_scale), scale, opacity, clip,
+        );
+        let result = f(self);
+        self.next_frame.scene.pop_transition();
+        result
+    }
+
     /// Paint one or more drop shadows into the scene for the next frame at the current z-index.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
@@ -3332,6 +3358,12 @@ impl Window {
         };
         self.next_frame.hitboxes.push(hitbox.clone());
         hitbox
+    }
+
+    /// Whether this hitbox belongs to the last completed frame, even when an
+    /// overlay occludes it. Used to reject stale media-transition origins.
+    pub fn has_rendered_hitbox(&self, id: HitboxId) -> bool {
+        self.rendered_frame.hitboxes.iter().any(|hitbox| hitbox.id == id)
     }
 
     /// Set a hitbox which will act as a control area of the platform window.

@@ -270,7 +270,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .opacity(progress)
+            .paint_transition(crate::ui::motion::popup_scale(progress), progress)
             .on_mouse_down_out(cx.listener(|view, _, window, cx| {
                 if let Some(mini) = view.mini_profile.as_ref() {
                     view.last_mini_outside_close = Some((mini.target.clone(), std::time::Instant::now()));

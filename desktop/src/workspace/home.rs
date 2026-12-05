@@ -2454,12 +2454,16 @@ impl Workspace {
             self.home.folder_menu_open = false;
         }
         if self.home.folder_menu_open {
-            if self
-                .home
-                .folder_popup
-                .as_ref()
-                .is_some_and(|popup| !popup.motion.closing())
-            {
+            if let Some(popup) = self.home.folder_popup.as_mut() {
+                if popup.motion.closing() {
+                    self.home.folder_sequence += 1;
+                    popup.sequence = self.home.folder_sequence;
+                    if !popup.focus.contains_focused(window, cx) {
+                        popup.previous = window.focused(cx);
+                    }
+                    popup.focus.focus(window);
+                    popup.motion.reopen(cx.global::<AppearancePreferences>().options.animate_modals);
+                }
                 return;
             }
             self.home.folder_sequence += 1;
@@ -2536,7 +2540,7 @@ impl Workspace {
                     .id("folder-popup-frame")
                     .key_context("PostlineFolders")
                     .track_focus(&popup.focus)
-                    .opacity(progress)
+                    .paint_transition(crate::ui::motion::popup_scale(progress), progress)
                     .max_h((window.viewport_size().height - px(16.)).max(px(0.)))
                     .overflow_y_scroll()
                     .on_action(cx.listener(|view, _: &DismissFolders, _, cx| {
