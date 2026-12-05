@@ -374,7 +374,7 @@ impl Workspace {
                             media.spoiler = p.spoiler;
                             if let Some(image) = p.preview {
                                 if let Ok(mut cache) = view.image_cache.lock() {
-                                    cache.seed(media.source(), crate::server_icons::decode_attachment, image.clone());
+                                    cache.seed(media.source(), crate::server_icons::decode_attachment, image.clone(), media.width.zip(media.height));
                                 }
                                 view.attachments
                                     .previews
@@ -382,7 +382,7 @@ impl Workspace {
                             }
                             if let Some(image) = p.blurred_preview {
                                 if let Ok(mut cache) = view.image_cache.lock() {
-                                    cache.seed(media.source(), crate::server_icons::decode_spoiler, image.clone());
+                                    cache.seed(media.source(), crate::server_icons::decode_spoiler, image.clone(), media.width.zip(media.height));
                                 }
                                 view.attachments
                                     .blurred_previews
@@ -877,8 +877,11 @@ pub(super) fn media_card(
                     .debug_selector(|| "chat-spoiler".into())
                     .relative()
                     .w(px(image_width))
-                    .h(px(image_height))
                     .max_w_full()
+                    .map(|mut slot| {
+                        slot.style().aspect_ratio = Some(image_width / image_height);
+                        slot
+                    })
                     .overflow_hidden()
                     .rounded(crate::appearance::themes::media_radius(cx))
                     .bg(colors.sidebar)

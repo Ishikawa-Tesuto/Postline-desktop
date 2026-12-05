@@ -512,7 +512,7 @@ impl Workspace {
                 match history.row(index)? {
                     HistoryRow::Message(message_index) => {
                         let message = history.timeline.items().get(message_index)?;
-                        Some(message_row(&handle, message, message_index, surface, unread == Some(message.id), row_sample.clone(), row_media.row(message.id), cx))
+                        Some(message_row(&handle, message, message_index, surface, unread == Some(message.id), row_sample.clone(), row_media.row(), cx))
                     }
                     edge => {
                         let older = edge == HistoryRow::OlderGap;
@@ -1672,6 +1672,7 @@ fn message_row(
         .child(message_toolbar(workspace, message, surface, menu_view, cx))
         .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| {
             let viewport = window.content_mask().bounds;
+            previews.observe_position(index, bounds, viewport);
             if !super::read_state::row_is_readable(bounds, viewport) {
                 return;
             }

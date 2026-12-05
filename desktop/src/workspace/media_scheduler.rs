@@ -1,15 +1,23 @@
-//! Schedule attachment previews from the bounds painted in each message surface.
+//! Schedule visible previews and warm the cache for nearby messages.
 use super::{
     history::HistoryView, media_player::Surface, media_player_backend, media_player_format::Format,
     people, Workspace,
 };
 use crate::server_icons::{decode_attachment, decode_spoiler};
-use gpui::{canvas, App, Canvas, Context, RenderImage, Styled, WeakEntity, Window};
-use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc, time::Instant};
+use gpui::{canvas, App, Bounds, Canvas, Context, Pixels, RenderImage, Styled, WeakEntity, Window};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+    sync::Arc,
+};
 use tokio::sync::watch;
 
 const IMAGE_SLOTS: usize = 3;
 const POSTER_SLOTS: usize = 2;
+const NEARBY_MESSAGES: usize = 2;
+const PREFETCH_LIMIT: usize = 6;
+const PREFETCH_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Preview {
@@ -33,10 +41,10 @@ impl Preview {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Need {
-    message: u64,
-    request: Request,
+#[derive(Default, Eq, PartialEq)]
+struct Demand {
+    visible: Vec<Request>,
+    nearby: Vec<Request>,
 }
 
 impl Surface {
@@ -53,38 +61,50 @@ impl Surface {
 pub(super) struct Batch {
     surface: Surface,
     revision: u64,
-    visible: Rc<RefCell<Vec<Need>>>,
+    visible: Rc<RefCell<Vec<Request>>>,
+    rows: Rc<Cell<Option<(usize, usize)>>>,
 }
 
 impl Batch {
-    pub(super) fn row(&self, message: u64) -> Row {
+    pub(super) fn row(&self) -> Row {
         Row {
             batch: self.clone(),
-            message,
         }
     }
 
     pub(super) fn flush(&self, view: &WeakEntity<Workspace>, window: &Window, cx: &mut App) {
         let visible = self.visible.take();
+        let rows = self.rows.take();
         let surface = self.surface;
         let revision = self.revision;
-        let unchanged = view
+        let demand = view
             .read_with(cx, |workspace, _| {
                 let state = &workspace.media_scheduler;
-                state.revisions[surface.preview_index()] != revision
-                    || state.visible[surface.preview_index()] == visible
+                if state.revisions[surface.preview_index()] != revision {
+                    return None;
+                }
+                let nearby = if window.is_window_active()
+                    && workspace.modal.is_none()
+                    && workspace.image_viewer.is_none()
+                {
+                    nearby_requests(workspace, surface, rows)
+                } else {
+                    Vec::new()
+                };
+                let demand = Demand { visible, nearby };
+                (demand != state.demands[surface.preview_index()]).then_some(demand)
             })
-            .unwrap_or(true);
-        if unchanged {
+            .ok()
+            .flatten();
+        let Some(demand) = demand else {
             return;
-        }
-
+        };
         let view = view.clone();
         window.defer(cx, move |_, cx| {
             let _ = view.update(cx, |workspace, cx| {
                 let state = &mut workspace.media_scheduler;
                 if state.revisions[surface.preview_index()] == revision {
-                    state.visible[surface.preview_index()] = visible;
+                    state.demands[surface.preview_index()] = demand;
                     workspace.sync_media_previews(cx);
                 }
             });
@@ -95,10 +115,23 @@ impl Batch {
 #[derive(Clone)]
 pub(super) struct Row {
     batch: Batch,
-    message: u64,
 }
 
 impl Row {
+    pub(super) fn observe_position(
+        &self,
+        index: usize,
+        bounds: Bounds<Pixels>,
+        clip: Bounds<Pixels>,
+    ) {
+        if super::media_transition::positive(bounds.intersect(&clip)) {
+            let (first, last) = self.batch.rows.get().unwrap_or((index, index));
+            self.batch
+                .rows
+                .set(Some((first.min(index), last.max(index))));
+        }
+    }
+
     pub(super) fn image(&self, source: String, spoiler: bool) -> Canvas<()> {
         self.sample(source, Preview::Image { spoiler })
     }
@@ -109,7 +142,6 @@ impl Row {
 
     fn sample(&self, source: String, preview: Preview) -> Canvas<()> {
         let visible = self.batch.visible.clone();
-        let message = self.message;
         canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
@@ -118,11 +150,7 @@ impl Row {
                         bounds.intersect(&window.content_mask().bounds),
                     )
                 {
-                    let need = Need {
-                        message,
-                        request: Request { source, preview },
-                    };
-                    visible.borrow_mut().push(need);
+                    visible.borrow_mut().push(Request { source, preview });
                 }
             },
         )
@@ -135,9 +163,14 @@ impl Row {
 pub(super) struct Scheduler {
     revisions: [u64; 3],
     // In foreground order, then in paint order within each surface.
-    visible: [Vec<Need>; 3],
-    running: HashMap<Request, watch::Sender<bool>>,
+    demands: [Demand; 3],
+    running: HashMap<Request, Job>,
     sync_pending: bool,
+}
+
+struct Job {
+    cancel: watch::Sender<bool>,
+    speculative: bool,
 }
 
 impl Scheduler {
@@ -146,13 +179,14 @@ impl Scheduler {
             surface,
             revision: self.revisions[surface.preview_index()],
             visible: Rc::default(),
+            rows: Rc::default(),
         }
     }
 
     pub(super) fn clear(&mut self, surface: Surface) {
         let index = surface.preview_index();
         self.revisions[index] = self.revisions[index].wrapping_add(1);
-        self.visible[index].clear();
+        self.demands[index] = Demand::default();
         self.cancel_obsolete();
     }
 
@@ -160,19 +194,29 @@ impl Scheduler {
         for revision in &mut self.revisions {
             *revision = revision.wrapping_add(1);
         }
-        self.visible.iter_mut().for_each(Vec::clear);
+        self.demands = Default::default();
         self.cancel_obsolete();
     }
 
+    fn visible(&self) -> impl Iterator<Item = &Request> {
+        self.demands.iter().flat_map(|demand| &demand.visible)
+    }
+
+    fn nearby(&self) -> impl Iterator<Item = &Request> {
+        self.demands.iter().flat_map(|demand| &demand.nearby)
+    }
+
     fn cancel_obsolete(&mut self) {
-        for (request, cancel) in &self.running {
-            if !self
-                .visible
-                .iter()
-                .flatten()
-                .any(|need| &need.request == request)
-            {
-                cancel.send_if_modified(|cancelled| {
+        let visible_image_waiting = self.visible().any(|request| {
+            request.preview.decoder().is_some() && !self.running.contains_key(request)
+        });
+        for (request, job) in &self.running {
+            let keep = self.visible().any(|visible| visible == request)
+                || (job.speculative
+                    && !visible_image_waiting
+                    && self.nearby().any(|nearby| nearby == request));
+            if !keep {
+                job.cancel.send_if_modified(|cancelled| {
                     let changed = !*cancelled;
                     *cancelled = true;
                     changed
@@ -188,20 +232,95 @@ impl Scheduler {
             .filter(|request| request.preview.decoder().is_some())
             .count();
         let posters = self.running.len() - images;
-        self.visible
-            .iter()
-            .flatten()
-            .map(|need| &need.request)
-            .find(|request| {
-                let has_room = if request.preview.decoder().is_some() {
-                    images < IMAGE_SLOTS
-                } else {
-                    posters < POSTER_SLOTS
-                };
-                has_room && !self.running.contains_key(*request) && eligible(request)
+        let pending =
+            |request: &&Request| !self.running.contains_key(*request) && eligible(request);
+        let mut visible = self.visible().filter(pending).peekable();
+        if visible.peek().is_some() {
+            return visible
+                .find(|request| {
+                    if request.preview.decoder().is_some() {
+                        images < IMAGE_SLOTS
+                    } else {
+                        posters < POSTER_SLOTS
+                    }
+                })
+                .cloned();
+        }
+
+        // At most one nearby job, leaving a free image slot for the next viewport.
+        if images + 1 >= IMAGE_SLOTS
+            || self.running.iter().any(|(request, job)| {
+                job.speculative && !self.visible().any(|visible| visible == request)
             })
-            .cloned()
+        {
+            return None;
+        }
+        self.nearby().find(pending).cloned()
     }
+}
+
+fn nearby_message_indices(first: usize, last: usize, len: usize) -> impl Iterator<Item = usize> {
+    (1..=NEARBY_MESSAGES).flat_map(move |distance| {
+        [
+            first.checked_sub(distance),
+            last.checked_add(distance).filter(|&index| index < len),
+        ]
+        .into_iter()
+        .flatten()
+    })
+}
+
+fn nearby_requests(
+    workspace: &Workspace,
+    surface: Surface,
+    rows: Option<(usize, usize)>,
+) -> Vec<Request> {
+    let Some((first, last)) = rows else {
+        return Vec::new();
+    };
+    let history = match surface {
+        Surface::History if workspace.live => workspace.history(HistoryView::Main),
+        Surface::VoiceChat if workspace.voice_chat.live => {
+            workspace.history(HistoryView::VoiceChat)
+        }
+        _ => return Vec::new(),
+    };
+    let messages = history.timeline.items();
+    let mut requests = Vec::new();
+    for index in nearby_message_indices(first, last, messages.len()) {
+        let Some(message) = messages.get(index) else {
+            continue;
+        };
+        for media in &message.media {
+            let source = media.source();
+            if !matches!(
+                media.mime.as_str(),
+                "image/png" | "image/jpeg" | "image/webp"
+            ) || media.size == 0
+                || media.size > PREFETCH_MAX_BYTES
+                || !workspace.api.is_local_attachment(source)
+            {
+                continue;
+            }
+            let preview = Preview::Image {
+                spoiler: media.spoiler
+                    && !workspace.attachments.spoiler_revealed(message.id, source),
+            };
+            if !requests
+                .iter()
+                .any(|request: &Request| request.source == source && request.preview == preview)
+            {
+                requests.push(Request {
+                    source: source.to_owned(),
+                    preview,
+                });
+                if requests.len() == PREFETCH_LIMIT {
+                    return requests;
+                }
+            }
+        }
+    }
+    requests
 }
 
 pub(super) async fn cancelled(cancel: &mut watch::Receiver<bool>) {
@@ -226,8 +345,8 @@ async fn load_image(
     decode: people::Decoder,
     mut cancel: watch::Receiver<bool>,
 ) -> Outcome {
-    if let Some((image, _)) = cell.get() {
-        return Outcome::Ready(image.clone());
+    if let Some(decoded) = cell.get() {
+        return Outcome::Ready(decoded.image.clone());
     }
 
     let bytes = tokio::select! {
@@ -246,20 +365,19 @@ async fn load_image(
             if is_cancelled(&cancel) {
                 return Err(());
             }
-            let image = match bytes {
+            let decoded = match bytes {
                 Some(bytes) => {
-                    tokio::task::spawn_blocking(move || people::decode_shared(bytes, decode))
+                    tokio::task::spawn_blocking(move || people::decode_cached(bytes, decode))
                         .await
                         .ok()
-                        .flatten()
                 }
                 None => None,
             };
-            Ok((image, Instant::now()))
+            Ok(decoded.unwrap_or_else(|| people::DecodedImage::new(None, None)))
         })
         .await;
     match result {
-        Ok((image, _)) => Outcome::Ready(image.clone()),
+        Ok(decoded) => Outcome::Ready(decoded.image.clone()),
         Err(()) => Outcome::Cancelled,
     }
 }
@@ -304,7 +422,17 @@ impl Workspace {
             }
         }) {
             let (cancel, stop) = watch::channel(false);
-            self.media_scheduler.running.insert(request.clone(), cancel);
+            let speculative = !self
+                .media_scheduler
+                .visible()
+                .any(|visible| visible == &request);
+            self.media_scheduler.running.insert(
+                request.clone(),
+                Job {
+                    cancel,
+                    speculative,
+                },
+            );
             let revision = self.account_revision;
             let source = request.source.clone();
             let api = self.api.clone();
@@ -374,37 +502,16 @@ impl Workspace {
         }
 
         let mut visible = false;
-        for (index, needs) in self.media_scheduler.visible.iter_mut().enumerate() {
-            needs.retain(|need| {
-                if &need.request != request {
-                    return true;
-                }
-                if image.is_some() {
-                    visible = true;
-                    let history = if index == Surface::History.preview_index() {
-                        Some(&self.history)
-                    } else if index == Surface::VoiceChat.preview_index() {
-                        Some(&self.voice_chat.history)
-                    } else {
-                        None
-                    };
-                    if let Some(history) = history {
-                        if let Ok(index) = history
-                            .timeline
-                            .items()
-                            .binary_search_by_key(&need.message, |message| message.id)
-                        {
-                            history.refresh_row(index);
-                        }
-                    }
-                }
-                false
-            });
+        for demand in &mut self.media_scheduler.demands {
+            let before = demand.visible.len();
+            demand.visible.retain(|candidate| candidate != request);
+            demand.nearby.retain(|candidate| candidate != request);
+            visible |= demand.visible.len() != before;
         }
         if request.preview.decoder().is_some() {
             people::trim_images(&self.image_cache, cx);
         }
-        if visible {
+        if visible && image.is_some() {
             cx.notify();
         }
     }
@@ -423,20 +530,57 @@ mod tests {
     }
 
     fn set(scheduler: &mut Scheduler, surface: Surface, requests: &[Request]) {
-        scheduler.visible[surface.preview_index()] = requests
-            .iter()
-            .cloned()
-            .map(|request| Need {
-                message: 1,
-                request,
-            })
-            .collect();
+        scheduler.demands[surface.preview_index()].visible = requests.to_vec();
     }
 
     fn start(scheduler: &mut Scheduler, request: Request) -> watch::Receiver<bool> {
         let (sender, receiver) = watch::channel(false);
-        assert!(scheduler.running.insert(request, sender).is_none());
+        let speculative = scheduler.nearby().any(|nearby| nearby == &request)
+            && !scheduler.visible().any(|visible| visible == &request);
+        assert!(scheduler
+            .running
+            .insert(
+                request,
+                Job {
+                    cancel: sender,
+                    speculative
+                }
+            )
+            .is_none());
         receiver
+    }
+
+    #[test]
+    fn nearby_candidates_are_bounded_on_both_sides_of_the_painted_rows() {
+        assert_eq!(
+            nearby_message_indices(2, 4, 8).collect::<Vec<_>>(),
+            vec![1, 5, 0, 6]
+        );
+        assert!(nearby_message_indices(0, 2, 3).next().is_none());
+    }
+
+    #[test]
+    fn a_visible_preview_promotes_the_existing_job_and_preempts_unrelated_prefetch() {
+        let mut scheduler = Scheduler::default();
+        let nearby = image("nearby", false);
+        let another = image("another", false);
+        let index = Surface::History.preview_index();
+        scheduler.demands[index].nearby = vec![nearby.clone(), another.clone()];
+        assert_eq!(scheduler.next(|_| true), Some(nearby.clone()));
+        let first = start(&mut scheduler, nearby.clone());
+        assert_eq!(scheduler.next(|_| true), None);
+
+        set(&mut scheduler, Surface::VoiceChat, &[nearby]);
+        scheduler.cancel_obsolete();
+        assert!(!is_cancelled(&first));
+        assert_eq!(scheduler.next(|_| true), Some(another.clone()));
+        let speculative = start(&mut scheduler, another);
+
+        let visible = image("visible", false);
+        set(&mut scheduler, Surface::History, &[visible.clone()]);
+        scheduler.cancel_obsolete();
+        assert!(is_cancelled(&speculative));
+        assert_eq!(scheduler.next(|_| true), Some(visible));
     }
 
     #[test]

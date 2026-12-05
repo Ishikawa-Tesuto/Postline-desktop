@@ -471,9 +471,7 @@ impl Workspace {
             crate::server_icons::decode_banner
         };
         if let Ok(mut cache) = self.image_cache.lock() {
-            let _ = cache
-                .cell(url.clone(), decoder)
-                .set((Some(image.clone()), std::time::Instant::now()));
+            cache.seed(&url, decoder, image.clone(), None);
         }
         if !avatar {
             if let Some(id) = self.session.as_ref().map(|session| session.user.id.clone()) {

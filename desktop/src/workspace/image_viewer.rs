@@ -1,5 +1,5 @@
 //! An independent image surface: zoom/pan never invalidates chat history.
-use super::{controls, media_player::Surface, media_transition::{Anchor, Flight, Key}, menus::MenuKind, motion::Motion, Workspace};
+use super::{controls, media_cache::{image_format, image_metadata}, media_player::Surface, media_transition::{Anchor, Flight, Key}, menus::MenuKind, motion::Motion, Workspace};
 use crate::{
     appearance::AppearancePreferences,
     locale::tr,
@@ -55,6 +55,14 @@ impl Source {
     pub(super) fn with_embed_slot(mut self, slot: String) -> Self {
         self.embed_slot = Some(slot);
         self
+    }
+
+    fn reserve_preview_size(&mut self, original: Option<(u32, u32)>, preview: &RenderImage) {
+        let frame = preview.size(0);
+        self.dimensions = original.filter(|&(width, height)| width > 0 && height > 0)
+            .map(|(width, height)| (width as f32, height as f32))
+            .or(self.dimensions)
+            .or(Some((frame.width.0 as f32, frame.height.0 as f32)));
     }
 
     pub(super) fn anchor_key(&self, revision: u64) -> Option<Key> {
@@ -138,31 +146,6 @@ pub(super) struct Viewer {
     // current authorized message on each navigation action.
     gallery: Option<(usize, usize)>,
 }
-fn image_format(bytes: &[u8]) -> anyhow::Result<gpui::ImageFormat> {
-    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-    Ok(match reader.format() {
-        Some(image::ImageFormat::Png) => gpui::ImageFormat::Png,
-        Some(image::ImageFormat::Jpeg) => gpui::ImageFormat::Jpeg,
-        Some(image::ImageFormat::WebP) => gpui::ImageFormat::Webp,
-        Some(image::ImageFormat::Gif) => gpui::ImageFormat::Gif,
-        _ => anyhow::bail!(tr("viewer.unsupported_image")),
-    })
-}
-
-fn image_metadata(bytes: &[u8]) -> anyhow::Result<(gpui::ImageFormat, u32, u32)> {
-    let format = image_format(bytes)?;
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(96 * 1024 * 1024);
-    reader.limits(limits);
-    let (width, height) = reader.into_dimensions()?;
-    anyhow::ensure!(width > 0 && height > 0 && width <= 8192 && height <= 8192,
-        tr("viewer.unsupported_image"));
-    Ok((format, width, height))
-}
-
 fn viewer_decoder(format: &gpui::ImageFormat, width: u32, height: u32) -> super::people::Decoder {
     // Static originals that already fit the chat preview need neither a
     // second decode nor a second GPU image ID. GIFs may need larger frames.
@@ -206,7 +189,7 @@ async fn load(
             let slots = cache.viewer_slots.clone();
             (cache.cell(source, decoder), slots)
         };
-        if cell.get().is_some_and(|(image, _)| image.is_some()) {
+        if cell.get().is_some_and(|decoded| decoded.image.is_some()) {
             let _hit = gpui::postline_perf::span("media.decoded.hit");
         }
         let decoded = cell.get_or_try_init(|| async {
@@ -220,10 +203,10 @@ async fn load(
                 let _permit = permit;
                 super::people::decode_shared(bytes, decoder)
             }).await.ok().flatten();
-            Ok((image, std::time::Instant::now()))
+            Ok(super::people::DecodedImage::new(image, Some((width, height))))
         }).await;
-        let Ok((image, _)) = decoded else { return Ok(None); };
-        let image = image.clone().ok_or_else(|| anyhow::anyhow!("{}", tr("viewer.unsupported_image")))?;
+        let Ok(decoded) = decoded else { return Ok(None); };
+        let image = decoded.image.clone().ok_or_else(|| anyhow::anyhow!("{}", tr("viewer.unsupported_image")))?;
         Ok::<_, anyhow::Error>(Some(Arc::new(Loaded { bytes, image, format, width: width as f32, height: height as f32 })))
     }).await?
 }
@@ -397,9 +380,15 @@ impl Workspace {
             self.attachments.spoiler_revealed(id, media.source()))
     }
 
+    fn viewer_preview(&self, source: &mut Source) -> Option<Arc<RenderImage>> {
+        let (image, dimensions) = self.image_cache.lock().ok()?.viewer_preview(&source.source)?;
+        source.reserve_preview_size(dimensions, &image);
+        Some(image)
+    }
+
     pub(super) fn open_image_viewer(
         &mut self,
-        source: Source,
+        mut source: Source,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -426,8 +415,7 @@ impl Workspace {
         let session = self.session.clone();
         let runtime = self.runtime.clone();
         let cache = self.attachments.downloads.clone();
-        let preview = self.image_cache.lock().ok().and_then(|mut cache|
-            cache.viewer_preview(&source.source));
+        let preview = self.viewer_preview(&mut source);
         let key = source.anchor_key(self.account_revision);
         let flight_anchor = key.as_ref().and_then(|key| self.media_anchors.get(key, window));
         // Leave the original layout intact, but do not show a second bright
@@ -495,9 +483,8 @@ impl Workspace {
             });
             return;
         };
-        let source = images[next].clone();
-        let preview = self.image_cache.lock().ok().and_then(|mut cache|
-            cache.viewer_preview(&source.source));
+        let mut source = images[next].clone();
+        let preview = self.viewer_preview(&mut source);
         let animated = cx.global::<AppearancePreferences>().options.animate_modals;
         let key = source.anchor_key(self.account_revision).filter(|key|
             animated && preview.is_some() && self.media_anchors.get(key, window).is_some());
@@ -869,20 +856,22 @@ impl Viewer {
         )
     }
     fn picture(&self) -> Option<(Arc<RenderImage>, f32, f32)> {
-        if let Some(loaded) = &self.loaded {
-            Some((loaded.image.clone(), loaded.width, loaded.height))
-        } else {
-            let image = self.preview.as_ref()?;
-            let size = image.size(0);
-            let (width, height) = self.source.dimensions.unwrap_or((size.width.0 as f32, size.height.0 as f32));
-            Some((image.clone(), width, height))
+        let image = self.loaded.as_ref().map(|loaded| &loaded.image).or(self.preview.as_ref())?;
+        let (width, height) = self.picture_size()?;
+        Some((image.clone(), width, height))
+    }
+
+    fn picture_size(&self) -> Option<(f32, f32)> {
+        if self.preview.is_some() {
+            return self.source.dimensions;
         }
+        self.loaded.as_ref().map(|loaded| (loaded.width, loaded.height))
     }
 
     fn fit(&self, window: &Window) -> f32 {
         let (w, h, _) = self.area(window);
-        self.picture()
-            .map(|(_, width, height)| {
+        self.picture_size()
+            .map(|(width, height)| {
                 ((w - 32.).max(1.) / width)
                     .min((h - 32.).max(1.) / height)
                     .min(1.)
@@ -890,16 +879,16 @@ impl Viewer {
             .unwrap_or(1.)
     }
     fn constrain(&mut self, window: &Window) {
-        if let Some(image) = &self.loaded {
+        if let Some((width, height)) = self.picture_size() {
             let (w, h, _) = self.area(window);
             let scale = self.fit(window) * self.zoom;
             self.pan.x = self.pan.x.clamp(
-                -((image.width * scale - w) / 2.).max(0.),
-                ((image.width * scale - w) / 2.).max(0.),
+                -((width * scale - w) / 2.).max(0.),
+                ((width * scale - w) / 2.).max(0.),
             );
             self.pan.y = self.pan.y.clamp(
-                -((image.height * scale - h) / 2.).max(0.),
-                ((image.height * scale - h) / 2.).max(0.),
+                -((height * scale - h) / 2.).max(0.),
+                ((height * scale - h) / 2.).max(0.),
             );
         }
     }

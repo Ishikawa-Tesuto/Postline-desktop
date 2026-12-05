@@ -43,7 +43,6 @@ pub(super) struct Opened {
     location: Location,
     source: String,
     resize_sequence: u64,
-    inline_aspect: f32,
     _actions: Subscription,
 }
 
@@ -102,7 +101,6 @@ impl Workspace {
         let anchor_key = Key { revision: self.account_revision, surface: location.surface,
             message: location.message, index: Some(location.index), embed_slot: None, source: source.clone() };
         let view = cx.new(|cx| Player::new(&media, workspace, format.kind, poster, anchors, anchor_key, cx));
-        let inline_aspect = view.read(cx).aspect();
         view.read(cx).focus.focus(window);
         let actions = cx.subscribe_in(&view, window, |workspace, player, action, window, cx| {
             if !workspace
@@ -135,7 +133,6 @@ impl Workspace {
             location,
             source,
             resize_sequence: 0,
-            inline_aspect,
             _actions: actions,
         });
         self.refresh_media_card(location);
@@ -152,7 +149,6 @@ impl Workspace {
             open.resize_sequence = open.resize_sequence.wrapping_add(1);
             open.expanded = true;
             let location = open.location;
-            open.inline_aspect = open.view.read(cx).aspect();
             open.view.update(cx, |player, cx| {
                 player.flight_anchor = player.anchors.get(&player.anchor_key, window);
                 player.expanded = true;
@@ -366,6 +362,14 @@ fn inline_video_width(aspect: f32) -> Pixels {
     px((INLINE_VIDEO_MAX_HEIGHT * aspect).clamp(INLINE_VIDEO_MIN_CONTROL_WIDTH, CARD_WIDTH))
 }
 
+fn inline_video_surface(metadata: Option<f32>, cx: &App) -> Div {
+    let aspect = metadata.unwrap_or(DEFAULT_VIDEO_ASPECT);
+    video_surface(Some(aspect), cx)
+        .w(inline_video_width(aspect))
+        .max_w_full()
+        .max_h(px(INLINE_VIDEO_MAX_HEIGHT))
+}
+
 fn video_download(button: crate::ui::controls::Button, cx: &App) -> Div {
     let theme = Theme::global(cx);
     div()
@@ -435,16 +439,11 @@ pub(super) fn card(
         .filter(|open| open.location == location && open.source == source);
     let video = format.kind == Kind::Video;
     let poster = workspace.attachments.video_previews.poster(&source);
-    // Keep the inline destination at the same size while the actual player
-    // is expanded. Do not bind the chat's render cache to per-video-frame updates.
-    let aspect = active.filter(|open| open.expanded).map_or_else(
-        || video_aspect(poster.as_deref(), metadata_aspect(media)),
-        |open| open.inline_aspect,
-    );
-    let return_tracker = active.filter(|open| open.expanded && video).map(|_| {
+    let metadata = metadata_aspect(media);
+    let return_tracker = active.filter(|open| open.expanded && video).map(|open| {
         workspace.media_anchors.tracker(Key { revision: workspace.account_revision,
             surface: location.surface, message: location.message, index: Some(location.index),
-            embed_slot: None, source: source.clone() }, aspect)
+            embed_slot: None, source: source.clone() }, open.view.read(cx).aspect())
     });
     let revision = workspace.account_revision;
     let channel_revision = workspace.channel_revision;
@@ -485,10 +484,7 @@ pub(super) fn card(
                     let request = (active.is_none() && poster.is_none()
                         && workspace.attachments.video_previews.needs_preview(&source))
                         .then(|| previews.poster(source, format));
-                    video_surface(Some(aspect), cx)
-                        .w(inline_video_width(aspect))
-                        .max_w_full()
-                        .max_h(px(INLINE_VIDEO_MAX_HEIGHT))
+                    inline_video_surface(metadata, cx)
                         .when(active.is_none(), |surface| {
                             surface.when_some(poster, |surface, frame| {
                                 surface.child(video_frame(frame, crate::appearance::themes::media_radius(cx)))
@@ -636,22 +632,8 @@ impl Player {
         }
         self.status = status;
         if let Some(frame) = frame {
-            let aspect_changed = self.aspect() != video_aspect(Some(&frame), self.metadata_aspect);
             if let Some(previous) = self.frame.replace(frame) {
                 cx.drop_image(previous, Some(window));
-            }
-            if aspect_changed && !self.expanded {
-                let player_id = cx.entity_id();
-                let _ = self.workspace.update(cx, |workspace, cx| {
-                    if let Some(open) = workspace
-                        .media_player
-                        .as_ref()
-                        .filter(|open| open.view.entity_id() == player_id)
-                    {
-                        workspace.refresh_media_card(open.location);
-                        cx.notify();
-                    }
-                });
             }
         }
         if changed {
@@ -873,12 +855,13 @@ impl Player {
         );
         let label = self.status_label();
         if self.kind == Kind::Video {
-            return video_surface((!self.expanded).then(|| self.aspect()), cx)
-                .when(self.expanded, |surface| surface.size_full().bg(gpui::rgba(0x00000000)))
-                .when(!self.expanded, |surface| {
-                    surface.max_h(px(INLINE_VIDEO_MAX_HEIGHT))
-                        .child(self.anchors.tracker(self.anchor_key.clone(), self.aspect()))
-                })
+            let surface = if self.expanded {
+                video_surface(None, cx).size_full().bg(gpui::rgba(0x00000000))
+            } else {
+                inline_video_surface(self.metadata_aspect, cx)
+                    .child(self.anchors.tracker(self.anchor_key.clone(), self.aspect()))
+            };
+            return surface
                 .when_some(self.picture().cloned(), |surface, frame| {
                     if let Some(flight) = flight {
                         surface.child(flight.layer(video_frame(frame, crate::appearance::themes::media_radius(cx))))
@@ -983,9 +966,6 @@ impl Render for Player {
         if !self.expanded {
             return layer
                 .w_full()
-                .when(self.kind == Kind::Video, |layer| {
-                    layer.max_w(inline_video_width(self.aspect()))
-                })
                 .child(self.panel(None, 1., cx))
                 .into_any_element();
         }

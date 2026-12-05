@@ -1109,9 +1109,9 @@ impl Workspace {
         let slots = self.icon_slots.clone();
         let media_cache = self.attachments.downloads.clone();
         self.runtime.spawn(async move {
-            let (image, _) = cell
+            let decoded = cell
                 .get_or_init(|| async {
-                    let image = async {
+                    let decoded = async {
                         let _slot = slots.acquire().await.ok()?;
                         let bytes = if std::ptr::fn_addr_eq(
                             decode,
@@ -1131,15 +1131,14 @@ impl Workspace {
                             }
                         }
                         .ok()?;
-                        tokio::task::spawn_blocking(move || people::decode_shared(bytes, decode))
-                            .await
-                            .ok()?
+                        tokio::task::spawn_blocking(move || people::decode_cached(bytes, decode))
+                            .await.ok()
                     }
                     .await;
-                    (image, std::time::Instant::now())
+                    decoded.unwrap_or_else(|| people::DecodedImage::new(None, None))
                 })
                 .await;
-            image.clone()
+            decoded.image.clone()
         })
     }
 

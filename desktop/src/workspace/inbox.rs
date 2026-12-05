@@ -779,7 +779,7 @@ impl Workspace {
                             .when(!collapsed, |body| {
                                 body.children(
                                     items.into_iter().map(|item| {
-                                        self.inbox_message(item, previews.row(item.hit.message.id), cx)
+                                        self.inbox_message(item, previews.row(), cx)
                                     }),
                                 )
                             })

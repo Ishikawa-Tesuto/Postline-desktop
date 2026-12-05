@@ -890,48 +890,34 @@ impl RenderOnce for EmbedImage {
         let hidden = tracking.as_ref().is_some_and(|(_, hidden)| *hidden);
         let tracker = tracking.map(|(tracker, _)| tracker);
         let animation_id = format!("embed-animation-{}-{}", self.source, self.blurred);
-        let element = if let Some((width, height)) = self.frame {
-            let contents = match loaded {
-                Some(image) => gpui::img(image)
-                    .size_full()
-                    .object_fit(gpui::ObjectFit::Contain)
-                    .rounded(crate::appearance::themes::media_radius(cx))
-                    .opacity(if hidden { 0. } else { 1. })
-                    .id(SharedString::from(animation_id))
-                    .into_any_element(),
-                None => div().size_full().into_any_element(),
-            };
-            div()
-                .relative()
-                .w(px(width))
-                .h(px(height))
-                .max_w_full()
-                .flex_shrink_0()
-                .overflow_hidden()
-                .child(contents)
-                .children(tracker.map(super::media_transition::Tracker::element))
-                .children(sample)
-                .into_any_element()
-        } else {
-            match loaded {
-                Some(image) => image::FittedImage {
-                    image,
-                    max_width: self.width,
-                    max_height: self.height,
-                    anchor: tracker,
-                    hidden,
+        let (width, height) = self.frame.unwrap_or((self.width, self.height));
+        let element = div()
+            .relative()
+            .w(px(width))
+            .max_w_full()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .map(|mut slot| {
+                slot.style().aspect_ratio = Some(width / height);
+                slot
+            })
+            .children(sample)
+            .when_some(loaded, |slot, image| {
+                if self.frame.is_some() {
+                    slot.child(gpui::img(image)
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Contain)
+                        .rounded(crate::appearance::themes::media_radius(cx))
+                        .opacity(if hidden { 0. } else { 1. })
+                        .id(SharedString::from(animation_id)))
+                        .children(tracker.map(super::media_transition::Tracker::element))
+                } else {
+                    slot.child(image::fitted(image, tracker, hidden, cx))
                 }
-                .into_any_element(),
-                None => div()
-                    .relative()
-                    .w(px(self.width))
-                    .max_w(gpui::relative(1.))
-                    .h(px(self.height))
-                    .flex_shrink_0()
-                    .children(sample)
-                    .into_any_element(),
-            }
-        };
+            })
+            .into_any_element();
         if let Some(source) = self.inspect {
             let open = source.clone();
             let open_view = self.view.clone();

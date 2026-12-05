@@ -104,6 +104,31 @@ impl Cache {
     }
 }
 
+pub(super) fn image_format(bytes: &[u8]) -> anyhow::Result<gpui::ImageFormat> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    Ok(match reader.format() {
+        Some(image::ImageFormat::Png) => gpui::ImageFormat::Png,
+        Some(image::ImageFormat::Jpeg) => gpui::ImageFormat::Jpeg,
+        Some(image::ImageFormat::WebP) => gpui::ImageFormat::Webp,
+        Some(image::ImageFormat::Gif) => gpui::ImageFormat::Gif,
+        _ => anyhow::bail!(crate::locale::tr("viewer.unsupported_image")),
+    })
+}
+
+pub(super) fn image_metadata(bytes: &[u8]) -> anyhow::Result<(gpui::ImageFormat, u32, u32)> {
+    let format = image_format(bytes)?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    let (width, height) = reader.into_dimensions()?;
+    anyhow::ensure!(width > 0 && height > 0 && width <= 8192 && height <= 8192,
+        crate::locale::tr("viewer.unsupported_image"));
+    Ok((format, width, height))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

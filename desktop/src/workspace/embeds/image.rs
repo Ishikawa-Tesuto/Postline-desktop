@@ -1,96 +1,54 @@
-//! Intrinsic image measurement keeps content-sized cards responsive in both axes.
-use gpui::{
-    px, size, App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, ObjectFit, Pixels, RenderImage, Style, Window,
-};
+//! Paint inside the embed's reserved slot and preserve the original aspect.
+use gpui::{canvas, App, Bounds, Canvas, Corners, DevicePixels, ObjectFit, Pixels, Size, Styled};
 use std::sync::Arc;
 
-pub(super) struct FittedImage {
-    pub(super) image: Arc<RenderImage>,
-    pub(super) max_width: f32,
-    pub(super) max_height: f32,
-    pub(super) anchor: Option<super::super::media_transition::Tracker>,
-    pub(super) hidden: bool,
+use super::super::media_transition::{positive, Tracker};
+
+fn fitted_bounds(slot: Bounds<Pixels>, image: Size<DevicePixels>) -> Bounds<Pixels> {
+    let fitted = ObjectFit::ScaleDown.get_bounds(slot, image);
+    Bounds::new(slot.origin, fitted.size)
 }
-impl IntoElement for FittedImage {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
+
+pub(super) fn fitted(
+    image: Arc<gpui::RenderImage>,
+    anchor: Option<Tracker>,
+    hidden: bool,
+    cx: &App,
+) -> Canvas<()> {
+    let image_size = image.size(0);
+    let radius = crate::appearance::themes::media_radius(cx);
+    canvas(
+        move |bounds, window, _| {
+            if let Some(anchor) = anchor {
+                if positive(bounds) {
+                    anchor.record(fitted_bounds(bounds, image_size), window);
+                }
+            }
+        },
+        move |bounds, _, window, _| {
+            if !hidden && positive(bounds) {
+                let bounds = fitted_bounds(bounds, image_size);
+                let corners = Corners::all(radius).clamp_radii_for_quad_size(bounds.size);
+                let _ = window.paint_image(bounds, corners, image, 0, false);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
-impl Element for FittedImage {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        _cx: &mut App,
-    ) -> (LayoutId, ()) {
-        let source = self.image.size(0);
-        let source_width = u32::from(source.width) as f32;
-        let source_height = u32::from(source.height) as f32;
-        let max_width = self.max_width;
-        let max_height = self.max_height;
-        let mut style = Style::default();
-        style.flex_shrink = 0.;
-        style.align_self = Some(gpui::AlignSelf::FlexStart);
-        let layout = window.request_measured_layout(style, move |known, available, _, _| {
-            let available_width = known
-                .width
-                .or_else(|| match available.width {
-                    AvailableSpace::Definite(width) => Some(width),
-                    _ => None,
-                })
-                .map(f32::from)
-                .unwrap_or(max_width);
-            let scale = (available_width.max(0.).min(max_width) / source_width)
-                .min(max_height / source_height)
-                .min(1.);
-            size(px(source_width * scale), px(source_height * scale))
-        });
-        (layout, ())
-    }
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        _: &mut App,
-    ) {
-        if let Some(anchor) = &self.anchor {
-            anchor.record(bounds, window);
-        }
-    }
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if self.hidden || bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
-            return;
-        }
-        let image_bounds = ObjectFit::Contain.get_bounds(bounds, self.image.size(0));
-        let _ = window.paint_image(
-            image_bounds,
-            gpui::Corners::all(crate::appearance::themes::media_radius(cx)).clamp_radii_for_quad_size(image_bounds.size),
-            self.image.clone(),
-            0,
-            false,
-        );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, px, size};
+
+    #[test]
+    fn embedded_pixels_keep_their_aspect_and_top_left_alignment() {
+        let slot = Bounds::new(point(px(10.), px(20.)), size(px(440.), px(320.)));
+        let portrait = fitted_bounds(slot, size(DevicePixels(900), DevicePixels(1600)));
+        assert_eq!(portrait.origin, slot.origin);
+        assert_eq!(portrait.size, size(px(180.), px(320.)));
+        let small = fitted_bounds(slot, size(DevicePixels(40), DevicePixels(20)));
+        assert_eq!(small.size, size(px(40.), px(20.)));
     }
 }
