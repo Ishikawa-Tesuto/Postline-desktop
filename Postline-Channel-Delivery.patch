@@ -1,0 +1,309 @@
+diff --git a/desktop/src/background.rs b/desktop/src/background.rs
+index a7c92e3..806c863 100644
+--- a/desktop/src/background.rs
++++ b/desktop/src/background.rs
+@@ -26,6 +26,7 @@ const MAX_PRESENCE_ENTRIES: usize = 2048;
+ const MAX_READ_RECEIPTS: usize = 2048;
+ const MAX_NOTIFICATION_IDS: usize = 1024;
+ const MAX_CHANNEL_MESSAGES: usize = 200;
++const CHANNEL_VIEW_QUEUE_CAPACITY: usize = 256;
+ // Only recently visited channels need their own live sockets. All others
+ // remain authoritative on the server and will refresh on next selection.
+ const MAX_LIVE_CHANNELS: usize = 4;
+@@ -114,38 +115,70 @@ pub(crate) enum ChannelView {
+     VoiceChat,
+ }
+ 
++struct ChannelSubscriber {
++    events: mpsc::Sender<GatewayEvent>,
++    terminal: mpsc::OwnedPermit<GatewayEvent>,
++}
++
++impl ChannelSubscriber {
++    fn new(capacity: usize) -> (Self, mpsc::Receiver<GatewayEvent>) {
++        // Server membership can be revoked while the worker is waiting for
++        // the UI to catch up. Keep room for one final event in the same FIFO.
++        let (events, receiver) = mpsc::channel(capacity + 1);
++        let terminal = events.clone().try_reserve_owned().expect("new channel has capacity");
++        (Self { events, terminal }, receiver)
++    }
++}
++
+ /// The main chat and voice popout can display the same account stream.
+ struct ChannelStream {
+     session_id: String,
+     server_id: Option<String>,
+     generation: u64,
+     worker: AbortHandle,
+-    ui_updates: [Option<mpsc::Sender<GatewayEvent>>; 2],
++    ui_updates: [Option<ChannelSubscriber>; 2],
+     cache: ChannelCache,
+ }
+ 
+ impl ChannelStream {
+-    fn publish(&mut self, event: GatewayEvent) {
++    /// Record the event and enqueue it where there is room. The worker awaits
++    /// any remaining deliveries after releasing the account-state lock.
++    fn publish(&mut self, event: GatewayEvent) -> impl Future<Output = ()> + use<> {
++        self.cache.record(&event);
++        let pending = self.ui_updates.each_ref().map(|subscriber| {
++            let sender = &subscriber.as_ref()?.events;
++            match sender.try_send(event.clone()) {
++                Err(mpsc::error::TrySendError::Full(event)) => Some((sender.clone(), event)),
++                _ => None,
++            }
++        });
++        async move {
++            for (sender, event) in pending.into_iter().flatten() {
++                let _ = sender.send(event).await;
++            }
++        }
++    }
++
++    fn finish(&mut self, event: GatewayEvent) {
+         self.cache.record(&event);
+-        for ui in self.ui_updates.iter().flatten() {
+-            // The account cache owns this event even if a window stops reading.
+-            let _ = ui.try_send(event.clone());
++        for subscriber in self.ui_updates.iter_mut().filter_map(Option::take) {
++            subscriber.terminal.send(event.clone());
+         }
+     }
+ 
+     /// Called with State locked: install the subscriber at the exact point
+     /// represented by the returned snapshot, before another event can arrive.
+-    fn attach_view(&mut self, surface: ChannelView, tx: mpsc::Sender<GatewayEvent>) -> Option<History> {
++    fn attach_view(&mut self, surface: ChannelView, subscriber: ChannelSubscriber) -> Option<History> {
+         let snapshot = self.cache.ready_snapshot();
+         if snapshot.is_none() {
+-            self.cache.replay_to(&tx);
++            self.cache.replay_to(&subscriber.events);
+         }
+-        self.ui_updates[surface as usize] = Some(tx);
++        self.ui_updates[surface as usize] = Some(subscriber);
+         snapshot
+     }
+ 
+     fn has_view(&self) -> bool {
+-        self.ui_updates.iter().flatten().any(|ui| !ui.is_closed())
++        self.ui_updates.iter().flatten().any(|ui| !ui.events.is_closed())
+     }
+ }
+ 
+@@ -302,7 +335,7 @@ impl State {
+             .collect();
+         for id in ids {
+             if let Some(channel) = self.channels.get_mut(&id) {
+-                channel.publish(GatewayEvent::ChannelUnavailable);
++                channel.finish(GatewayEvent::ChannelUnavailable);
+             }
+             self.forget_channel(&id);
+         }
+@@ -541,14 +574,14 @@ impl BackgroundGateway {
+         server_id: Option<String>,
+         surface: ChannelView,
+     ) -> (Option<History>, mpsc::Receiver<GatewayEvent>) {
+-        let (tx, rx) = mpsc::channel(256);
++        let (subscriber, receiver) = ChannelSubscriber::new(CHANNEL_VIEW_QUEUE_CAPACITY);
+         let current = self.current_state();
+         let mut state = current.lock().unwrap();
+         // Never allow an obsolete window to spawn a stream in another account.
+         if !state.session.as_ref().is_some_and(|active| {
+             active.details.id == session.details.id && active.user.id == session.user.id
+         }) {
+-            return (None, rx);
++            return (None, receiver);
+         }
+         if state.channels.get(&channel_id).is_some_and(|channel| {
+             channel.session_id == session.details.id && !channel.worker.is_finished()
+@@ -558,8 +591,8 @@ impl BackgroundGateway {
+             // Extract the ready snapshot and install the receiver atomically.
+             // All later deltas follow it in the queue; do not enqueue the same
+             // snapshot again or let a deferred replay replace fresh UI state.
+-            let snapshot = channel.attach_view(surface, tx);
+-            return (snapshot, rx);
++            let snapshot = channel.attach_view(surface, subscriber);
++            return (snapshot, receiver);
+         }
+         state.forget_channel(&channel_id);
+         while state.channels.len() >= MAX_LIVE_CHANNELS {
+@@ -582,34 +615,36 @@ impl BackgroundGateway {
+                 report
+             });
+             let stream = watch_channel_measured(api, session, stream_id.clone(), network_tx, timing);
+-            tokio::pin!(stream);
+-            let publish = |event| {
+-                let Some(arc) = weak_state.upgrade() else { return false; };
+-                let mut state = arc.lock().unwrap();
+-                let Some(channel) = state.channels.get_mut(&stream_id) else { return false; };
+-                if channel.generation != generation { return false; }
+-                channel.publish(event);
++            let publish = |event: GatewayEvent| async {
++                let delivery = {
++                    let Some(arc) = weak_state.upgrade() else { return false; };
++                    let mut state = arc.lock().unwrap();
++                    let Some(channel) = state.channels.get_mut(&stream_id) else { return false; };
++                    if channel.generation != generation { return false; }
++                    if matches!(event, GatewayEvent::ChannelUnavailable | GatewayEvent::SessionEnded | GatewayEvent::Stopped(_)) {
++                        channel.finish(event);
++                        return true;
++                    }
++                    channel.publish(event)
++                };
++                delivery.await;
+                 true
+             };
+-            loop {
+-                tokio::select! {
+-                    // A terminal event may already be buffered when the
+-                    // watcher finishes. Drain it before ending this worker.
+-                    _ = &mut stream => {
+-                        while let Ok(event) = network_rx.try_recv() {
+-                            if !publish(event) { break; }
+-                        }
+-                        break;
+-                    }
+-                    event = network_rx.recv() => {
+-                        let Some(event) = event else { break; };
+-                        if !publish(event) { break; }
+-                    }
++            let forward = async {
++                while let Some(event) = network_rx.recv().await {
++                    if !publish(event).await { break; }
+                 }
++            };
++            tokio::pin!(forward);
++            tokio::select! {
++                _ = &mut forward => {}
++                // Once the watcher drops its sender, drain any buffered events,
++                // including its terminal status, before ending the worker.
++                _ = stream => forward.await,
+             }
+         });
+         let mut ui_updates = [None, None];
+-        ui_updates[surface as usize] = Some(tx);
++        ui_updates[surface as usize] = Some(subscriber);
+         state.channels.insert(channel_id.clone(), ChannelStream {
+             session_id,
+             server_id,
+@@ -619,7 +654,7 @@ impl BackgroundGateway {
+             cache: ChannelCache::default(),
+         });
+         state.touch_channel(&channel_id);
+-        (None, rx)
++        (None, receiver)
+     }
+ 
+     /// UI navigation detaches only the receiver; the socket continues in the
+@@ -1048,8 +1083,8 @@ mod tests {
+     #[test]
+     fn voice_popout_shares_live_history_with_main_and_replays_edits_on_reopen() {
+         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+-        let (main_tx, mut main_rx) = mpsc::channel(8);
+-        let (voice_tx, mut voice_rx) = mpsc::channel(8);
++        let (main_tx, mut main_rx) = ChannelSubscriber::new(8);
++        let (voice_tx, mut voice_rx) = ChannelSubscriber::new(8);
+         let mut stream = ChannelStream {
+             session_id: "session".into(),
+             server_id: Some("server".into()),
+@@ -1058,12 +1093,14 @@ mod tests {
+             ui_updates: [Some(main_tx), Some(voice_tx)],
+             cache: ChannelCache::default(),
+         };
+-        stream.publish(GatewayEvent::Snapshot(History { items: vec![message(1, "before")], has_more: false }));
++        runtime.block_on(stream.publish(GatewayEvent::Snapshot(History {
++            items: vec![message(1, "before")], has_more: false,
++        })));
+         assert!(matches!(main_rx.try_recv(), Ok(GatewayEvent::Snapshot(_))));
+         assert!(matches!(voice_rx.try_recv(), Ok(GatewayEvent::Snapshot(_))));
+ 
+         stream.ui_updates[ChannelView::VoiceChat as usize] = None;
+-        stream.publish(GatewayEvent::Delta(Delta::Update(message(1, "edited while closed"))));
++        runtime.block_on(stream.publish(GatewayEvent::Delta(Delta::Update(message(1, "edited while closed")))));
+         assert!(matches!(main_rx.try_recv(), Ok(GatewayEvent::Delta(Delta::Update(_)))));
+         assert!(voice_rx.try_recv().is_err());
+ 
+@@ -1074,7 +1111,7 @@ mod tests {
+         };
+         assert_eq!(history.items[0].content, "edited while closed");
+ 
+-        stream.publish(GatewayEvent::ChannelUnavailable);
++        stream.finish(GatewayEvent::ChannelUnavailable);
+         stream.cache.replay_to(&reopened_tx);
+         assert!(matches!(reopened_rx.try_recv(), Ok(GatewayEvent::ChannelUnavailable)));
+         assert!(reopened_rx.try_recv().is_err());
+@@ -1116,23 +1153,52 @@ mod tests {
+             worker: runtime.spawn(std::future::pending::<()>()).abort_handle(),
+             ui_updates: [None, None], cache: ChannelCache::default(),
+         };
+-        stream.publish(GatewayEvent::Snapshot(History { items: vec![message(1, "before")], has_more: false }));
+-        let (tx, mut rx) = mpsc::channel(8);
++        runtime.block_on(stream.publish(GatewayEvent::Snapshot(History {
++            items: vec![message(1, "before")], has_more: false,
++        })));
++        let (tx, mut rx) = ChannelSubscriber::new(8);
+         let snapshot = stream.attach_view(ChannelView::Main, tx).unwrap();
+         assert_eq!(snapshot.items[0].content, "before");
+         assert!(rx.try_recv().is_err(), "snapshot must not be replayed twice");
+-        stream.publish(GatewayEvent::Delta(Delta::Update(message(1, "after"))));
++        runtime.block_on(stream.publish(GatewayEvent::Delta(Delta::Update(message(1, "after")))));
+         let GatewayEvent::Delta(Delta::Update(updated)) = rx.try_recv().unwrap() else {
+             panic!("the next queued event must be the live update");
+         };
+         assert_eq!(updated.content, "after");
+-        stream.publish(GatewayEvent::ChannelUnavailable);
++        stream.finish(GatewayEvent::ChannelUnavailable);
+         assert!(matches!(rx.try_recv(), Ok(GatewayEvent::ChannelUnavailable)));
+-        let (tx, mut rx) = mpsc::channel(8);
++        let (tx, mut rx) = ChannelSubscriber::new(8);
+         assert!(stream.attach_view(ChannelView::VoiceChat, tx).is_none());
+         assert!(matches!(rx.try_recv(), Ok(GatewayEvent::ChannelUnavailable)));
+     }
+ 
++    #[test]
++    fn a_full_view_queue_delivers_the_edit_when_the_view_catches_up() {
++        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
++        let (main, mut main_rx) = ChannelSubscriber::new(1);
++        let (voice, mut voice_rx) = ChannelSubscriber::new(1);
++        let mut stream = ChannelStream {
++            session_id: "session".into(), server_id: None, generation: 1,
++            worker: runtime.spawn(std::future::pending::<()>()).abort_handle(),
++            ui_updates: [Some(main), Some(voice)], cache: ChannelCache::default(),
++        };
++        runtime.block_on(stream.publish(GatewayEvent::Snapshot(History {
++            items: vec![message(1, "before")], has_more: false,
++        })));
++        assert!(matches!(voice_rx.try_recv(), Ok(GatewayEvent::Snapshot(_))));
++
++        let delivery = stream.publish(GatewayEvent::Delta(Delta::Update(message(1, "after"))));
++        tokio::pin!(delivery);
++        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
++        assert!(delivery.as_mut().poll(&mut context).is_pending());
++        assert!(matches!(voice_rx.try_recv(), Ok(GatewayEvent::Delta(Delta::Update(message))) if message.content == "after"));
++
++        assert!(matches!(main_rx.try_recv(), Ok(GatewayEvent::Snapshot(_))));
++        runtime.block_on(delivery);
++        assert!(matches!(main_rx.try_recv(), Ok(GatewayEvent::Delta(Delta::Update(message))) if message.content == "after"));
++        assert!(matches!(main_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
++    }
++
+     #[test]
+     fn windowless_channel_cache_is_bounded() {
+         let mut state = ChannelCache::default();
+@@ -1180,7 +1246,16 @@ mod tests {
+             });
+             state.touch_channel(id);
+         }
++        let (subscriber, mut receiver) = ChannelSubscriber::new(1);
++        let channel = state.channels.get_mut("alpha").unwrap();
++        channel.attach_view(ChannelView::Main, subscriber);
++        runtime.block_on(channel.publish(GatewayEvent::Snapshot(History {
++            items: vec![message(1, "before")], has_more: false,
++        })));
+         state.forget_server_channels("server-a");
++        assert!(matches!(receiver.try_recv(), Ok(GatewayEvent::Snapshot(_))));
++        assert!(matches!(receiver.try_recv(), Ok(GatewayEvent::ChannelUnavailable)));
++        assert!(matches!(receiver.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)));
+         assert!(!state.channels.contains_key("alpha"));
+         assert!(state.channels.contains_key("beta"));
+         assert!(state.channels.contains_key("dm"));
