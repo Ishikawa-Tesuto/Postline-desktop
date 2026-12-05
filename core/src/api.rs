@@ -607,6 +607,26 @@ pub struct ChannelOverwrite {
 #[derive(Clone, Deserialize)]
 pub struct History {
     pub items: Vec<Message>,
+    /// Whether a lookahead row confirmed more messages in the requested
+    /// direction. For snapshots this describes the older boundary.
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+impl History {
+    fn with_lookahead(mut self, newer: bool) -> Self {
+        self.items.sort_by_key(|message| message.id);
+        self.has_more = self.items.len() > PAGE_SIZE;
+        if self.has_more {
+            if newer {
+                self.items.truncate(PAGE_SIZE);
+            } else {
+                let extra = self.items.len() - PAGE_SIZE;
+                drop(self.items.drain(..extra));
+            }
+        }
+        self
+    }
 }
 
 #[derive(Clone, Default)]
@@ -2141,17 +2161,18 @@ impl Api {
         let mut request = self
             .get(session, &["channels", channel_id, "messages"])
             .await?
-            .query(&[("limit", PAGE_SIZE)]);
+            .query(&[("limit", PAGE_SIZE + 1)]);
         if let Some(before) = before {
             request = request.query(&[("beforeId", before)]);
         }
-        response(request).await
+        Ok(response::<History>(request).await?.with_lookahead(false))
     }
 
     /// Fetch the immediately adjacent newer page, in ascending message order.
     pub async fn history_after(&self, session: &Session, channel_id: &str, after: u64) -> Result<History> {
-        response(self.get(session, &["channels", channel_id, "messages"]).await?
-            .query(&[("limit", PAGE_SIZE.to_string()), ("afterId", after.to_string())])).await
+        Ok(response::<History>(self.get(session, &["channels", channel_id, "messages"]).await?
+            .query(&[("limit", (PAGE_SIZE + 1).to_string()), ("afterId", after.to_string())]))
+            .await?.with_lookahead(true))
     }
 
     /// Returns the acknowledged message (and its client nonce), including when
@@ -2253,15 +2274,15 @@ impl Api {
         channel_id: &str,
         message_id: u64,
     ) -> Result<History> {
-        response(
+        Ok(response::<History>(
             self.get(session, &["channels", channel_id, "messages"])
                 .await?
                 .query(&[
-                    ("limit", PAGE_SIZE.to_string()),
+                    ("limit", (PAGE_SIZE + 1).to_string()),
                     ("beforeId", message_id.saturating_add(1).to_string()),
                 ]),
         )
-        .await
+        .await?.with_lookahead(false))
     }
 
     pub async fn edit_message(&self, session: &Session, id: u64, content: &str) -> Result<()> {
@@ -2821,5 +2842,44 @@ mod server_rules_04b_contract_tests {
         })).unwrap();
         assert_eq!(rev.revision, 3);
         assert_eq!(rev.published_by.as_deref(), Some("owner"));
+    }
+}
+
+#[cfg(test)]
+mod history_lookahead_tests {
+    use super::*;
+
+    fn page(count: usize) -> History {
+        History {
+            items: (1..=count).map(|id| serde_json::from_value(json!({
+                "id": id.to_string(), "channelId": "chat", "authorId": "user",
+                "content": "message", "kind": "text"
+            })).unwrap()).collect(),
+            has_more: false,
+        }
+    }
+
+    #[test]
+    fn an_exactly_full_last_page_has_no_gap() {
+        for count in [0, PAGE_SIZE - 1, PAGE_SIZE] {
+            for newer in [false, true] {
+                let page = page(count).with_lookahead(newer);
+                assert_eq!(page.items.len(), count);
+                assert!(!page.has_more);
+            }
+        }
+    }
+
+    #[test]
+    fn older_and_newer_lookahead_keep_the_adjacent_fifty_messages() {
+        let older = page(PAGE_SIZE + 1).with_lookahead(false);
+        let newer = page(PAGE_SIZE + 1).with_lookahead(true);
+        assert!(older.has_more && newer.has_more);
+        assert_eq!(older.items.len(), PAGE_SIZE);
+        assert_eq!(newer.items.len(), PAGE_SIZE);
+        assert_eq!(older.items.first().unwrap().id, 2);
+        assert_eq!(older.items.last().unwrap().id, (PAGE_SIZE + 1) as u64);
+        assert_eq!(newer.items.first().unwrap().id, 1);
+        assert_eq!(newer.items.last().unwrap().id, PAGE_SIZE as u64);
     }
 }

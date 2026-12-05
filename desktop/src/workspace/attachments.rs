@@ -805,7 +805,7 @@ fn reveal_media_spoiler(
         view.attachments.revealed.insert(key);
         for (index, m) in view.history.timeline.items().iter().enumerate() {
             if Some(m.id) == message {
-                view.history.list.splice(index..index + 1, 1);
+                view.history.refresh_row(index);
                 break;
             }
         }

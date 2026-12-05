@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 
 use gpui::{
-    div, prelude::*, px, Context, FocusHandle, Focusable, ListOffset,
+    div, prelude::*, px, Context, FocusHandle, Focusable,
     MouseButton, MouseDownEvent, MouseMoveEvent, Window,
 };
 use gpui_component::{input::{InputEvent, InputState}, Theme};
@@ -106,7 +106,7 @@ impl VoiceChat {
 
     fn remember_scroll(&mut self) {
         let Some(id) = &self.channel_id else { return; };
-        let offset = self.history.list.logical_scroll_top();
+        let offset = self.history.bookmark_offset();
         let bookmark = match self.history.timeline.items().get(offset.item_ix) {
             Some(message) => HistoryScrollBookmark::Message {
                 id: message.id,
@@ -126,10 +126,8 @@ impl VoiceChat {
                 let Some(index) = bookmark_message_index(messages.len(), id, |index| messages[index].id)
                 else { return false; };
                 self.history.at_bottom = false;
-                self.history.list.scroll_to(ListOffset {
-                    item_ix: index,
-                    offset_in_item: if messages[index].id == id { offset_in_item } else { px(0.0) },
-                });
+                self.history.scroll_to_message(index,
+                    if messages[index].id == id { offset_in_item } else { px(0.0) });
                 true
             }
             Some(HistoryScrollBookmark::Bottom) | None => false,
@@ -498,7 +496,8 @@ impl Workspace {
                 .child(render::icon_button("close-floating-voice-chat", tr("common.close"), server_icons::CLOSE)
                     .on_click(cx.listener(|view, _, _, cx| view.close_floating_voice_chat(cx)))))
             .child(div().id("floating-voice-history").relative().flex_1().min_h(px(0.0)).flex().flex_col()
-                .when(self.voice_chat.live && self.voice_chat.history.timeline.items().is_empty(), |list| list.child(div().p_4().text_sm()
+                .when(self.voice_chat.live && self.voice_chat.history.timeline.items().is_empty()
+                    && !self.voice_chat.history.has_older() && !self.voice_chat.history.browsing_history(), |list| list.child(div().p_4().text_sm()
                     .text_color(colors.muted_foreground).child(tr("messages.no_messages_yet"))))
                 .child(self.history_list(HistoryView::VoiceChat, cx))
                 .when(self.voice_chat.history.browsing_history(), |area| {

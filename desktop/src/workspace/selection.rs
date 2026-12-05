@@ -292,7 +292,7 @@ mod tests {
         let mut main = ChatHistory::new(px(240.0));
         let mut voice = ChatHistory::new(px(240.0));
         for history in [&mut main, &mut voice] {
-            history.reset(History { items: vec![message(1, "один"), message(2, "два"), message(3, "три")] });
+            history.reset(History { items: vec![message(1, "один"), message(2, "два"), message(3, "три")], has_more: false });
             history.selection = Some(Selection {
                 anchor: Endpoint { id: 1, byte: 0 },
                 head: Endpoint { id: 3, byte: "три".len() },

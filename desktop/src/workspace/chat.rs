@@ -20,7 +20,7 @@ use gpui_component::{
 use postline_core::{Channel, Message};
 
 use super::{
-    history::HistoryView,
+    history::{HistoryRow, HistoryView, GAP_ROW_HEIGHTS},
     media_player::Surface,
     modals::ModalContent,
     profiles::ProfileTarget,
@@ -285,7 +285,7 @@ impl Workspace {
         area.on_drop(cx.listener(move |view, paths: &gpui::ExternalPaths, _, cx| {
             view.drop_attachment_paths(Surface::History, drop_channel.clone(), paths, cx);
         }))
-            .when(self.live && self.history.timeline.items().is_empty(), |area| {
+            .when(self.live && self.history.timeline.items().is_empty() && !self.history.has_older() && !self.history.browsing_history(), |area| {
                 area.child(
                     div()
                         .p_4()
@@ -483,9 +483,10 @@ impl Workspace {
 
     pub(super) fn history_list(&self, history_view: HistoryView, cx: &mut Context<Self>) -> impl IntoElement {
         let history = self.history(history_view);
-        let loading_older = history.loading_older();
-        let loading_newer = history.loading_newer();
-        let newer_failed = history.newer_failed();
+        let live = match history_view {
+            HistoryView::Main => self.live,
+            HistoryView::VoiceChat => self.voice_chat.live,
+        };
         let surface = match history_view {
             HistoryView::Main => Surface::History,
             HistoryView::VoiceChat => Surface::VoiceChat,
@@ -495,6 +496,8 @@ impl Workspace {
         let unread = self.unread_divider(history_view);
         let visible = Rc::new(Cell::new(None));
         let row_sample = visible.clone();
+        let edges = Rc::new(Cell::new((false, false)));
+        let edge_sample = edges.clone();
         let view = cx.weak_entity();
         let row_view = view.clone();
         let state = history.list.clone();
@@ -503,9 +506,19 @@ impl Workspace {
         let timeline = list(state, move |index, _, cx| {
             row_view.upgrade().and_then(|handle| {
                 let workspace = handle.read(cx);
-                let message = workspace.history(history_view).timeline.items().get(index)?;
-                let id = message.id;
-                Some(message_row(&handle, message, index, surface, unread == Some(id), row_sample.clone(), cx))
+                let history = workspace.history(history_view);
+                match history.row(index)? {
+                    HistoryRow::Message(message_index) => {
+                        let message = history.timeline.items().get(message_index)?;
+                        Some(message_row(&handle, message, message_index, surface, unread == Some(message.id), row_sample.clone(), cx))
+                    }
+                    edge => {
+                        let older = edge == HistoryRow::OlderGap;
+                        let failed = if older { history.older_failed() } else { history.newer_failed() };
+                        Some(history_skeleton(older, failed, live, history_view, account, revision,
+                            row_view.clone(), edge_sample.clone(), cx).into_any_element())
+                    }
+                }
             }).unwrap_or_else(|| div().into_any_element())
         }).flex_1().w_full();
 
@@ -555,6 +568,7 @@ impl Workspace {
             .child(scrollbar)
             .child(canvas(|_, _, _| {}, move |_, _, window, cx| {
                 let visible = visible.take();
+                let (older_visible, newer_visible) = edges.replace((false, false));
                 let Some(handle) = view.upgrade() else { return; };
                 let workspace = handle.read(cx);
                 let history = workspace.history(history_view);
@@ -564,7 +578,12 @@ impl Workspace {
                 let at_bottom = bottom_state.logical_scroll_top().item_ix >= bottom_state.item_count();
                 let read = visible.filter(|id| workspace.reads_visible_history(history_view, window)
                     && workspace.should_record_visible_read(history_view, *id));
-                let auto = workspace.reads_visible_history(history_view, window) && history.can_auto_page();
+                let live = match history_view {
+                    HistoryView::Main => workspace.live,
+                    HistoryView::VoiceChat => workspace.voice_chat.live,
+                };
+                let auto = live && workspace.reads_visible_history(history_view, window)
+                    && history.can_auto_page(older_visible, newer_visible);
                 if read.is_none() && history.at_bottom == at_bottom && !auto {
                     return;
                 }
@@ -585,7 +604,7 @@ impl Workspace {
                             cx.notify();
                         }
                         if auto && workspace.reads_visible_history(history_view, window) {
-                            workspace.auto_page_history(history_view, cx);
+                            workspace.auto_page_history(history_view, older_visible, newer_visible, cx);
                         }
                         if let Some(id) = read {
                             if workspace.reads_visible_history(history_view, window)
@@ -598,13 +617,6 @@ impl Workspace {
                     });
                 });
             }).absolute().inset_0())
-            .when(loading_older, |area| area.child(history_skeleton(true, cx)))
-            .when(loading_newer, |area| area.child(history_skeleton(false, cx)))
-            .when(newer_failed && !loading_newer, |area| area.child(
-                div().absolute().bottom(px(48.)).left_4().right_4().flex().justify_center()
-                    .child(Button::new("retry-newer-history").label(tr("messages.retry_newer_history"))
-                        .on_click(cx.listener(move |workspace, _, _, cx| workspace.retry_newer_history(history_view, cx))))
-            ))
     }
 
     pub(super) fn older_history_button(
@@ -1362,21 +1374,70 @@ impl Workspace {
     }
 }
 
-// A bounded loading surface, not a fake page of messages. Keep it out of
-// ListState so cursor and message indices are unchanged while loading.
-fn history_skeleton(older: bool, cx: &App) -> gpui::Div {
+// One bounded, in-flow virtual row at each unknown edge. The six lightweight
+// message silhouettes share the normal message gutters and themed geometry.
+// No text, animation timer, media decoding or fake Message IDs are needed.
+fn history_skeleton(
+    older: bool,
+    failed: bool,
+    live: bool,
+    history_view: HistoryView,
+    account: u64,
+    revision: u64,
+    view: gpui::WeakEntity<Workspace>,
+    visible: Rc<Cell<(bool, bool)>>,
+    cx: &App,
+) -> gpui::Div {
     let theme = Theme::global(cx);
     let colors = theme.colors;
     let radius = theme.radius;
-    let panel = div().absolute().left_3().right_3().p_2().gap_2().flex().items_center()
-        .bg(colors.background).border_1().border_color(colors.border).rounded(radius)
-        .child(div().size(px(28.)).flex_shrink_0()
-            .rounded(super::people::portrait_radius(px(28.), cx)).bg(colors.muted_foreground.opacity(0.15)))
-        .child(div().flex().flex_col().gap_1().flex_1().min_w(px(0.))
-            .child(div().w(px(82.)).max_w_full().h(px(7.)).rounded(radius).bg(colors.muted_foreground.opacity(0.25)))
-            .child(div().w(px(190.)).max_w_full().h(px(7.)).rounded(radius).bg(colors.muted_foreground.opacity(0.12)))
-            .child(div().text_xs().text_color(colors.muted_foreground).child(tr("messages.loading_history_page"))));
-    if older { panel.top_2() } else { panel.bottom(px(48.)) }
+    let avatar_radius = super::people::portrait_radius(px(32.), cx);
+    let height = GAP_ROW_HEIGHTS.iter().sum::<f32>();
+    let bar = |width: f32, alpha: f32| div().w(px(width)).max_w_full().h(px(9.))
+        .flex_shrink_0().rounded(radius).bg(colors.muted_foreground.opacity(alpha));
+    let panel = div().relative().flex().flex_col().w_full().min_w(px(0.))
+        .h(px(height)).overflow_hidden();
+    if failed || !live {
+        // Keep the same extent so the retry UI does not jump while scrolling.
+        // An offline/failed edge is not presented as an active loading state.
+        return panel.items_center()
+            .when(older, |panel| panel.justify_end().pb_3())
+            .when(!older, |panel| panel.justify_start().pt_3())
+            .child(
+            Button::new(if older { "retry-older-gap" } else { "retry-newer-gap" })
+                .ghost().label(if older { tr("messages.load_history") } else { tr("messages.retry_newer_history") })
+                .disabled(!live)
+                .on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |workspace, cx| {
+                        if workspace.account_revision != account || workspace.history(history_view).viewport_revision != revision {
+                            return;
+                        }
+                        if older { workspace.load_older(history_view, cx); }
+                        else { workspace.retry_newer_history(history_view, cx); }
+                    });
+                })
+        );
+    }
+    let lines: [&[f32]; 6] = [
+        &[184., 125.], &[244., 190., 218., 155.], &[220., 146., 182.],
+        &[156., 235.], &[202., 264., 175., 130.], &[238., 171., 208.],
+    ];
+    panel.children(GAP_ROW_HEIGHTS.iter().enumerate().map(|(index, height)| {
+        div().flex().items_start().gap_2().w_full().h(px(*height)).flex_shrink_0()
+            .pl_4().pr(px(54.)).pt(px(10.))
+            .child(div().size(px(32.)).flex_shrink_0().rounded(avatar_radius)
+                .bg(colors.muted_foreground.opacity(0.14)))
+            .child(div().flex().flex_col().gap_1().flex_1().min_w(px(0.))
+                .child(bar([83., 112., 70., 95., 62., 105.][index], 0.26))
+                .children(lines[index].iter().map(|width| bar(*width, 0.12))))
+    })).child(canvas(|_, _, _| {}, move |bounds, _, window, _| {
+        // A bottom-aligned list reports a sentinel rather than the actual
+        // first visible item. Sample painted gap bounds, just like read rows.
+        if bounds.intersects(&window.content_mask().bounds) {
+            let (was_older, was_newer) = visible.get();
+            visible.set((was_older || older, was_newer || !older));
+        }
+    }).absolute().inset_0())
 }
 
 fn message_row(

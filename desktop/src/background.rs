@@ -153,6 +153,7 @@ impl ChannelStream {
 struct ChannelCache {
     timeline: Timeline,
     has_snapshot: bool,
+    has_more: bool,
     status: ChannelStatus,
 }
 
@@ -172,6 +173,7 @@ impl ChannelCache {
         match event {
             GatewayEvent::Snapshot(history) => {
                 self.timeline.replace(history.items.clone());
+                self.has_more = history.has_more;
                 self.has_snapshot = true;
                 self.status = ChannelStatus::Ready;
             }
@@ -185,6 +187,7 @@ impl ChannelCache {
             GatewayEvent::ChannelUnavailable | GatewayEvent::SessionEnded => {
                 self.timeline.replace(Vec::new());
                 self.has_snapshot = false;
+                self.has_more = false;
                 self.status = if matches!(event, GatewayEvent::ChannelUnavailable) {
                     ChannelStatus::Unavailable
                 } else {
@@ -197,6 +200,7 @@ impl ChannelCache {
             let keep_from = self.timeline.items().len() - MAX_CHANNEL_MESSAGES;
             let recent = self.timeline.items()[keep_from..].to_vec();
             self.timeline.replace(recent);
+            self.has_more = true;
         }
     }
 
@@ -204,7 +208,7 @@ impl ChannelCache {
     /// Called under the account-state lock, before registering the UI receiver.
     fn ready_snapshot(&self) -> Option<History> {
         if self.has_snapshot && matches!(&self.status, ChannelStatus::Ready) {
-            Some(History { items: self.timeline.items().to_vec() })
+            Some(History { items: self.timeline.items().to_vec(), has_more: self.has_more })
         } else {
             None
         }
@@ -214,6 +218,7 @@ impl ChannelCache {
         if self.has_snapshot {
             let _ = tx.try_send(GatewayEvent::Snapshot(History {
                 items: self.timeline.items().to_vec(),
+                has_more: self.has_more,
             }));
         }
         match &self.status {
@@ -1028,7 +1033,7 @@ mod tests {
     #[test]
     fn windowless_channel_cache_applies_deletes_and_edits() {
         let mut state = ChannelCache::default();
-        state.record(&GatewayEvent::Snapshot(History { items: vec![message(1, "old")] }));
+        state.record(&GatewayEvent::Snapshot(History { items: vec![message(1, "old")], has_more: false }));
         state.record(&GatewayEvent::Delta(Delta::Update(message(1, "edited"))));
         state.record(&GatewayEvent::Delta(Delta::Create(message(2, "new"))));
         assert_eq!(state.timeline.items()[0].content, "edited");
@@ -1053,7 +1058,7 @@ mod tests {
             ui_updates: [Some(main_tx), Some(voice_tx)],
             cache: ChannelCache::default(),
         };
-        stream.publish(GatewayEvent::Snapshot(History { items: vec![message(1, "before")] }));
+        stream.publish(GatewayEvent::Snapshot(History { items: vec![message(1, "before")], has_more: false }));
         assert!(matches!(main_rx.try_recv(), Ok(GatewayEvent::Snapshot(_))));
         assert!(matches!(voice_rx.try_recv(), Ok(GatewayEvent::Snapshot(_))));
 
@@ -1076,15 +1081,26 @@ mod tests {
     }
 
     #[test]
+    fn cached_snapshots_preserve_the_confirmed_older_boundary() {
+        let mut cache = ChannelCache::default();
+        cache.record(&GatewayEvent::Snapshot(History { items: vec![message(51, "recent")], has_more: true }));
+        assert!(cache.ready_snapshot().unwrap().has_more);
+        cache.record(&GatewayEvent::Delta(Delta::Create(message(52, "new"))));
+        assert!(cache.ready_snapshot().unwrap().has_more);
+        cache.record(&GatewayEvent::Snapshot(History { items: vec![message(1, "all")], has_more: false }));
+        assert!(!cache.ready_snapshot().unwrap().has_more);
+    }
+
+    #[test]
     fn immediate_snapshot_requires_a_ready_stream_and_contains_latest_deltas() {
         let mut cache = ChannelCache::default();
         assert!(cache.ready_snapshot().is_none());
-        cache.record(&GatewayEvent::Snapshot(History { items: vec![message(1, "old")] }));
+        cache.record(&GatewayEvent::Snapshot(History { items: vec![message(1, "old")], has_more: false }));
         cache.record(&GatewayEvent::Delta(Delta::Update(message(1, "new"))));
         assert_eq!(cache.ready_snapshot().unwrap().items[0].content, "new");
         cache.record(&GatewayEvent::Retrying("offline".into()));
         assert!(cache.ready_snapshot().is_none());
-        cache.record(&GatewayEvent::Snapshot(History { items: vec![] }));
+        cache.record(&GatewayEvent::Snapshot(History { items: vec![], has_more: false }));
         assert!(cache.ready_snapshot().unwrap().items.is_empty());
         cache.record(&GatewayEvent::ChannelUnavailable);
         assert!(cache.ready_snapshot().is_none());
@@ -1100,7 +1116,7 @@ mod tests {
             worker: runtime.spawn(std::future::pending::<()>()).abort_handle(),
             ui_updates: [None, None], cache: ChannelCache::default(),
         };
-        stream.publish(GatewayEvent::Snapshot(History { items: vec![message(1, "before")] }));
+        stream.publish(GatewayEvent::Snapshot(History { items: vec![message(1, "before")], has_more: false }));
         let (tx, mut rx) = mpsc::channel(8);
         let snapshot = stream.attach_view(ChannelView::Main, tx).unwrap();
         assert_eq!(snapshot.items[0].content, "before");
@@ -1120,12 +1136,13 @@ mod tests {
     #[test]
     fn windowless_channel_cache_is_bounded() {
         let mut state = ChannelCache::default();
-        state.record(&GatewayEvent::Snapshot(History { items: vec![] }));
+        state.record(&GatewayEvent::Snapshot(History { items: vec![], has_more: false }));
         for id in 0..(MAX_CHANNEL_MESSAGES + 23) {
             state.record(&GatewayEvent::Delta(Delta::Create(message(id as u64, "text"))));
         }
         assert_eq!(state.timeline.items().len(), MAX_CHANNEL_MESSAGES);
         assert_eq!(state.timeline.items().last().unwrap().id, (MAX_CHANNEL_MESSAGES + 22) as u64);
+        assert!(state.ready_snapshot().unwrap().has_more);
     }
 
     #[test]
@@ -1179,8 +1196,8 @@ mod tests {
         first.channel_id = "alpha".into();
         let mut second = message(2, "b-original");
         second.channel_id = "beta".into();
-        a.record(&GatewayEvent::Snapshot(History { items: vec![first.clone()] }));
-        b.record(&GatewayEvent::Snapshot(History { items: vec![second] }));
+        a.record(&GatewayEvent::Snapshot(History { items: vec![first.clone()], has_more: false }));
+        b.record(&GatewayEvent::Snapshot(History { items: vec![second], has_more: false }));
         first.content = "a-edited".into();
         a.record(&GatewayEvent::Delta(Delta::Update(first)));
         assert_eq!(a.timeline.items()[0].content, "a-edited");

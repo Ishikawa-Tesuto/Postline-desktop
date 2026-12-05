@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{px, Bounds, Context, ListOffset, Pixels, Window};
+use gpui::{px, Bounds, Context, Pixels, Window};
 use postline_core::Message;
 
 use super::{history::HistoryView, Workspace};
@@ -160,7 +160,7 @@ impl Workspace {
                 history.unread_divider = Some(id);
                 history.at_bottom = false;
                 history.refresh_row(index);
-                history.list.scroll_to(ListOffset { item_ix: index, offset_in_item: px(0.0) });
+                history.scroll_to_message(index, px(0.0));
                 cx.notify();
             }
             UnreadLocation::None => {}

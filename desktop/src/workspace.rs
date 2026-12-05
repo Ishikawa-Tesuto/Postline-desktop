@@ -695,7 +695,7 @@ impl Workspace {
                 self.remember_active_scroll();
             }
             let bookmark = self.positions.get(&channel_id).copied();
-            self.history.list.reset(self.history.timeline.items().len());
+            self.history.list.reset(self.history.list_len());
             if let Some(bookmark) = bookmark {
                 self.restore_history_scroll(bookmark);
             }
@@ -1568,7 +1568,7 @@ impl Workspace {
         if messages.is_empty() {
             return;
         }
-        let offset = self.history.list.logical_scroll_top();
+        let offset = self.history.bookmark_offset();
         let bookmark = if (self.history.at_bottom && !self.history.browsing_history())
             || offset.item_ix >= messages.len()
         {
@@ -1602,12 +1602,12 @@ impl Workspace {
         };
         if let Some(offset) = offset {
             self.history.at_bottom = false;
-            self.history.list.scroll_to(offset);
+            self.history.scroll_to_message(offset.item_ix, offset.offset_in_item);
         } else {
             // The original message may have left the bounded background cache.
             // The safest fallback is the latest page, not an unrelated top row.
             self.history.at_bottom = true;
-            self.history.list.scroll_to(ListOffset { item_ix: count, offset_in_item: px(0.) });
+            self.history.scroll_to_bottom();
         }
     }
 
