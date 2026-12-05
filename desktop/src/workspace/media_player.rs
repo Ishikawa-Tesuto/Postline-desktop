@@ -152,6 +152,7 @@ impl Workspace {
             open.view.update(cx, |player, cx| {
                 player.flight_anchor = player.anchors.get(&player.anchor_key, window);
                 player.expanded = true;
+                player.send(Command::VideoExpanded(true));
                 player.motion = Motion::themed(cx, crate::appearance::themes::MotionKind::Media, animated, 200, 160);
                 player.focus.focus(window);
                 cx.notify();
@@ -216,6 +217,7 @@ impl Workspace {
         let location = open.location;
         open.view.update(cx, |player, cx| {
             player.expanded = false;
+            player.send(Command::VideoExpanded(false));
             player.flight_anchor = None;
             player.focus.focus(window);
             cx.notify();
@@ -576,40 +578,37 @@ impl Player {
         runtime: tokio::runtime::Handle,
         cache: super::media_cache::Cache,
         format: Format,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let source = self.source.clone();
         let download =
             runtime.spawn(async move { cache.playable(&api, &session, &source).await });
         self.download = Some(download.abort_handle());
-        let executor = cx.background_executor().clone();
-        let interval = match self.kind {
-            Kind::Video => Duration::from_millis(24),
-            Kind::Audio => Duration::from_millis(100),
-        };
+        if format.kind == Kind::Video {
+            cx.observe_window_activation(window, |player, window, _| {
+                player.send(Command::VideoVisible(window.is_window_active()));
+            }).detach();
+        }
         self.task = Some(cx.spawn_in(window, async move |view, cx| {
             let result = download.await;
-            let started = view.update_in(cx, |player, _, cx| {
+            let started = view.update_in(cx, |player, window, cx| {
                 player.download = None;
                 match result {
-                    Ok(Ok(bytes)) => match Worker::start(format, bytes.as_ref().clone()) {
+                    Ok(Ok(bytes)) => match Worker::start(format, bytes, window.is_window_active(), player.expanded) {
                         Ok(worker) => player.worker = Some(worker),
                         Err(_) => player.status.phase = Phase::Failed,
                     },
                     _ => player.download_failed = true,
                 }
                 cx.notify();
-                player.worker.is_some()
+                player.worker.as_ref().map(Worker::updates)
             });
-            if !matches!(started, Ok(true)) {
-                return;
-            }
-            loop {
-                executor.timer(interval).await;
+            let Ok(Some(mut updated)) = started else { return; };
+            while updated.changed().await.is_ok() {
                 let active = view.update_in(cx, |player, window, cx| player.poll(window, cx));
                 if !matches!(active, Ok(true)) {
-                    return;
+                    break;
                 }
             }
         }));

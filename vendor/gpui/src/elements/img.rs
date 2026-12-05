@@ -14,6 +14,8 @@ use image::{
 };
 use smallvec::SmallVec;
 use std::{
+    cell::RefCell,
+    rc::Rc,
     fs,
     io::{self, Cursor},
     ops::{Deref, DerefMut},
@@ -246,6 +248,12 @@ impl DerefMut for Stateful<Img> {
     }
 }
 
+type AnimationTimer = Rc<RefCell<Option<(Instant, Task<()>)>>>;
+
+fn animation_delay(data: &RenderImage, index: usize) -> Duration {
+    Duration::from(data.delay(index)).max(Duration::from_millis(16))
+}
+
 /// The image state between frames
 struct ImgState {
     // Pin the RenderImage for stateful images whose paint commands may be
@@ -255,12 +263,14 @@ struct ImgState {
     frame_index: usize,
     last_frame_time: Option<Instant>,
     started_loading: Option<(Instant, Task<()>)>,
+    animation_timer: AnimationTimer,
 }
 
 /// The image layout state between frames
 pub struct ImgLayoutState {
     frame_index: usize,
     replacement: Option<AnyElement>,
+    animation: Option<(Instant, AnimationTimer)>,
 }
 
 impl Element for Img {
@@ -285,6 +295,7 @@ impl Element for Img {
         let mut layout_state = ImgLayoutState {
             frame_index: 0,
             replacement: None,
+            animation: None,
         };
 
         window.with_optional_element_state(global_id, |state, window| {
@@ -294,6 +305,7 @@ impl Element for Img {
                     frame_index: 0,
                     last_frame_time: None,
                     started_loading: None,
+                    animation_timer: Rc::default(),
                 })
             });
 
@@ -320,24 +332,31 @@ impl Element for Img {
                                 {
                                     state.frame_index = 0;
                                     state.last_frame_time = None;
+                                    state.animation_timer.borrow_mut().take();
                                 }
                                 state.image = Some(data.clone());
-                                if frame_count > 1 {
-                                    let current_time = Instant::now();
-                                    if let Some(last_frame_time) = state.last_frame_time {
-                                        let elapsed = current_time - last_frame_time;
-                                        let frame_duration =
-                                            Duration::from(data.delay(state.frame_index));
-
-                                        if elapsed >= frame_duration {
-                                            state.frame_index =
-                                                (state.frame_index + 1) % frame_count;
-                                            state.last_frame_time =
-                                                Some(current_time - (elapsed - frame_duration));
+                                if frame_count > 1 && window.is_window_active() {
+                                    let now = Instant::now();
+                                    let mut frame_time = state.last_frame_time.unwrap_or(now);
+                                    for _ in 0..frame_count {
+                                        let delay = animation_delay(&data, state.frame_index);
+                                        if now.duration_since(frame_time) < delay {
+                                            break;
                                         }
-                                    } else {
-                                        state.last_frame_time = Some(current_time);
+                                        frame_time += delay;
+                                        state.frame_index = (state.frame_index + 1) % frame_count;
                                     }
+                                    if now.duration_since(frame_time) >= animation_delay(&data, state.frame_index) {
+                                        frame_time = now;
+                                    }
+                                    state.last_frame_time = Some(frame_time);
+                                    layout_state.animation = Some((
+                                        frame_time + animation_delay(&data, state.frame_index),
+                                        state.animation_timer.clone(),
+                                    ));
+                                } else {
+                                    state.last_frame_time = None;
+                                    state.animation_timer.borrow_mut().take();
                                 }
                                 state.started_loading = None;
                             }
@@ -374,9 +393,6 @@ impl Element for Img {
                                 };
                             }
 
-                            if global_id.is_some() && data.frame_count() > 1 {
-                                window.request_animation_frame();
-                            }
                         }
                         Some(_err) => {
                             if let Some(fallback) = self.style.fallback.as_ref() {
@@ -389,6 +405,7 @@ impl Element for Img {
                                 state.image = None;
                                 state.frame_index = 0;
                                 state.last_frame_time = None;
+                                state.animation_timer.borrow_mut().take();
                             }
                         }
                         None => {
@@ -396,6 +413,7 @@ impl Element for Img {
                                 state.image = None;
                                 state.frame_index = 0;
                                 state.last_frame_time = None;
+                                state.animation_timer.borrow_mut().take();
                                 if let Some((started_loading, _)) = state.started_loading {
                                     if started_loading.elapsed() > LOADING_DELAY
                                         && let Some(loading) = self.style.loading.as_ref()
@@ -488,6 +506,27 @@ impl Element for Img {
                     // Contain may be letterboxed. Round the actual visible image,
                     // not the oversized texture or the surrounding letterbox.
                     let frame = visible_image_frame(new_bounds, bounds);
+                    if let Some((deadline, timer)) = &layout_state.animation {
+                        let visible = frame.intersect(&window.content_mask().bounds);
+                        let mut timer = timer.borrow_mut();
+                        if visible.size.width > px(0.) && visible.size.height > px(0.) {
+                            if timer.as_ref().is_none_or(|(scheduled, _)| scheduled != deadline) {
+                                let entity = window.current_view();
+                                let wait = deadline.saturating_duration_since(Instant::now());
+                                let task = window.spawn(cx, async move |cx| {
+                                    cx.background_executor().timer(wait).await;
+                                    cx.update(move |window, cx| {
+                                        if window.is_window_active() {
+                                            cx.notify(entity);
+                                        }
+                                    }).ok();
+                                });
+                                *timer = Some((*deadline, task));
+                            }
+                        } else {
+                            timer.take();
+                        }
+                    }
                     let corner_radii = style
                         .corner_radii
                         .to_pixels(window.rem_size());

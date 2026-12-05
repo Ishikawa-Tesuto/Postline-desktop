@@ -11,7 +11,7 @@ use std::{
     ffi::{c_char, c_double, c_int, c_ulong, c_void, CStr, CString},
     future::Future,
     ptr, slice,
-    sync::{mpsc, Arc, Mutex},
+    sync::{mpsc, Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
@@ -51,6 +51,8 @@ pub(super) enum Command {
     SeekRelative(f64),
     Volume(f64),
     ToggleMute,
+    VideoVisible(bool),
+    VideoExpanded(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -95,25 +97,37 @@ struct Latest {
 pub(super) struct Worker {
     commands: mpsc::Sender<Command>,
     latest: Arc<Mutex<Latest>>,
+    updates: watch::Receiver<()>,
+    #[cfg(test)]
+    thread: std::thread::JoinHandle<()>,
 }
 
 impl Worker {
-    pub fn start(format: Format, bytes: Vec<u8>) -> Result<Self> {
+    pub fn start(
+        format: Format,
+        bytes: Arc<Vec<u8>>,
+        video_visible: bool,
+        video_expanded: bool,
+    ) -> Result<Self> {
         let (commands, receiver) = mpsc::channel();
         let latest = Arc::new(Mutex::new(Latest::default()));
         let output = latest.clone();
-        std::thread::Builder::new()
+        let (updated, updates) = watch::channel(());
+        let thread = std::thread::Builder::new()
             .name("postline-media".into())
             .spawn(move || {
                 let phase = if !format.matches_header(&bytes) {
                     Phase::Failed
-                } else if let Ok(api) = Mpv::load() {
+                } else if let Ok(api) = Mpv::shared() {
                     match play(
-                        &api,
+                        api,
                         format,
-                        MediaInput::Memory(bytes.into()),
+                        MediaInput::Memory(bytes),
                         receiver,
                         &output,
+                        Some(&updated),
+                        video_visible,
+                        video_expanded,
                     ) {
                         Ok(()) => return,
                         Err(error) => {
@@ -125,8 +139,27 @@ impl Worker {
                     Phase::MissingLibrary
                 };
                 output.lock().expect("media state lock").status.phase = phase;
+                updated.send_replace(());
             })?;
-        Ok(Self { commands, latest })
+        #[cfg(not(test))]
+        drop(thread);
+        Ok(Self {
+            commands,
+            latest,
+            updates,
+            #[cfg(test)]
+            thread,
+        })
+    }
+
+    pub(super) fn updates(&self) -> watch::Receiver<()> {
+        self.updates.clone()
+    }
+
+    #[cfg(test)]
+    fn join(self) {
+        drop(self.commands);
+        self.thread.join().unwrap();
     }
 
     pub fn send(&self, command: Command) {
@@ -147,11 +180,15 @@ pub(super) fn preview(
     format: Format,
     mut cancel: watch::Receiver<bool>,
 ) -> Option<Arc<RenderImage>> {
-    if is_cancelled(&cancel) { return None; }
-    let mpv = Mpv::load().ok()?;
+    if is_cancelled(&cancel) {
+        return None;
+    }
+    let mpv = Mpv::shared().ok()?;
     let deadline = Instant::now() + PREVIEW_DEADLINE;
     let (head, length) = runtime.block_on(preview_chunk(
-        &mut cancel, deadline, api.playable_attachment_chunk(&session, &source, 0, PREVIEW_CHUNK),
+        &mut cancel,
+        deadline,
+        api.playable_attachment_chunk(&session, &source, 0, PREVIEW_CHUNK),
     ))?;
     if !format.matches_header(&head) {
         return None;
@@ -169,7 +206,7 @@ pub(super) fn preview(
     }));
     let (_commands, receiver) = mpsc::channel();
     let output = Mutex::new(Latest::default());
-    play(&mpv, format, input, receiver, &output).ok()?;
+    play(mpv, format, input, receiver, &output, None, true, false).ok()?;
     output.into_inner().ok()?.frame
 }
 
@@ -187,7 +224,7 @@ async fn preview_chunk<T>(
 
 #[derive(Clone)]
 enum MediaInput {
-    Memory(Arc<[u8]>),
+    Memory(Arc<Vec<u8>>),
     Preview(Arc<PreviewInput>),
 }
 
@@ -231,8 +268,10 @@ impl PreviewInput {
         let length = PREVIEW_CHUNK.min(self.length - offset);
         let mut cancel = self.cancel.clone();
         let (bytes, total) = self.runtime.block_on(preview_chunk(
-            &mut cancel, self.deadline,
-            self.api.playable_attachment_chunk(&self.session, &self.source, offset, length),
+            &mut cancel,
+            self.deadline,
+            self.api
+                .playable_attachment_chunk(&self.session, &self.source, offset, length),
         ))?;
         (total == self.length).then_some(bytes)
     }
@@ -244,6 +283,9 @@ fn play(
     input: MediaInput,
     receiver: mpsc::Receiver<Command>,
     output: &Mutex<Latest>,
+    updated: Option<&watch::Sender<()>>,
+    mut video_visible: bool,
+    mut video_expanded: bool,
 ) -> Result<()> {
     let deadline = input.preview_deadline();
     let player = Player::new(api, format, input)?;
@@ -258,17 +300,31 @@ fn play(
     let mut rendered_geometry = None;
     let mut frame_due = Instant::now();
     let mut frame_pending = false;
+    let mut status_due = Instant::now();
     loop {
         if matches!(&*player.input, MediaInput::Preview(input)
             if Instant::now() >= input.deadline || is_cancelled(&input.cancel))
         {
             return Ok(());
         }
-        match receiver.recv_timeout(Duration::from_millis(8)) {
+        let tick = if deadline.is_some()
+            || (format.kind == Kind::Video && video_visible && !status.paused && !status.ended)
+        {
+            Duration::from_millis(8)
+        } else {
+            Duration::from_millis(25)
+        };
+        match receiver.recv_timeout(tick) {
             Ok(command) => {
-                player.control(command, status);
-                for command in receiver.try_iter() {
-                    player.control(command, status);
+                for command in std::iter::once(command).chain(receiver.try_iter()) {
+                    if let Command::VideoVisible(visible) = command {
+                        frame_pending |= visible && !video_visible;
+                        video_visible = visible;
+                    } else if let Command::VideoExpanded(expanded) = command {
+                        video_expanded = expanded;
+                    } else {
+                        player.control(command, status);
+                    }
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
@@ -325,19 +381,24 @@ fn play(
             // Fit the source's display aspect before sending the frame to GPUI.
             let update = unsafe { (api.render_update)(player.render) };
             frame_pending |= update & FRAME_READY != 0;
+            if !video_visible && frame_pending {
+                player.skip_frame()?;
+                frame_pending = false;
+            }
+            if deadline.is_some() && (display_width <= 0 || display_height <= 0) {
+                continue;
+            }
             let size = render_frame_size(display_width, display_height);
-            let size = if deadline.is_some() {
-                if display_width <= 0 || display_height <= 0 {
-                    continue;
-                }
-                let divisor = size.0.max(size.1).div_ceil(400);
-                ((size.0 / divisor).max(1), (size.1 / divisor).max(1))
-            } else {
-                size
+            let size = match (deadline.is_some(), video_expanded) {
+                (true, _) => limit_frame_edge(size, 400),
+                (false, false) => limit_frame_edge(size, 480),
+                (false, true) => size,
             };
             let geometry = (size, rotation);
             // Display properties can arrive after the first frame, including while paused.
-            if frame_pending || rendered_geometry.is_some_and(|previous| previous != geometry) {
+            if video_visible
+                && (frame_pending || rendered_geometry.is_some_and(|previous| previous != geometry))
+            {
                 frame = Some(player.frame(&mut pixels, size, rotation)?);
                 frame_pending = false;
                 rendered_geometry = Some(geometry);
@@ -345,14 +406,33 @@ fn play(
             }
         }
         let mut latest = output.lock().expect("media state lock");
-        latest.status = status;
-        if frame.is_some() {
-            latest.frame = frame;
-            if deadline.is_some() {
+        if frame.is_some()
+            || latest.status.phase != status.phase
+            || (latest.status != status && Instant::now() >= status_due)
+        {
+            latest.status = status;
+            let has_frame = frame.is_some();
+            if has_frame {
+                latest.frame = frame;
+            }
+            drop(latest);
+            status_due = Instant::now() + Duration::from_millis(100);
+            if let Some(updated) = updated {
+                updated.send_replace(());
+            }
+            if has_frame && deadline.is_some() {
                 return Ok(());
             }
         }
     }
+}
+
+fn limit_frame_edge((width, height): (usize, usize), edge: usize) -> (usize, usize) {
+    let longest = width.max(height).max(edge);
+    (
+        (width * edge / longest).max(1),
+        (height * edge / longest).max(1),
+    )
 }
 
 fn render_frame_size(width: i64, height: i64) -> (usize, usize) {
@@ -506,6 +586,7 @@ impl<'a> Player<'a> {
             return;
         }
         match command {
+            Command::VideoVisible(_) | Command::VideoExpanded(_) => {}
             Command::TogglePause if status.ended => {
                 self.seek(0., c"absolute");
                 let _ = self.command(0, &[c"set", c"pause", c"no"]);
@@ -529,6 +610,21 @@ impl<'a> Player<'a> {
             }
             _ => {}
         }
+    }
+
+    fn skip_frame(&self) -> Result<()> {
+        // Keep mpv's video clock moving without allocating or drawing pixels.
+        let skip = 1 as c_int;
+        let wait = 0 as c_int;
+        let mut params = [
+            RenderParam::new(12, ptr::from_ref(&wait).cast()),
+            RenderParam::new(13, ptr::from_ref(&skip).cast()),
+            RenderParam::end(),
+        ];
+        check(
+            unsafe { (self.api.render_frame)(self.render, params.as_mut_ptr()) },
+            "mpv_render_context_render (skip)",
+        )
     }
 
     fn frame(
@@ -576,7 +672,7 @@ impl<'a> Player<'a> {
 
 impl Drop for Player<'_> {
     fn drop(&mut self) {
-        // Render context and stream callbacks must be gone before unloading libmpv.
+        // Free the render context and retire stream callbacks before dropping input.
         unsafe {
             if !self.render.is_null() {
                 (self.api.render_free)(self.render);
@@ -776,6 +872,15 @@ struct Mpv {
 }
 
 impl Mpv {
+    fn shared() -> Result<&'static Self> {
+        // mpv and its dependencies can own process-wide state. Releasing the
+        // last native handle must not unload their code between attachments.
+        static MPV: OnceLock<Result<Mpv, String>> = OnceLock::new();
+        MPV.get_or_init(|| Self::load().map_err(|error| error.to_string()))
+            .as_ref()
+            .map_err(|error| anyhow!("{error}"))
+    }
+
     fn load() -> Result<Self> {
         let library = open_library()?;
         // Symbols are resolved from libmpv ABI major 2, using C declarations above.
@@ -845,6 +950,8 @@ mod tests {
         assert_eq!(render_frame_size(1920, 1920), (576, 576));
         assert_eq!(render_frame_size(300, 200), (300, 200));
         assert_eq!(render_frame_size(0, 0), DEFAULT_FRAME_SIZE);
+        assert_eq!(limit_frame_edge((768, 432), 480), (480, 270));
+        assert_eq!(limit_frame_edge((200, 300), 480), (200, 300));
     }
 
     #[tokio::test]
@@ -855,12 +962,16 @@ mod tests {
             preview_chunk(&mut cancel, Instant::now() + PREVIEW_DEADLINE, async {
                 started.send(()).unwrap();
                 std::future::pending::<Result<()>>().await
-            }).await
+            })
+            .await
         });
         requested.await.unwrap();
         stop.send_replace(true);
         assert!(tokio::time::timeout(Duration::from_secs(2), task)
-            .await.unwrap().unwrap().is_none());
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -919,13 +1030,20 @@ mod tests {
             })
             .unwrap();
             let bytes = std::fs::read(fixture_dir.join(name)).unwrap();
-            let worker = Worker::start(format, bytes).unwrap();
+            let worker = Worker::start(format, Arc::new(bytes), true, false).unwrap();
             let ready = wait(&worker, |status, has_frame| {
                 status.phase == Phase::Ready
                     && status.seekable
                     && status.duration > 1.
                     && (format.kind == Kind::Audio || has_frame)
             });
+            if name == "clip.mp4" {
+                worker.send(Command::VideoVisible(false));
+                wait(&worker, |status, _| status.time > 0.25);
+                assert!(worker.snapshot().1.is_none());
+                worker.send(Command::VideoVisible(true));
+                wait(&worker, |_, has_frame| has_frame);
+            }
             worker.send(Command::TogglePause);
             wait(&worker, |status, _| status.paused);
             worker.send(Command::SeekPercent(50.));
@@ -941,6 +1059,7 @@ mod tests {
             wait(&worker, |status, _| {
                 !status.ended && !status.paused && status.time < 1.
             });
+            worker.join();
         }
     }
 }

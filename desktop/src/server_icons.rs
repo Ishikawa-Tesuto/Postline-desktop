@@ -93,7 +93,8 @@ fn decode_gif(bytes: &[u8], width: u32, height: u32, blurred: bool) -> Option<Ar
     let mut pixels_total = 0u64;
     for frame in decoder.into_frames() {
         let frame = frame.ok()?;
-        let mut pixels = image::DynamicImage::ImageRgba8(frame.buffer().clone())
+        let delay = frame.delay();
+        let mut pixels = image::DynamicImage::ImageRgba8(frame.into_buffer())
             .thumbnail(width, height)
             .into_rgba8();
         pixels_total += u64::from(pixels.width()) * u64::from(pixels.height());
@@ -106,7 +107,7 @@ fn decode_gif(bytes: &[u8], width: u32, height: u32, blurred: bool) -> Option<Ar
         for pixel in pixels.chunks_exact_mut(4) {
             pixel.swap(0, 2);
         }
-        frames.push(Frame::from_parts(pixels, 0, 0, frame.delay()));
+        frames.push(Frame::from_parts(pixels, 0, 0, delay));
     }
     (!frames.is_empty()).then(|| Arc::new(RenderImage::new(frames)))
 }
