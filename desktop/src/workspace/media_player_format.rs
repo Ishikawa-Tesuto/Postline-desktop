@@ -1,13 +1,13 @@
 //! Attachment presentation hints. The player checks the downloaded bytes again.
 use postline_core::Media;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Kind {
     Audio,
     Video,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Format {
     pub kind: Kind,
     pub mime: &'static str,

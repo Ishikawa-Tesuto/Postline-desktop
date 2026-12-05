@@ -144,4 +144,19 @@ mod tests {
             .unwrap();
         assert_eq!(media.as_slice(), &[42]);
     }
+
+    #[tokio::test]
+    async fn cancelling_an_obsolete_consumer_does_not_poison_a_shared_download() {
+        let cache = Cache::default();
+        let mut obsolete = Box::pin(cache.load("media", std::future::pending));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(obsolete.as_mut(), &mut cx).is_pending());
+        let mut viewer = Box::pin(cache.load("media", || async { Ok(vec![42]) }));
+        assert!(std::future::Future::poll(viewer.as_mut(), &mut cx).is_pending());
+
+        drop(obsolete);
+        let media = tokio::time::timeout(std::time::Duration::from_secs(2), viewer)
+            .await.unwrap().unwrap();
+        assert_eq!(media.as_slice(), &[42]);
+    }
 }

@@ -2,7 +2,6 @@ use super::{
     controls,
     media_player_backend::{Command, Phase, Status, Worker},
     media_player_format::{Format, Kind},
-    media_previews,
     media_transition::{self, Anchor, Flight, Key, Registry},
     motion::Motion,
     Workspace,
@@ -425,6 +424,7 @@ pub(super) fn card(
     format: Format,
     view: WeakEntity<Workspace>,
     workspace: &Workspace,
+    previews: super::media_scheduler::Row,
     cx: &App,
 ) -> impl IntoElement {
     let source = media.source().to_owned();
@@ -482,12 +482,9 @@ pub(super) fn card(
                     .on_click(open)
                     .disabled(active.is_some());
                 if video {
-                    let request =
-                        (active.is_none() && poster.is_none()).then(|| media_previews::Probe {
-                            source,
-                            format,
-                            workspace: view,
-                        });
+                    let request = (active.is_none() && poster.is_none()
+                        && workspace.attachments.video_previews.needs_preview(&source))
+                        .then(|| previews.poster(source, format));
                     video_surface(Some(aspect), cx)
                         .w(inline_video_width(aspect))
                         .max_w_full()

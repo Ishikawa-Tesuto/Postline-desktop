@@ -151,6 +151,7 @@ impl Workspace {
         // destination and unfinished theme draft) for later restoration.
         self.layout_editor.suspended_modal = self.modal.take();
         self.layout_editor.draft = Some(self.layout_editor.saved.clone());
+        self.media_scheduler.clear(super::media_player::Surface::VoiceChat);
         self.layout_editor.drag = None;
         self.layout_editor.error = None;
         self.dismiss_account_popup_now(window, cx);

@@ -277,6 +277,7 @@ impl Workspace {
                 self.voice_chat.history.cancel_request();
             }
             GatewayEvent::ChannelUnavailable => {
+                self.media_scheduler.clear(super::media_player::Surface::VoiceChat);
                 self.close_media_on(super::media_player::Surface::VoiceChat, cx);
                 self.voice_chat.history.clear();
                 self.voice_chat.jump_after_snapshot = None;
@@ -292,6 +293,7 @@ impl Workspace {
     }
 
     pub(super) fn close_floating_voice_chat(&mut self, cx: &mut Context<Self>) {
+        self.media_scheduler.clear(super::media_player::Surface::VoiceChat);
         self.close_media_on(super::media_player::Surface::VoiceChat, cx);
         if let Some(id) = &self.voice_chat.channel_id {
             self.background.detach_channel(id, ChannelView::VoiceChat);

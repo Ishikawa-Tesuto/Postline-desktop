@@ -192,6 +192,7 @@ impl Workspace {
     }
     pub(super) fn dismiss_inbox_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(open) = self.inbox.open.take() {
+            self.media_scheduler.clear(super::media_player::Surface::Inbox);
             self.close_media_on(super::media_player::Surface::Inbox, cx);
             if open.focus.contains_focused(window, cx) || open.focus.is_focused(window) {
                 if let Some(previous) = open.previous {
@@ -488,6 +489,8 @@ impl Workspace {
     }
     pub(super) fn inbox_contents(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
+        let previews = self.media_scheduler.batch(super::media_player::Surface::Inbox);
+        let view = cx.weak_entity();
         let count = self.inbox.unread_count();
         let busy = self.inbox.read_pending;
         let mut groups = Vec::<(String, Vec<&InboxItem>)>::new();
@@ -502,6 +505,7 @@ impl Workspace {
             }
         }
         div()
+            .relative()
             .size_full()
             .min_w(px(0.))
             .min_h(px(0.))
@@ -774,7 +778,9 @@ impl Workspace {
                             )
                             .when(!collapsed, |body| {
                                 body.children(
-                                    items.into_iter().map(|item| self.inbox_message(item, cx)),
+                                    items.into_iter().map(|item| {
+                                        self.inbox_message(item, previews.row(item.hit.message.id), cx)
+                                    }),
                                 )
                             })
                     }))
@@ -788,8 +794,11 @@ impl Workspace {
                         )
                     }),
             )
+            .child(gpui::canvas(|_, _, _| {}, move |_, _, window, cx| {
+                previews.flush(&view, window, cx);
+            }).absolute().inset_0())
     }
-    fn inbox_message(&self, item: &InboxItem, cx: &mut Context<Self>) -> impl IntoElement {
+    fn inbox_message(&self, item: &InboxItem, previews: super::media_scheduler::Row, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let message = &item.hit.message;
         let target = super::message_jump::MessageTarget::from_hit(&item.hit);
@@ -884,6 +893,7 @@ impl Workspace {
                         },
                         cx.weak_entity(),
                         self,
+                        previews.clone(),
                         cx,
                     )
                 }),
@@ -894,6 +904,7 @@ impl Workspace {
                     &format!("inbox-embed-{id}-{index}"),
                     cx.weak_entity(),
                     Some((super::media_player::Surface::Inbox, id)),
+                    Some(previews.clone()),
                 )
             }))
             .when(

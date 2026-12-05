@@ -558,6 +558,7 @@ impl Workspace {
                                 "embed-live-preview",
                                 cx.entity().downgrade(),
                                 None,
+                                None,
                             )),
                     ),
             )
@@ -623,12 +624,14 @@ pub(super) struct EmbedCard {
     key: String,
     view: gpui::WeakEntity<Workspace>,
     message: Option<(Surface, u64)>,
+    preview: Option<super::media_scheduler::Row>,
 }
 pub(super) fn render_embed(
     card: &Embed,
     key: &str,
     view: gpui::WeakEntity<Workspace>,
     message: Option<(Surface, u64)>,
+    preview: Option<super::media_scheduler::Row>,
 ) -> EmbedCard {
     // The same renderer is used by the editor and message history.
     EmbedCard {
@@ -636,6 +639,7 @@ pub(super) fn render_embed(
         key: key.into(),
         view,
         message,
+        preview,
     }
 }
 fn escaped(s: &str) -> String {
@@ -683,6 +687,7 @@ impl RenderOnce for EmbedCard {
             } else {
                 None
             },
+            preview: self.preview.clone(),
         };
         let valid_timestamp = card
             .timestamp
@@ -852,6 +857,7 @@ pub(super) struct EmbedImage {
     /// Fixed render bounds for attachments (do not jump when the spoiler opens).
     pub(super) frame: Option<(f32, f32)>,
     pub(super) inspect: Option<super::image_viewer::Source>,
+    pub(super) preview: Option<super::media_scheduler::Row>,
 }
 impl RenderOnce for EmbedImage {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -860,14 +866,17 @@ impl RenderOnce for EmbedImage {
         } else {
             crate::server_icons::decode_attachment
         };
-        let loaded = self
-            .view
-            .update(cx, |v, cx| {
-                v.prefetch_images([self.source.clone()], decode, cx);
-                v.image_cache.lock().ok()?.get(&self.source, decode)
-            })
-            .ok()
-            .flatten();
+        if self.preview.is_none() {
+            let _ = self.view.update(cx, |view, cx| {
+                view.prefetch_images([self.source.clone()], decode, cx);
+            });
+        }
+        let (loaded, needed) = self.view.read_with(cx, |view, _| {
+            let Ok(mut cache) = view.image_cache.lock() else { return (None, false); };
+            (cache.get(&self.source, decode), cache.needs_preview(&self.source, decode))
+        }).unwrap_or_default();
+        let sample = self.preview.filter(|_| needed)
+            .map(|row| row.image(self.source.clone(), self.blurred));
         let tracking = loaded.as_ref().and_then(|image| {
             let source = self.inspect.as_ref()?;
             let (registry, revision) = self.view.read_with(cx, |workspace, _|
@@ -901,6 +910,7 @@ impl RenderOnce for EmbedImage {
                 .overflow_hidden()
                 .child(contents)
                 .children(tracker.map(super::media_transition::Tracker::element))
+                .children(sample)
                 .into_any_element()
         } else {
             match loaded {
@@ -913,10 +923,12 @@ impl RenderOnce for EmbedImage {
                 }
                 .into_any_element(),
                 None => div()
+                    .relative()
                     .w(px(self.width))
                     .max_w(gpui::relative(1.))
                     .h(px(self.height))
                     .flex_shrink_0()
+                    .children(sample)
                     .into_any_element(),
             }
         };

@@ -1,15 +1,20 @@
 //! libmpv lives on one worker thread. GPUI sees only controls, state, and the latest frame.
-use super::media_player_format::{Format, Kind};
+use super::{
+    media_player_format::{Format, Kind},
+    media_scheduler::{cancelled, is_cancelled},
+};
 use anyhow::{anyhow, bail, ensure, Result};
 use gpui::RenderImage;
 use libloading::Library;
 use std::{
     collections::HashMap,
     ffi::{c_char, c_double, c_int, c_ulong, c_void, CStr, CString},
+    future::Future,
     ptr, slice,
     sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
+use tokio::sync::watch;
 
 const STREAM: &CStr = c"postline://attachment";
 const MIN_API_VERSION: c_ulong = (2 << 16) | 3;
@@ -140,12 +145,14 @@ pub(super) fn preview(
     runtime: tokio::runtime::Handle,
     source: String,
     format: Format,
+    mut cancel: watch::Receiver<bool>,
 ) -> Option<Arc<RenderImage>> {
+    if is_cancelled(&cancel) { return None; }
     let mpv = Mpv::load().ok()?;
     let deadline = Instant::now() + PREVIEW_DEADLINE;
-    let (head, length) = runtime
-        .block_on(api.playable_attachment_chunk(&session, &source, 0, PREVIEW_CHUNK))
-        .ok()?;
+    let (head, length) = runtime.block_on(preview_chunk(
+        &mut cancel, deadline, api.playable_attachment_chunk(&session, &source, 0, PREVIEW_CHUNK),
+    ))?;
     if !format.matches_header(&head) {
         return None;
     }
@@ -157,12 +164,25 @@ pub(super) fn preview(
         head,
         length,
         deadline,
+        cancel,
         remaining: Mutex::new(PREVIEW_CHUNKS - 1),
     }));
     let (_commands, receiver) = mpsc::channel();
     let output = Mutex::new(Latest::default());
     play(&mpv, format, input, receiver, &output).ok()?;
     output.into_inner().ok()?.frame
+}
+
+async fn preview_chunk<T>(
+    cancel: &mut watch::Receiver<bool>,
+    deadline: Instant,
+    fetch: impl Future<Output = Result<T>>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = cancelled(cancel) => None,
+        result = tokio::time::timeout_at(deadline.into(), fetch) => result.ok()?.ok(),
+    }
 }
 
 #[derive(Clone)]
@@ -195,26 +215,25 @@ struct PreviewInput {
     head: Vec<u8>,
     length: usize,
     deadline: Instant,
+    cancel: watch::Receiver<bool>,
     remaining: Mutex<usize>,
 }
 
 impl PreviewInput {
     fn fetch(&self, offset: usize) -> Option<Vec<u8>> {
-        let time = self.deadline.checked_duration_since(Instant::now())?;
+        if Instant::now() >= self.deadline || is_cancelled(&self.cancel) {
+            return None;
+        }
         {
             let mut remaining = self.remaining.lock().ok()?;
             *remaining = remaining.checked_sub(1)?;
         }
         let length = PREVIEW_CHUNK.min(self.length - offset);
-        let result = self.runtime.block_on(async {
-            tokio::time::timeout(
-                time,
-                self.api
-                    .playable_attachment_chunk(&self.session, &self.source, offset, length),
-            )
-            .await
-        });
-        let (bytes, total) = result.ok()?.ok()?;
+        let mut cancel = self.cancel.clone();
+        let (bytes, total) = self.runtime.block_on(preview_chunk(
+            &mut cancel, self.deadline,
+            self.api.playable_attachment_chunk(&self.session, &self.source, offset, length),
+        ))?;
         (total == self.length).then_some(bytes)
     }
 }
@@ -240,7 +259,9 @@ fn play(
     let mut frame_due = Instant::now();
     let mut frame_pending = false;
     loop {
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        if matches!(&*player.input, MediaInput::Preview(input)
+            if Instant::now() >= input.deadline || is_cancelled(&input.cancel))
+        {
             return Ok(());
         }
         match receiver.recv_timeout(Duration::from_millis(8)) {
@@ -824,6 +845,22 @@ mod tests {
         assert_eq!(render_frame_size(1920, 1920), (576, 576));
         assert_eq!(render_frame_size(300, 200), (300, 200));
         assert_eq!(render_frame_size(0, 0), DEFAULT_FRAME_SIZE);
+    }
+
+    #[tokio::test]
+    async fn leaving_the_viewport_cancels_an_in_flight_poster_range_request() {
+        let (stop, mut cancel) = watch::channel(false);
+        let (started, requested) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            preview_chunk(&mut cancel, Instant::now() + PREVIEW_DEADLINE, async {
+                started.send(()).unwrap();
+                std::future::pending::<Result<()>>().await
+            }).await
+        });
+        requested.await.unwrap();
+        stop.send_replace(true);
+        assert!(tokio::time::timeout(Duration::from_secs(2), task)
+            .await.unwrap().unwrap().is_none());
     }
 
     #[test]

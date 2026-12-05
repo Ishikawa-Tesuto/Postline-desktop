@@ -91,6 +91,11 @@ impl ImageCache {
         self.entries.get(&key(source, decoder)).map_or(true, |entry| retry(&entry.cell))
     }
 
+    pub(super) fn needs_preview(&self, source: &str, decoder: Decoder) -> bool {
+        self.entries.get(&key(source, decoder)).and_then(|entry| entry.cell.get())
+            .is_none_or(|(image, at)| image.is_none() && at.elapsed() > Duration::from_secs(30))
+    }
+
     pub(super) fn seed(&mut self, source: &str, decoder: Decoder, image: Arc<RenderImage>) {
         let _ = self.cell(source.to_owned(), decoder).set((Some(image), Instant::now()));
     }

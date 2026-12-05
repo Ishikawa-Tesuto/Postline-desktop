@@ -500,6 +500,8 @@ impl Workspace {
         let edge_sample = edges.clone();
         let view = cx.weak_entity();
         let row_view = view.clone();
+        let media = self.media_scheduler.batch(surface);
+        let row_media = media.clone();
         let state = history.list.clone();
         let bottom_state = state.clone();
         let scrollbar = Scrollbar::vertical(&state).scrollbar_show(ScrollbarShow::Always);
@@ -510,7 +512,7 @@ impl Workspace {
                 match history.row(index)? {
                     HistoryRow::Message(message_index) => {
                         let message = history.timeline.items().get(message_index)?;
-                        Some(message_row(&handle, message, message_index, surface, unread == Some(message.id), row_sample.clone(), cx))
+                        Some(message_row(&handle, message, message_index, surface, unread == Some(message.id), row_sample.clone(), row_media.row(message.id), cx))
                     }
                     edge => {
                         let older = edge == HistoryRow::OlderGap;
@@ -584,7 +586,9 @@ impl Workspace {
                 };
                 let auto = live && workspace.reads_visible_history(history_view, window)
                     && history.can_auto_page(older_visible, newer_visible);
-                if read.is_none() && history.at_bottom == at_bottom && !auto {
+                let bottom_changed = history.at_bottom != at_bottom;
+                media.flush(&view, window, cx);
+                if read.is_none() && !bottom_changed && !auto {
                     return;
                 }
                 let view = view.clone();
@@ -1447,6 +1451,7 @@ fn message_row(
     surface: Surface,
     is_first_unread: bool,
     visible: Rc<Cell<Option<u64>>>,
+    previews: super::media_scheduler::Row,
     cx: &App,
 ) -> AnyElement {
     let theme = Theme::global(cx);
@@ -1642,6 +1647,7 @@ fn message_row(
                         },
                         view.downgrade(),
                         workspace,
+                        previews.clone(),
                         cx,
                     )
                 }))
@@ -1651,6 +1657,7 @@ fn message_row(
                         &format!("message-{id}-{index}"),
                         view.downgrade(),
                         Some((surface, id)),
+                        Some(previews.clone()),
                     )
                 }))
                 .when(message.edited_at.is_some(), |body| {

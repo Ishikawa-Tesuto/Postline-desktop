@@ -18,6 +18,7 @@ mod media_transition;
 mod media_player_backend;
 mod media_player_format;
 mod media_previews;
+mod media_scheduler;
 mod media_cache;
 mod message_jump;
 mod inbox;
@@ -343,6 +344,7 @@ pub struct Workspace {
     account_mini_banner: Option<Arc<RenderImage>>,
     account_mini_loading: bool,
     image_cache: Arc<std::sync::Mutex<people::ImageCache>>,
+    media_scheduler: media_scheduler::Scheduler,
     media_anchors: media_transition::Registry,
     profile_cards: HashMap<String, Entity<modals::ProfileCard>>,
     profile_editor: Option<profiles::ProfileEditor>,
@@ -621,6 +623,7 @@ impl Workspace {
             account_mini_loading: false,
             image_cache: people::new_cache(),
             media_anchors: Default::default(),
+            media_scheduler: Default::default(),
             profile_cards: HashMap::new(),
             profile_editor: None,
             profile_popover: None,
@@ -688,6 +691,7 @@ impl Workspace {
     /// Window-scoped GPUI tasks must be restarted: they refer to a destroyed
     /// native window and otherwise stop receiving server notifications.
     pub(crate) fn reattach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.resume_viewer_request(cx);
         self.channel_list_focus.reattach(window, cx);
         self.read_window_activation =
             cx.observe_window_activation(window, |_, _, cx| cx.notify());
@@ -1700,6 +1704,7 @@ impl Workspace {
     }
 
     fn clear_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.media_scheduler.clear(media_player::Surface::History);
         self.pending_message_jump = None;
         self.capture_composer_draft(cx);
         self.remember_active_scroll();

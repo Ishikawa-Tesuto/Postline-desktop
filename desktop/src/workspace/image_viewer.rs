@@ -133,6 +133,7 @@ pub(super) struct Viewer {
     picture_motion: Motion,
     flight_anchor: Option<Anchor>,
     generation: u64,
+    cancel_load: Option<tokio::sync::watch::Sender<bool>>,
     // Only the position is cached; adjacent sources are resolved from the
     // current authorized message on each navigation action.
     gallery: Option<(usize, usize)>,
@@ -188,10 +189,15 @@ async fn load(
     session: Option<postline_core::Session>,
     runtime: tokio::runtime::Handle,
     source: String,
-) -> anyhow::Result<Arc<Loaded>> {
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<Option<Arc<Loaded>>> {
     let _perf = gpui::postline_perf::span("media.viewer.load");
     runtime.spawn(async move {
-        let bytes = cache.download(&api, session.as_ref(), &source).await?;
+        let bytes = tokio::select! {
+            biased;
+            _ = super::media_scheduler::cancelled(&mut cancel) => return Ok(None),
+            result = cache.download(&api, session.as_ref(), &source) => result?,
+        };
         let header = bytes.clone();
         let (format, width, height) = tokio::task::spawn_blocking(move || image_metadata(header.as_slice())).await??;
         let decoder = viewer_decoder(&format, width, height);
@@ -203,16 +209,22 @@ async fn load(
         if cell.get().is_some_and(|(image, _)| image.is_some()) {
             let _hit = gpui::postline_perf::span("media.decoded.hit");
         }
-        let (image, _) = cell.get_or_init(|| async {
-            let image = async {
-                let _permit = slots.acquire().await.ok()?;
-                let bytes = bytes.clone();
-                tokio::task::spawn_blocking(move || super::people::decode_shared(bytes, decoder)).await.ok()?
-            }.await;
-            (image, std::time::Instant::now())
+        let decoded = cell.get_or_try_init(|| async {
+            let permit = tokio::select! {
+                biased;
+                _ = super::media_scheduler::cancelled(&mut cancel) => return Err(()),
+                result = slots.acquire_owned() => result.map_err(|_| ())?,
+            };
+            let bytes = bytes.clone();
+            let image = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                super::people::decode_shared(bytes, decoder)
+            }).await.ok().flatten();
+            Ok((image, std::time::Instant::now()))
         }).await;
+        let Ok((image, _)) = decoded else { return Ok(None); };
         let image = image.clone().ok_or_else(|| anyhow::anyhow!("{}", tr("viewer.unsupported_image")))?;
-        Ok::<_, anyhow::Error>(Arc::new(Loaded { bytes, image, format, width: width as f32, height: height as f32 }))
+        Ok::<_, anyhow::Error>(Some(Arc::new(Loaded { bytes, image, format, width: width as f32, height: height as f32 })))
     }).await?
 }
 // GPUI's native image payload on supported platforms should always be real PNG.
@@ -347,6 +359,30 @@ fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 impl Workspace {
+    pub(crate) fn suspend_media_requests(&mut self, cx: &mut Context<Self>) {
+        self.cancel_media_previews();
+        if let Some(open) = self.image_viewer.as_ref() {
+            open.view.update(cx, |viewer, _| {
+                if viewer.cancel_load.is_some() {
+                    viewer.generation = viewer.generation.wrapping_add(1);
+                    viewer.cancel_pending_load();
+                }
+            });
+        }
+    }
+
+    pub(super) fn resume_viewer_request(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = self.image_viewer.as_ref() {
+            open.view.update(cx, |viewer, cx| {
+                if viewer.loaded.is_none() && viewer.cancel_load.is_none()
+                    && viewer.error.is_none() && !viewer.motion.closing()
+                {
+                    viewer.load(cx);
+                }
+            });
+        }
+    }
+
     fn viewer_gallery(&self, source: &Source) -> Vec<Source> {
         let Some((surface, id)) = source.message else { return Vec::new() };
         let message = match surface {
@@ -416,6 +452,7 @@ impl Workspace {
             picture_motion: Motion::themed(cx, crate::appearance::themes::MotionKind::Media, false, 130, 0),
             flight_anchor,
             generation: 0,
+            cancel_load: None,
             gallery,
         });
         view.focus_handle(cx).focus(window);
@@ -738,7 +775,14 @@ impl Focusable for Viewer {
     }
 }
 impl Viewer {
+    fn cancel_pending_load(&mut self) {
+        if let Some(cancel) = self.cancel_load.take() {
+            cancel.send_replace(true);
+        }
+    }
+
     fn release(&mut self, cx: &mut Context<Self>) {
+        self.cancel_pending_load();
         self.generation = self.generation.wrapping_add(1);
         self.loaded = None;
         self.preview = None;
@@ -784,12 +828,15 @@ impl Viewer {
         let runtime = self.runtime.clone();
         let source = self.source.source.clone();
         let generation = self.generation;
+        let (abort, cancel) = tokio::sync::watch::channel(false);
+        self.cancel_load = Some(abort);
         cx.spawn(async move |view, cx| {
-            let result = load(cache, decoded.clone(), api, session, runtime, source).await;
+            let result = load(cache, decoded.clone(), api, session, runtime, source, cancel).await;
             let _ = view.update(cx, |view, cx| {
                 if view.generation != generation { return; }
+                view.cancel_load = None;
                 match result {
-                    Ok(image) => {
+                    Ok(Some(image)) => {
                         if view.preview.is_none() {
                             let animated = cx.global::<AppearancePreferences>().options.animate_modals;
                             view.picture_motion = Motion::themed(cx, crate::appearance::themes::MotionKind::Media, animated && !view.motion.closing(), 130, 0);
@@ -800,6 +847,7 @@ impl Viewer {
                         }
                         view.loaded = Some(image);
                     },
+                    Ok(None) => return,
                     Err(error) => view.error = Some(error.to_string()),
                 }
                 cx.notify();

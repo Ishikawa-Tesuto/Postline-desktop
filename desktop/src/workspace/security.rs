@@ -991,6 +991,7 @@ impl Workspace {
         self.persist_navigation();
         self.flush_drafts();
         self.account_revision += 1;
+        self.cancel_media_previews();
         self.startup_prefetch = Default::default();
         self.startup_layout = None;
         self.restore_server_hint = false;

@@ -658,6 +658,7 @@ impl Workspace {
                                                         blurred: spoiler,
                                                         frame: None,
                                                         inspect: None,
+                                                        preview: None,
                                                     })
                                                 } else {
                                                     body.child(
@@ -826,6 +827,7 @@ pub(super) fn media_card(
     location: Location,
     view: WeakEntity<Workspace>,
     workspace: &Workspace,
+    previews: super::media_scheduler::Row,
     cx: &App,
 ) -> gpui::AnyElement {
     let message = Some(location.message);
@@ -843,7 +845,7 @@ pub(super) fn media_card(
             .filter(|_| workspace.api.can_play_attachment(&source))
         {
             return media_player::card(
-                location, media, format, view, workspace, cx,
+                location, media, format, view, workspace, previews, cx,
             )
             .into_any_element();
         }
@@ -889,6 +891,7 @@ pub(super) fn media_card(
                         blurred: true,
                         frame: Some((image_width, image_height)),
                         inspect: None,
+                        preview: Some(previews.clone()),
                     })
                     .child(
                         div()
@@ -952,6 +955,7 @@ pub(super) fn media_card(
                 inspect: Some(super::image_viewer::Source::from_media(
                     media, location.surface, location.message, location.index,
                 )),
+                preview: Some(previews.clone()),
             })
         })
         .when(!hidden && !media.is_image(), |card| {
