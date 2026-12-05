@@ -5,7 +5,7 @@ use gpui::{
 };
 use gpui_component::Theme;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -15,65 +15,164 @@ use super::Workspace;
 use crate::server_icons::{decode_icon, initial};
 
 type ImageKey = (String, usize);
+pub(super) type Decoder = fn(Vec<u8>) -> Option<Arc<RenderImage>>;
 pub(super) type ImageCell = Arc<OnceCell<(Option<Arc<RenderImage>>, Instant)>>;
+const MAX_DECODED_BYTES: usize = 96 * 1024 * 1024;
+const MAX_ENTRIES: usize = 384;
 
-#[derive(Default)]
+struct ImageEntry {
+    cell: ImageCell,
+    used: u64,
+    bytes: Option<usize>,
+}
+
 pub(super) struct ImageCache {
-    entries: HashMap<ImageKey, ImageCell>,
-    order: VecDeque<ImageKey>,
+    entries: HashMap<ImageKey, ImageEntry>,
+    clock: u64,
+    // Viewer work does not wait behind queued avatar/thumbnail HTTP requests.
+    // Shared for the entire account, including rapidly switched galleries.
+    pub(super) viewer_slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for ImageCache {
+    fn default() -> Self {
+        Self { entries: HashMap::new(), clock: 0,
+            viewer_slots: Arc::new(tokio::sync::Semaphore::new(2)) }
+    }
+}
+
+fn key(source: &str, decoder: Decoder) -> ImageKey {
+    (source.to_owned(), decoder as usize)
+}
+
+fn retry(cell: &ImageCell) -> bool {
+    match cell.get() {
+        Some((image, at)) => image.is_none() && at.elapsed() > Duration::from_secs(30),
+        None => Arc::strong_count(cell) == 1,
+    }
+}
+
+fn decoded_bytes(image: &RenderImage) -> usize {
+    (0..image.frame_count())
+        .filter_map(|index| image.as_bytes(index))
+        .map(|bytes| bytes.len())
+        .sum()
 }
 
 impl ImageCache {
-    pub(super) fn cell(
-        &mut self,
-        source: String,
-        decoder: fn(Vec<u8>) -> Option<Arc<RenderImage>>,
-    ) -> ImageCell {
+    pub(super) fn cell(&mut self, source: String, decoder: Decoder) -> ImageCell {
         let key = (source, decoder as usize);
-        if let Some(cell) = self.entries.get(&key) {
-            let retry = cell.get().is_some_and(|(image, at)| {
-                image.is_none() && at.elapsed() > Duration::from_secs(30)
-            });
-            if !retry {
-                return cell.clone();
+        self.clock = self.clock.saturating_add(1);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if !retry(&entry.cell) {
+                entry.used = self.clock;
+                return entry.cell.clone();
             }
-            self.entries.remove(&key);
-            self.order.retain(|old| old != &key);
         }
         let cell = Arc::new(OnceCell::new());
-        self.order.push_back(key.clone());
-        self.entries.insert(key, cell.clone());
+        self.entries.insert(key, ImageEntry { cell: cell.clone(), used: self.clock, bytes: None });
         cell
     }
 
-    pub(super) fn get(
-        &self,
-        source: &str,
-        decoder: fn(Vec<u8>) -> Option<Arc<RenderImage>>,
-    ) -> Option<Arc<RenderImage>> {
-        self.entries
-            .get(&(source.to_owned(), decoder as usize))?
-            .get()?
-            .0
-            .clone()
+    pub(super) fn get(&mut self, source: &str, decoder: Decoder) -> Option<Arc<RenderImage>> {
+        let entry = self.entries.get_mut(&key(source, decoder))?;
+        let image = entry.cell.get()?.0.clone()?;
+        self.clock = self.clock.saturating_add(1);
+        entry.used = self.clock;
+        Some(image)
     }
 
-    fn trim(&mut self) -> Vec<Arc<RenderImage>> {
+    pub(super) fn viewer_preview(&mut self, source: &str) -> Option<Arc<RenderImage>> {
+        self.get(source, crate::server_icons::decode_full_attachment)
+            .or_else(|| self.get(source, crate::server_icons::decode_attachment))
+    }
+
+    fn should_request(&self, source: &str, decoder: Decoder) -> bool {
+        self.entries.get(&key(source, decoder)).map_or(true, |entry| retry(&entry.cell))
+    }
+
+    pub(super) fn seed(&mut self, source: &str, decoder: Decoder, image: Arc<RenderImage>) {
+        let _ = self.cell(source.to_owned(), decoder).set((Some(image), Instant::now()));
+    }
+
+    pub(super) fn trim(&mut self) -> Vec<Arc<RenderImage>> {
+        self.trim_to(MAX_DECODED_BYTES, MAX_ENTRIES)
+    }
+
+    fn trim_to(&mut self, byte_limit: usize, entry_limit: usize) -> Vec<Arc<RenderImage>> {
+        let mut completed = 0usize;
+        let mut bytes = 0usize;
+        self.entries.retain(|_, entry| entry.cell.initialized() || Arc::strong_count(&entry.cell) > 1);
+        for entry in self.entries.values_mut() {
+            let Some((image, _)) = entry.cell.get() else { continue };
+            completed += 1;
+            let cost = *entry.bytes.get_or_insert_with(|| image.as_deref().map_or(0, decoded_bytes));
+            bytes = bytes.saturating_add(cost);
+        }
+        if completed <= entry_limit && bytes <= byte_limit { return Vec::new(); }
+        // Sort/clone keys only when the cache is actually over budget.
+        let mut candidates = Vec::new();
+        for (key, entry) in &self.entries {
+            let Some((image, _)) = entry.cell.get() else { continue };
+            // Do not evict an in-flight result or a displayed image. Its atlas
+            // tile may still be referenced by an active viewer/profile.
+            if Arc::strong_count(&entry.cell) == 1
+                && image.as_ref().map_or(true, |image| Arc::strong_count(image) == 1)
+            {
+                candidates.push((entry.used, key.clone(), entry.bytes.unwrap_or(0)));
+            }
+        }
+        candidates.sort_unstable_by_key(|(used, _, _)| *used);
         let mut removed = Vec::new();
-        while self.order.len() > 384 {
-            let Some(key) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(cell) = self.entries.remove(&key) {
-                removed.extend(cell.get().and_then(|(image, _)| image.clone()));
+        for (_, key, cost) in candidates {
+            if completed <= entry_limit && bytes <= byte_limit { break; }
+            if let Some(entry) = self.entries.remove(&key) {
+                completed -= 1;
+                bytes = bytes.saturating_sub(cost);
+                removed.extend(entry.cell.get().and_then(|(image, _)| image.clone()));
             }
         }
         removed
+    }
+
+    pub(super) fn clear(&mut self) -> Vec<Arc<RenderImage>> {
+        self.entries.drain().filter_map(|(_, entry)|
+            entry.cell.get().and_then(|(image, _)| image.clone())).collect()
     }
 }
 
 pub(super) fn new_cache() -> Arc<Mutex<ImageCache>> {
     Arc::new(Mutex::new(ImageCache::default()))
+}
+
+/// Trim from the foreground, after the consumer has taken its Arc. Atlas
+/// deletion is deferred until the current window is back in App.
+pub(super) fn trim_images(cache: &Arc<Mutex<ImageCache>>, cx: &mut App) {
+    let removed = cache.lock().map(|mut cache| cache.trim()).unwrap_or_default();
+    if !removed.is_empty() {
+        cx.defer(move |cx| {
+            for image in removed { cx.drop_image(image, None); }
+            // Stateless images and other cached views must not replay old
+            // atlas tiles after a cache eviction. Only evictions trigger this.
+            cx.refresh_windows();
+        });
+    }
+}
+
+/// The original compressed bytes are already an Arc. Do not copy the whole
+/// download merely to satisfy the legacy decoder signature.
+pub(super) fn decode_shared(bytes: super::media_cache::Bytes, decoder: Decoder) -> Option<Arc<RenderImage>> {
+    use crate::server_icons as icons;
+    if std::ptr::fn_addr_eq(decoder, icons::decode_attachment as Decoder) {
+        icons::decode_attachment_ref(bytes.as_slice())
+    } else if std::ptr::fn_addr_eq(decoder, icons::decode_spoiler as Decoder) {
+        icons::decode_spoiler_ref(bytes.as_slice())
+    } else if std::ptr::fn_addr_eq(decoder, icons::decode_full_attachment as Decoder) {
+        icons::decode_full_attachment_ref(bytes.as_slice())
+    } else {
+        // Legacy artwork decoders take ownership of their buffer.
+        decoder(Arc::try_unwrap(bytes).unwrap_or_else(|bytes| bytes.as_ref().clone()))
+    }
 }
 
 pub(super) fn portrait_radius(size: Pixels, cx: &App) -> Pixels {
@@ -223,19 +322,7 @@ impl Workspace {
             let should_request = self
                 .image_cache
                 .lock()
-                .map(|cache| {
-                    match cache
-                        .entries
-                        .get(&(source.clone(), decode as *const () as usize))
-                        .and_then(|cell| cell.get())
-                    {
-                        Some((Some(_), _)) => false,
-                        Some((None, at)) => at.elapsed() > Duration::from_secs(30),
-                        None => !cache
-                            .entries
-                            .contains_key(&(source.clone(), decode as *const () as usize)),
-                    }
-                })
+                .map(|cache| cache.should_request(&source, decode))
                 .unwrap_or(false);
             if !should_request {
                 continue;
@@ -247,14 +334,7 @@ impl Workspace {
                     if revision != view.account_revision {
                         return;
                     }
-                    let removed = view
-                        .image_cache
-                        .lock()
-                        .map(|mut cache| cache.trim())
-                        .unwrap_or_default();
-                    for image in removed {
-                        cx.drop_image(image, None);
-                    }
+                    trim_images(&view.image_cache, cx);
                     for (index, message) in view.history.timeline.items().iter().enumerate() {
                         if view.author_avatar_source(
                             &message.author_id,
@@ -363,4 +443,62 @@ pub(super) fn owner_badge(cx: &gpui::App) -> impl gpui::IntoElement {
                 .text_color(accent),
         )
         .tooltip(|window, cx| Tooltip::new(crate::locale::tr("members.owner")).build(window, cx))
+}
+
+#[cfg(test)]
+mod decoded_cache_tests {
+    use super::*;
+    use crate::server_icons::{decode_attachment, decode_full_attachment, decode_spoiler};
+
+    fn picture() -> Arc<RenderImage> {
+        Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(8, 8))]))
+    }
+
+    #[test]
+    fn cache_tracks_recent_reads_and_separates_spoilers() {
+        let mut cache = ImageCache::default();
+        cache.seed("one", decode_attachment, picture());
+        cache.seed("two", decode_attachment, picture());
+        assert!(cache.get("one", decode_spoiler).is_none());
+        assert!(cache.get("one", decode_full_attachment).is_none());
+        assert!(cache.get("one", decode_attachment).is_some());
+        assert_eq!(cache.trim_to(256, 10).len(), 1);
+        assert!(cache.get("one", decode_attachment).is_some());
+        assert!(cache.get("two", decode_attachment).is_none());
+    }
+
+    #[test]
+    fn viewer_prefers_full_quality_and_counts_all_frames() {
+        let mut cache = ImageCache::default();
+        cache.seed("one", decode_attachment, picture());
+        let full = Arc::new(RenderImage::new(vec![
+            image::Frame::new(image::RgbaImage::new(8, 8)),
+            image::Frame::new(image::RgbaImage::new(8, 8)),
+        ]));
+        assert_eq!(decoded_bytes(&full), 512);
+        cache.seed("one", decode_full_attachment, full.clone());
+        assert!(Arc::ptr_eq(&cache.viewer_preview("one").unwrap(), &full));
+    }
+
+    #[test]
+    fn active_image_is_pinned_until_released() {
+        let mut cache = ImageCache::default();
+        let active = picture();
+        cache.seed("full", decode_full_attachment, active.clone());
+        assert!(cache.trim_to(0, 0).is_empty());
+        drop(active);
+        assert_eq!(cache.trim_to(0, 0).len(), 1);
+        assert!(cache.get("full", decode_full_attachment).is_none());
+    }
+
+    #[test]
+    fn same_source_and_variant_share_pending_cell() {
+        let mut cache = ImageCache::default();
+        let a = cache.cell("one".into(), decode_attachment);
+        let b = cache.cell("one".into(), decode_attachment);
+        let spoiler = cache.cell("one".into(), decode_spoiler);
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &spoiler));
+        assert!(cache.trim_to(0, 0).is_empty());
+    }
 }

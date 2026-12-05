@@ -426,6 +426,86 @@ impl FrameAppearance {
         Ok(())
     }
 }
+/// Relative duration, not playback FPS. Global and component factors compose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MotionKind { Global, Controls, Switches, Popups, Modals, Panels, Media, Tabs }
+
+impl MotionKind {
+    pub const ALL: [Self; 8] = [Self::Global, Self::Controls, Self::Switches,
+        Self::Popups, Self::Modals, Self::Panels, Self::Media, Self::Tabs];
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct MotionAppearance {
+    pub duration_percent: u16,
+    pub controls_percent: u16,
+    pub switches_percent: u16,
+    pub popups_percent: u16,
+    pub modals_percent: u16,
+    pub panels_percent: u16,
+    pub media_percent: u16,
+    pub tabs_percent: u16,
+}
+
+impl Default for MotionAppearance {
+    fn default() -> Self {
+        Self { duration_percent: 100, controls_percent: 100, switches_percent: 100,
+            popups_percent: 100, modals_percent: 100, panels_percent: 100,
+            media_percent: 100, tabs_percent: 100 }
+    }
+}
+
+impl MotionAppearance {
+    fn is_default(&self) -> bool { *self == Self::default() }
+
+    pub fn has_group_adjustments(&self) -> bool {
+        MotionKind::ALL.into_iter().any(|kind| kind != MotionKind::Global && self.percent(kind) != 100)
+    }
+
+    pub fn percent(&self, kind: MotionKind) -> u16 {
+        match kind {
+            MotionKind::Global => self.duration_percent,
+            MotionKind::Controls => self.controls_percent,
+            MotionKind::Switches => self.switches_percent,
+            MotionKind::Popups => self.popups_percent,
+            MotionKind::Modals => self.modals_percent,
+            MotionKind::Panels => self.panels_percent,
+            MotionKind::Media => self.media_percent,
+            MotionKind::Tabs => self.tabs_percent,
+        }
+    }
+
+    pub fn set_percent(&mut self, kind: MotionKind, value: u16) {
+        let value = value.clamp(50, 200);
+        *match kind {
+            MotionKind::Global => &mut self.duration_percent,
+            MotionKind::Controls => &mut self.controls_percent,
+            MotionKind::Switches => &mut self.switches_percent,
+            MotionKind::Popups => &mut self.popups_percent,
+            MotionKind::Modals => &mut self.modals_percent,
+            MotionKind::Panels => &mut self.panels_percent,
+            MotionKind::Media => &mut self.media_percent,
+            MotionKind::Tabs => &mut self.tabs_percent,
+        } = value;
+    }
+
+    pub fn duration(&self, kind: MotionKind, base_ms: u64) -> u64 {
+        let global = u64::from(self.duration_percent.clamp(50, 200));
+        let local = if kind == MotionKind::Global { 100 } else {
+            u64::from(self.percent(kind).clamp(50, 200))
+        };
+        (base_ms.saturating_mul(global).saturating_mul(local).saturating_add(5_000)) / 10_000
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if MotionKind::ALL.into_iter().any(|kind| !(50..=200).contains(&self.percent(kind))) {
+            return Err(tr("themes.motion.invalid_duration").into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Components {
@@ -436,6 +516,8 @@ pub(crate) struct Components {
     pub surfaces: SurfaceAppearance,
     #[serde(skip_serializing_if = "FrameAppearance::is_default")]
     pub frames: FrameAppearance,
+    #[serde(skip_serializing_if = "MotionAppearance::is_default")]
+    pub motion: MotionAppearance,
 }
 fn surface_defaults(style: &SurfaceAppearance) -> bool {
     *style == SurfaceAppearance::default()
@@ -446,6 +528,7 @@ impl Default for Components {
             controls: ControlAppearance::default(),
             surfaces: SurfaceAppearance::default(),
             frames: FrameAppearance::default(),
+            motion: MotionAppearance::default(),
             menu: PopupAppearance::default(),
             popover: PopupAppearance {
                 padding: 16,
@@ -460,7 +543,8 @@ impl Components {
         self.popover.validate()?;
         self.controls.validate()?;
         self.surfaces.validate()?;
-        self.frames.validate()
+        self.frames.validate()?;
+        self.motion.validate()
     }
 }
 
@@ -944,6 +1028,38 @@ pub(crate) fn columns(positions: PanelPositions, members: bool) -> Vec<Column> {
         columns.extend([Column::NavigationHandle, Column::Navigation]);
     }
     columns
+}
+
+#[cfg(test)]
+mod motion_appearance_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_preserve_legacy_theme_and_timings() {
+        let doc = paper();
+        let json = serde_json::to_value(&doc).unwrap();
+        assert!(json["components"].get("motion").is_none());
+        let restored: Document = serde_json::from_value(json).unwrap();
+        for kind in MotionKind::ALL {
+            assert_eq!(restored.components.motion.duration(kind, 180), 180);
+            assert_eq!(restored.components.motion.duration(kind, 0), 0);
+        }
+    }
+
+    #[test]
+    fn factors_compose_and_round_trip() {
+        let mut doc = paper();
+        doc.components.motion.set_percent(MotionKind::Global, 150);
+        doc.components.motion.set_percent(MotionKind::Media, 50);
+        assert_eq!(doc.components.motion.duration(MotionKind::Media, 200), 150);
+        assert_eq!(doc.components.motion.duration(MotionKind::Panels, 180), 270);
+        assert_eq!(doc.components.motion.duration(MotionKind::Global, 100), 150);
+        doc.validate().unwrap();
+        let restored: Document = serde_json::from_value(serde_json::to_value(&doc).unwrap()).unwrap();
+        assert_eq!(restored, doc);
+        doc.components.motion.media_percent = 201;
+        assert!(doc.validate().is_err());
+    }
 }
 
 #[cfg(test)]

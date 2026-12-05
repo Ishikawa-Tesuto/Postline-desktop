@@ -2036,6 +2036,7 @@ impl Workspace {
                 }),
             ("home-tab", tab as usize),
             cx.global::<AppearancePreferences>().options.animate_modals,
+            cx,
         );
         // The DM sidebar is the only conversation list. The home view owns
         // the friends management area; duplicating DMs to its right produced

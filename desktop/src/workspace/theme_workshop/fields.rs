@@ -154,6 +154,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Div {
         let (id, options) = match metric {
+            Metric::Motion(themes::MotionKind::Global) => ("workshop-quick-motion", [
+                ("themes.motion.fast", 75.), ("themes.motion.normal", 100.), ("themes.motion.smooth", 150.),
+            ]),
             Metric::Font => ("workshop-quick-font", [
                 ("themes.ux.small", 14.), ("themes.ux.medium", 16.), ("themes.ux.large", 20.),
             ]),
@@ -185,7 +188,11 @@ impl Workspace {
                     }))
                 }))
             .when(custom, |row| row.child(div().text_xs().text_color(muted).child(
-                crate::locale::tf!("themes.ux.custom_value", value = value as u16)
+                if matches!(metric, Metric::Motion(_)) {
+                    crate::locale::tf!("themes.motion.custom_percent", value = value as u16)
+                } else {
+                    crate::locale::tf!("themes.ux.custom_value", value = value as u16)
+                }
             )))
     }
 
@@ -199,7 +206,7 @@ impl Workspace {
     ) -> Div {
         let value = metric.value(&editor.draft);
         let dirty = metric.raw(&editor.draft) != metric.raw(&editor.original);
-        let units = if matches!(metric, Metric::Surface(SurfaceMetric::PanelLift | SurfaceMetric::ToolbarLift)) {
+        let units = if matches!(metric, Metric::Motion(_) | Metric::Surface(SurfaceMetric::PanelLift | SurfaceMetric::ToolbarLift)) {
             "%"
         } else if matches!(metric, Metric::Surface(_)) {
             "°"
@@ -244,5 +251,21 @@ impl Workspace {
                     }))
             ))
             .child(Slider::new(slider).horizontal().disabled(busy))
+            .when(matches!(metric, Metric::Motion(_)), |field| {
+                let Metric::Motion(kind) = metric else { return field; };
+                use themes::MotionKind;
+                let base: u64 = match kind {
+                    MotionKind::Global | MotionKind::Media => 200,
+                    MotionKind::Controls => 90,
+                    MotionKind::Switches => 120,
+                    MotionKind::Popups => editor.draft.components.menu.enter_ms.into(),
+                    MotionKind::Modals => 165,
+                    MotionKind::Panels => 180,
+                    MotionKind::Tabs => 115,
+                };
+                let effective = editor.draft.components.motion.duration(kind, base);
+                field.child(div().text_xs().text_color(Theme::global(cx).colors.muted_foreground)
+                    .child(crate::locale::tf!("themes.motion.duration_example", base = base, effective = effective)))
+            })
     }
 }

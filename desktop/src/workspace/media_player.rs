@@ -157,7 +157,7 @@ impl Workspace {
             open.view.update(cx, |player, cx| {
                 player.flight_anchor = player.anchors.get(&player.anchor_key, window);
                 player.expanded = true;
-                player.motion = Motion::new(animated, 200, 160);
+                player.motion = Motion::themed(cx, crate::appearance::themes::MotionKind::Media, animated, 200, 160);
                 player.focus.focus(window);
                 cx.notify();
             });
@@ -551,7 +551,7 @@ impl Player {
             kind,
             focus: cx.focus_handle(),
             expanded: false,
-            motion: Motion::new(false, 140, 110),
+            motion: Motion::themed(cx, crate::appearance::themes::MotionKind::Media, false, 140, 110),
             anchors,
             anchor_key,
             flight_anchor: None,

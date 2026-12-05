@@ -26,25 +26,59 @@ const ARTWORK_MAX_SIDE: u32 = 2048;
 const ATTACHMENT_MAX_SIDE: u32 = 8192;
 
 pub(crate) fn decode_icon(bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
-    decode_image(bytes, 96, 96, false, ARTWORK_MAX_SIDE)
+    decode_image(&bytes, 96, 96, false, ARTWORK_MAX_SIDE)
 }
 
 pub(crate) fn decode_banner(bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
-    decode_image(bytes, 768, 320, false, ARTWORK_MAX_SIDE)
+    decode_image(&bytes, 768, 320, false, ARTWORK_MAX_SIDE)
 }
 
 pub(crate) fn decode_attachment(bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
+    decode_attachment_ref(&bytes)
+}
+
+pub(crate) fn decode_attachment_ref(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let _perf = gpui::postline_perf::span("media.decode.preview");
     decode_image(bytes, 768, 320, false, ATTACHMENT_MAX_SIDE)
 }
 
-pub(crate) fn decode_full_gif(bytes: &[u8]) -> Option<Arc<RenderImage>> {
-    decode_gif(bytes, ARTWORK_MAX_SIDE, ARTWORK_MAX_SIDE, false)
+/// The viewer's quality variant. Kept separate from reduced chat thumbnails.
+/// Both are keyed by the same source, but never confuse a blurred preview
+/// with a full-quality image.
+pub(crate) fn decode_full_attachment(bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
+    decode_full_attachment_ref(&bytes)
+}
+
+pub(crate) fn decode_full_attachment_ref(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let _perf = gpui::postline_perf::span("media.decode.full");
+    decode_image(bytes, 4096, 4096, false, ATTACHMENT_MAX_SIDE)
 }
 
 /// Decoded off the UI thread and independently cached by image decoder identity.
 /// The Gaussian blur changes pixels, never the image's aspect ratio.
 pub(crate) fn decode_spoiler(bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
+    decode_spoiler_ref(&bytes)
+}
+
+pub(crate) fn decode_spoiler_ref(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let _perf = gpui::postline_perf::span("media.decode.spoiler");
     decode_image(bytes, 768, 320, true, ATTACHMENT_MAX_SIDE)
+}
+
+/// Composer previews are already in BGRA. Blur each channel independently
+/// and preserve the frame delay; no second source decode is needed.
+pub(crate) fn blur_attachment_preview(image: &RenderImage) -> Option<Arc<RenderImage>> {
+    let _perf = gpui::postline_perf::span("media.blur.preview");
+    let mut frames = Vec::with_capacity(image.frame_count());
+    for index in 0..image.frame_count() {
+        let size = image.size(index);
+        let pixels = image::RgbaImage::from_raw(
+            u32::from(size.width), u32::from(size.height), image.as_bytes(index)?.to_vec(),
+        )?;
+        let pixels = image::imageops::blur(&pixels, 27.0);
+        frames.push(Frame::from_parts(pixels, 0, 0, image.delay(index)));
+    }
+    (!frames.is_empty()).then(|| Arc::new(RenderImage::new(frames)))
 }
 
 // Keep GIF frame delays so profiles, server icons and banners animate natively in GPUI.
@@ -78,17 +112,17 @@ fn decode_gif(bytes: &[u8], width: u32, height: u32, blurred: bool) -> Option<Ar
 }
 
 fn decode_image(
-    bytes: Vec<u8>,
+    bytes: &[u8],
     width: u32,
     height: u32,
     blurred: bool,
     max_source_side: u32,
 ) -> Option<Arc<RenderImage>> {
-    let mut reader = ImageReader::new(Cursor::new(bytes.as_slice()))
+    let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
     if reader.format()? == ImageFormat::Gif {
-        let animated = decode_gif(&bytes, width, height, blurred);
+        let animated = decode_gif(bytes, width.min(ARTWORK_MAX_SIDE), height.min(ARTWORK_MAX_SIDE), blurred);
         if animated.is_some() || max_source_side == ARTWORK_MAX_SIDE {
             return animated;
         }
@@ -103,7 +137,15 @@ fn decode_image(
         24 * 1024 * 1024
     });
     reader.limits(limits);
-    let mut pixels = reader.decode().ok()?.thumbnail(width, height).into_rgba8();
+    let decoded = reader.decode().ok()?;
+    // Do not upscale a small original just to make a "thumbnail". The exact
+    // original-resolution RenderImage can also be used by the viewer.
+    let mut pixels = if max_source_side == ATTACHMENT_MAX_SIDE
+        && decoded.width() <= width && decoded.height() <= height {
+        decoded.into_rgba8()
+    } else {
+        decoded.thumbnail(width, height).into_rgba8()
+    };
     if blurred {
         pixels = image::imageops::blur(&pixels, 27.0);
     }

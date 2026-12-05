@@ -45,6 +45,7 @@ enum Metric {
     Control(ControlMetric),
     Surface(SurfaceMetric),
     Frame(themes::FrameTarget),
+    Motion(themes::MotionKind),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SurfaceMetric { CanvasAngle, PanelAngle, ToolbarAngle, PanelLift, ToolbarLift }
@@ -73,6 +74,7 @@ pub(super) struct Workshop {
     dark: bool,
     section: Section,
     advanced: bool,
+    motion_detail: Option<themes::MotionKind>,
     picker: Option<usize>,
     delete_target: Option<String>,
     hue: f32,
@@ -97,14 +99,15 @@ enum Section {
     Controls,
     Menus,
     Popovers,
+    Motion,
 }
 
 impl Section {
-    const ALL: [Self; 8] = [
-        Self::Palette, Self::Surfaces, Self::Geometry, Self::Frames, Self::Layout, Self::Controls, Self::Menus, Self::Popovers,
+    const ALL: [Self; 9] = [
+        Self::Palette, Self::Surfaces, Self::Geometry, Self::Frames, Self::Layout, Self::Controls, Self::Menus, Self::Popovers, Self::Motion,
     ];
 
-    const BASIC: [Self; 3] = [Self::Palette, Self::Geometry, Self::Layout];
+    const BASIC: [Self; 4] = [Self::Palette, Self::Geometry, Self::Motion, Self::Layout];
 
     fn visible(advanced: bool) -> &'static [Self] {
         if advanced { &Self::ALL } else { &Self::BASIC }
@@ -120,6 +123,7 @@ impl Section {
             Self::Controls => "themes.controls",
             Self::Menus => "themes.menus",
             Self::Popovers => "themes.popovers",
+            Self::Motion => "themes.motion.section",
         })
     }
 
@@ -128,6 +132,7 @@ impl Section {
             Metric::Radius | Metric::LargeRadius | Metric::MediaRadius | Metric::FrameRadius | Metric::Presence | Metric::Font => self == Self::Geometry,
             Metric::Width(_) => self == Self::Layout,
             Metric::Frame(_) => self == Self::Frames,
+            Metric::Motion(_) => self == Self::Motion,
             Metric::Control(_) => self == Self::Controls,
             Metric::Surface(_) => self == Self::Surfaces,
             Metric::Popup(true, _) => self == Self::Menus,
@@ -216,6 +221,7 @@ impl Editor {
             metrics.push(Metric::Surface(metric));
         }
         metrics.extend(themes::FrameTarget::ALL.map(Metric::Frame));
+        metrics.extend(themes::MotionKind::ALL.map(Metric::Motion));
         let id = document.id.clone();
         let sliders = metrics
             .into_iter()
@@ -801,6 +807,7 @@ impl Workspace {
         let dirty = document != editor.original;
         let wide = window.viewport_size().width >= px(1100.);
         let sections = Section::visible(state.advanced);
+        let motion_detail = state.motion_detail.unwrap_or(themes::MotionKind::Global);
         let color_indices: Vec<_> = if !state.advanced && state.section == Section::Palette {
             // Start with recognizable surfaces and text, not interaction-state tokens.
             [0, 1, 2, 7, 8, 9].to_vec()
@@ -833,7 +840,7 @@ impl Workspace {
                         )
                     }),
             )
-            .child(div().text_sm().text_color(colors.muted_foreground).child(tr("themes.ux.palette_mode")))
+            .when(state.section != Section::Motion, |body| body.child(div().text_sm().text_color(colors.muted_foreground).child(tr("themes.ux.palette_mode")))
             .child(controls::segmented_control(
                 "workshop-mode",
                 [
@@ -851,7 +858,7 @@ impl Workspace {
                             cx.notify();
                         }))
                 },
-            ))
+            )))
             .child(
                 div().flex().items_center().gap_2()
                     .child(div().flex_1().min_w(px(0.)).text_base().font_weight(gpui::FontWeight::SEMIBOLD).child(state.section.label()))
@@ -873,15 +880,32 @@ impl Workspace {
             .when(state.section == Section::Surfaces, |content| content.child(
                 div().text_sm().text_color(colors.muted_foreground).child(tr("themes.surfaces_description"))
             ))
-            .when(!state.advanced, |body| body.child(
+            .when(!state.advanced && state.section != Section::Motion, |body| body.child(
                 div().text_sm().text_color(colors.muted_foreground).child(tr(match state.section {
                     Section::Geometry => "themes.ux.geometry_help",
                     Section::Layout => "themes.ux.layout_help",
                     _ => "themes.ux.color_help",
                 }))
             ))
+            .when(state.section == Section::Motion, |body| body
+                .child(div().text_sm().text_color(colors.muted_foreground).child(tr("themes.motion.help")))
+                .child(self.workshop_quick_metric(editor, Metric::Motion(themes::MotionKind::Global), busy, cx))
+                .when(document.components.motion.has_group_adjustments(), |body| body.child(
+                    div().text_xs().text_color(colors.muted_foreground).child(tr("themes.motion.group_adjustments"))))
+                .when(state.advanced, |body| body
+                    .child(div().text_xs().text_color(colors.muted_foreground).child(tr("themes.motion.advanced_help")))
+                    .child(controls::segmented_control("workshop-motion-detail",
+                        themes::MotionKind::ALL.map(|kind| (Metric::Motion(kind).label(), motion_detail == kind)), cx,
+                        |index, button| button.disabled(busy).on_click(cx.listener(move |view, _, _, cx| {
+                            view.theme_workshop.motion_detail = Some(themes::MotionKind::ALL[index]);
+                            cx.notify();
+                        })))))
+                .when(!cx.global::<AppearancePreferences>().options.animate_modals, |body| body
+                    .child(div().text_sm().text_color(colors.muted_foreground).child(tr("themes.motion.disabled_hint")))))
             .when(state.advanced, |body| body.children(editor.sliders.iter().filter_map(|(metric, slider)| {
-                state.section.includes(*metric).then(|| self.workshop_metric(editor, *metric, slider, busy, cx))
+                (state.section.includes(*metric)
+                    && (state.section != Section::Motion || *metric == Metric::Motion(motion_detail)))
+                    .then(|| self.workshop_metric(editor, *metric, slider, busy, cx))
             })))
             .when(!state.advanced && state.section == Section::Geometry, |body| {
                 body.child(self.workshop_quick_metric(editor, Metric::Radius, busy, cx))
@@ -1107,6 +1131,7 @@ impl Workspace {
                 .child(self.theme_layout_preview(&preview_document, preview_dark, window.viewport_size().width.into()))
                 .into_any_element(),
             Section::Controls | Section::Menus | Section::Popovers => self.workbench_body(cx),
+            Section::Motion => self.motion_preview(cx),
         };
         let preview = div()
             .id("workshop-preview-pane")
@@ -1463,8 +1488,8 @@ mod workshop_ux_tests {
     use super::*;
     #[test]
     fn basic_mode_exposes_common_tasks_and_advanced_retains_all_sections() {
-        assert_eq!(Section::visible(false).len(), 3);
-        assert_eq!(Section::visible(true).len(), 8);
+        assert_eq!(Section::visible(false).len(), 4);
+        assert_eq!(Section::visible(true).len(), 9);
         assert!(Section::visible(false).iter().all(|section| Section::visible(true).contains(section)));
         assert!(!Workshop::default().advanced);
     }

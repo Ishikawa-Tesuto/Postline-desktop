@@ -12,7 +12,7 @@ impl Section {
             Self::Popovers => base + 4..base + 8,
             Self::Controls => base + 8..SURFACE_COLOR_START,
             Self::Surfaces => SURFACE_COLOR_START..COLOR_COUNT,
-            Self::Layout | Self::Geometry | Self::Frames => 0..0,
+            Self::Layout | Self::Geometry | Self::Frames | Self::Motion => 0..0,
         }
     }
 }
@@ -32,6 +32,7 @@ impl Metric {
             Self::Control(ControlMetric::Padding) => (0., 20.),
             Self::Surface(SurfaceMetric::PanelLift | SurfaceMetric::ToolbarLift) => (0., 100.),
             Self::Surface(_) => (0., 360.),
+            Self::Motion(_) => (50., 200.),
         }
     }
 
@@ -45,6 +46,7 @@ impl Metric {
             Self::Font => document.geometry.font_size.into(),
             Self::Width(panel) => document.layout.widths.get(panel),
             Self::Frame(target) => return document.components.frames.get(target).map(f32::from),
+            Self::Motion(kind) => document.components.motion.percent(kind).into(),
             Self::Surface(metric) => {
                 let style = &document.components.surfaces;
                 match metric {
@@ -103,6 +105,7 @@ impl Metric {
             Self::Font => document.geometry.font_size = number as u8,
             Self::Width(panel) => document.layout.widths.set(panel, number),
             Self::Frame(target) => document.components.frames.set(target, value.map(|v| v as u8)),
+            Self::Motion(kind) => document.components.motion.set_percent(kind, value.unwrap_or(100.) as u16),
             Self::Surface(metric) => {
                 let style = &mut document.components.surfaces;
                 match metric {
@@ -146,6 +149,16 @@ impl Metric {
             Self::Font => "themes.font_size",
             Self::Width(panel) => return panel_label(panel),
             Self::Frame(target) => return target.label(),
+            Self::Motion(kind) => match kind {
+                themes::MotionKind::Global => "themes.motion.tempo",
+                themes::MotionKind::Controls => "themes.motion.controls",
+                themes::MotionKind::Switches => "themes.motion.switches",
+                themes::MotionKind::Popups => "themes.motion.popups",
+                themes::MotionKind::Modals => "themes.motion.modals",
+                themes::MotionKind::Panels => "themes.motion.panels",
+                themes::MotionKind::Media => "themes.motion.media",
+                themes::MotionKind::Tabs => "themes.motion.tabs",
+            },
             Self::Surface(metric) => match metric {
                 SurfaceMetric::CanvasAngle => "themes.canvas_gradient_angle",
                 SurfaceMetric::PanelAngle => "themes.panel_gradient_angle",
@@ -256,6 +269,25 @@ pub(super) fn preview_document(mut draft: Document, fallback: &Document) -> Docu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_metrics_have_percent_units_and_no_palette_values() {
+        let mut document = themes::paper();
+        let global = Metric::Motion(themes::MotionKind::Global);
+        let media = Metric::Motion(themes::MotionKind::Media);
+        assert_eq!(global.range(), (50., 200.));
+        assert!(Section::Motion.color_range().is_empty());
+        assert!(Section::Motion.includes(global));
+        assert!(!Section::Geometry.includes(media));
+        global.set(&mut document, Some(75.));
+        media.set(&mut document, Some(150.));
+        assert_eq!(global.value(&document), 75.);
+        assert_eq!(media.value(&document), 150.);
+        assert_eq!(document.components.motion.duration(themes::MotionKind::Media, 200), 225);
+        assert!(document.components.motion.has_group_adjustments());
+        media.set(&mut document, None);
+        assert!(!document.components.motion.has_group_adjustments());
+    }
 
     #[test]
     fn surface_metrics_and_optional_palette_preserve_inheritance() {

@@ -308,15 +308,12 @@ impl Workspace {
                         .spawn_blocking(move || {
                             let (name, mime, bytes) = input.read()?;
                             let preview = if mime.starts_with("image/") {
-                                crate::server_icons::decode_attachment(bytes.clone())
+                                crate::server_icons::decode_attachment_ref(&bytes)
                             } else {
                                 None
                             };
-                            let blurred_preview = if mime.starts_with("image/") {
-                                crate::server_icons::decode_spoiler(bytes.clone())
-                            } else {
-                                None
-                            };
+                            let blurred_preview = preview.as_deref()
+                                .and_then(crate::server_icons::blur_attachment_preview);
                             Ok::<_, anyhow::Error>((name, mime, bytes, preview, blurred_preview))
                         })
                         .await??;
@@ -376,11 +373,17 @@ impl Workspace {
                             view.attachments.downloads.seed(media.source(), bytes);
                             media.spoiler = p.spoiler;
                             if let Some(image) = p.preview {
+                                if let Ok(mut cache) = view.image_cache.lock() {
+                                    cache.seed(media.source(), crate::server_icons::decode_attachment, image.clone());
+                                }
                                 view.attachments
                                     .previews
                                     .insert(media.source().into(), image);
                             }
                             if let Some(image) = p.blurred_preview {
+                                if let Ok(mut cache) = view.image_cache.lock() {
+                                    cache.seed(media.source(), crate::server_icons::decode_spoiler, image.clone());
+                                }
                                 view.attachments
                                     .blurred_previews
                                     .insert(media.source().into(), image);
@@ -395,6 +398,7 @@ impl Workspace {
                         Ok(None) => {}
                         Err(e) => pending[index].error = Some(e.to_string()),
                     }
+                    super::people::trim_images(&view.image_cache, cx);
                     cx.notify();
                 });
             }

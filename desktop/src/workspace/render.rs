@@ -501,7 +501,7 @@ impl Workspace {
         }
         let animated = cx.global::<crate::appearance::AppearancePreferences>().options.animate_modals
             && !self.layout_editor.editing();
-        self.dock_reveal.sync(self.voice.phase != super::voice::Phase::Disconnected, animated);
+        self.dock_reveal.sync(self.voice.phase != super::voice::Phase::Disconnected, animated, super::motion::panel_timings(cx));
     }
 
     fn workspace(&mut self, window: &Window, surface: gpui::EntityId, cx: &mut Context<Self>) -> impl IntoElement {
@@ -512,7 +512,7 @@ impl Workspace {
         let animated = self.has_member_panel()
             && cx.global::<crate::appearance::AppearancePreferences>().options.animate_modals
             && !self.layout_editor.editing();
-        self.members_reveal.sync(show_members, animated);
+        self.members_reveal.sync(show_members, animated, super::motion::panel_timings(cx));
         let progress = self.members_reveal.frame(window, surface, None);
         let members = progress > 0.;
         let left_panel = if self.server.is_some() {

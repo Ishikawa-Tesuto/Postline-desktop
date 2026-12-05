@@ -15,7 +15,7 @@ use gpui_component::Disableable;
 use std::{
     io::{Cursor, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 #[derive(Clone, Debug)]
@@ -120,6 +120,7 @@ pub(super) struct Viewer {
     session: Option<postline_core::Session>,
     runtime: tokio::runtime::Handle,
     cache: super::media_cache::Cache,
+    decoded: Arc<Mutex<super::people::ImageCache>>,
     preview: Option<Arc<RenderImage>>,
     focus: FocusHandle,
     loaded: Option<Arc<Loaded>>,
@@ -136,62 +137,89 @@ pub(super) struct Viewer {
     // current authorized message on each navigation action.
     gallery: Option<(usize, usize)>,
 }
-fn decode(bytes: impl Into<super::media_cache::Bytes>) -> anyhow::Result<Loaded> {
-    let bytes = bytes.into();
-    let reader = image::ImageReader::new(Cursor::new(bytes.as_slice())).with_guessed_format()?;
-    let format = match reader.format() {
+fn image_format(bytes: &[u8]) -> anyhow::Result<gpui::ImageFormat> {
+    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    Ok(match reader.format() {
         Some(image::ImageFormat::Png) => gpui::ImageFormat::Png,
         Some(image::ImageFormat::Jpeg) => gpui::ImageFormat::Jpeg,
         Some(image::ImageFormat::WebP) => gpui::ImageFormat::Webp,
         Some(image::ImageFormat::Gif) => gpui::ImageFormat::Gif,
         _ => anyhow::bail!(tr("viewer.unsupported_image")),
-    };
-    let mut reader = reader;
+    })
+}
+
+fn image_metadata(bytes: &[u8]) -> anyhow::Result<(gpui::ImageFormat, u32, u32)> {
+    let format = image_format(bytes)?;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(96 * 1024 * 1024);
     reader.limits(limits);
-    let image = reader.decode()?;
-    let (width, height) = (image.width() as f32, image.height() as f32);
-    let mut pixels = image.thumbnail(4096, 4096).into_rgba8();
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-    let animation = if matches!(format, gpui::ImageFormat::Gif) {
-        crate::server_icons::decode_full_gif(&bytes)
-    } else {
-        None
-    };
-    let rendered =
-        animation.unwrap_or_else(|| Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])));
-    Ok(Loaded {
-        bytes,
-        image: rendered,
-        format,
-        width,
-        height,
-    })
+    let (width, height) = reader.into_dimensions()?;
+    anyhow::ensure!(width > 0 && height > 0 && width <= 8192 && height <= 8192,
+        tr("viewer.unsupported_image"));
+    Ok((format, width, height))
 }
+
+fn viewer_decoder(format: &gpui::ImageFormat, width: u32, height: u32) -> super::people::Decoder {
+    // Static originals that already fit the chat preview need neither a
+    // second decode nor a second GPU image ID. GIFs may need larger frames.
+    if *format != gpui::ImageFormat::Gif && width <= 768 && height <= 320 {
+        icons::decode_attachment
+    } else {
+        icons::decode_full_attachment
+    }
+}
+
+#[cfg(test)]
+fn decode(bytes: impl Into<super::media_cache::Bytes>) -> anyhow::Result<Loaded> {
+    let bytes = bytes.into();
+    let (format, width, height) = image_metadata(bytes.as_slice())?;
+    let image = super::people::decode_shared(bytes.clone(), viewer_decoder(&format, width, height))
+        .ok_or_else(|| anyhow::anyhow!("{}", tr("viewer.unsupported_image")))?;
+    Ok(Loaded { bytes, image, format, width: width as f32, height: height as f32 })
+}
+
 async fn load(
     cache: super::media_cache::Cache,
+    decoded: Arc<Mutex<super::people::ImageCache>>,
     api: postline_core::Api,
     session: Option<postline_core::Session>,
     runtime: tokio::runtime::Handle,
     source: String,
 ) -> anyhow::Result<Arc<Loaded>> {
-    let bytes = runtime
-        .spawn(async move { cache.download(&api, session.as_ref(), &source).await })
-        .await??;
-    Ok(Arc::new(
-        runtime.spawn_blocking(move || decode(bytes)).await??,
-    ))
+    let _perf = gpui::postline_perf::span("media.viewer.load");
+    runtime.spawn(async move {
+        let bytes = cache.download(&api, session.as_ref(), &source).await?;
+        let header = bytes.clone();
+        let (format, width, height) = tokio::task::spawn_blocking(move || image_metadata(header.as_slice())).await??;
+        let decoder = viewer_decoder(&format, width, height);
+        let (cell, slots) = {
+            let mut cache = decoded.lock().map_err(|_| anyhow::anyhow!("decoded image cache poisoned"))?;
+            let slots = cache.viewer_slots.clone();
+            (cache.cell(source, decoder), slots)
+        };
+        if cell.get().is_some_and(|(image, _)| image.is_some()) {
+            let _hit = gpui::postline_perf::span("media.decoded.hit");
+        }
+        let (image, _) = cell.get_or_init(|| async {
+            let image = async {
+                let _permit = slots.acquire().await.ok()?;
+                let bytes = bytes.clone();
+                tokio::task::spawn_blocking(move || super::people::decode_shared(bytes, decoder)).await.ok()?
+            }.await;
+            (image, std::time::Instant::now())
+        }).await;
+        let image = image.clone().ok_or_else(|| anyhow::anyhow!("{}", tr("viewer.unsupported_image")))?;
+        Ok::<_, anyhow::Error>(Arc::new(Loaded { bytes, image, format, width: width as f32, height: height as f32 }))
+    }).await?
 }
 // GPUI's native image payload on supported platforms should always be real PNG.
 #[cfg(any(test, not(target_os = "linux")))]
-fn clipboard(loaded: &Loaded) -> anyhow::Result<ClipboardItem> {
+fn clipboard(bytes: &[u8]) -> anyhow::Result<ClipboardItem> {
     let mut reader =
-        image::ImageReader::new(Cursor::new(loaded.bytes.as_ref())).with_guessed_format()?;
+        image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
@@ -209,13 +237,13 @@ fn clipboard(loaded: &Loaded) -> anyhow::Result<ClipboardItem> {
 /// GPUI 0.2.2's Linux clipboard currently does not advertise image/png.
 /// Keep an arboard owner alive so a second process can actually paste pixels.
 #[cfg(target_os = "linux")]
-fn native_clipboard(loaded: &Loaded) -> anyhow::Result<()> {
+fn native_clipboard(bytes: &[u8]) -> anyhow::Result<()> {
     use std::borrow::Cow;
     use std::sync::{Mutex, OnceLock};
 
     static OWNER: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
     let mut reader =
-        image::ImageReader::new(Cursor::new(loaded.bytes.as_ref())).with_guessed_format()?;
+        image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
@@ -242,15 +270,15 @@ fn native_clipboard(loaded: &Loaded) -> anyhow::Result<()> {
 
 // Returning None means the native clipboard has already been written: do NOT
 // call GPUI afterwards, as that replaces the actual Linux image MIME payload.
-fn copy_for_platform(loaded: &Loaded) -> anyhow::Result<Option<ClipboardItem>> {
+fn copy_for_platform(bytes: &[u8]) -> anyhow::Result<Option<ClipboardItem>> {
     #[cfg(target_os = "linux")]
     {
-        native_clipboard(loaded)?;
+        native_clipboard(bytes)?;
         Ok(None)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Ok(Some(clipboard(loaded)?))
+        Ok(Some(clipboard(bytes)?))
     }
 }
 fn file_name(name: &str, format: &gpui::ImageFormat) -> String {
@@ -362,8 +390,8 @@ impl Workspace {
         let session = self.session.clone();
         let runtime = self.runtime.clone();
         let cache = self.attachments.downloads.clone();
-        let preview = self.image_cache.lock().ok().and_then(|cache|
-            cache.get(&source.source, crate::server_icons::decode_attachment));
+        let preview = self.image_cache.lock().ok().and_then(|mut cache|
+            cache.viewer_preview(&source.source));
         let key = source.anchor_key(self.account_revision);
         let flight_anchor = key.as_ref().and_then(|key| self.media_anchors.get(key, window));
         // Leave the original layout intact, but do not show a second bright
@@ -375,6 +403,7 @@ impl Workspace {
             session,
             runtime,
             cache,
+            decoded: self.image_cache.clone(),
             preview,
             focus: cx.focus_handle(),
             loaded: None,
@@ -383,8 +412,8 @@ impl Workspace {
             pan: point(0., 0.),
             drag: None,
             saving: false,
-            motion: Motion::new(animated, 200, 160),
-            picture_motion: Motion::new(false, 130, 0),
+            motion: Motion::themed(cx, crate::appearance::themes::MotionKind::Media, animated, 200, 160),
+            picture_motion: Motion::themed(cx, crate::appearance::themes::MotionKind::Media, false, 130, 0),
             flight_anchor,
             generation: 0,
             gallery,
@@ -430,8 +459,8 @@ impl Workspace {
             return;
         };
         let source = images[next].clone();
-        let preview = self.image_cache.lock().ok().and_then(|cache|
-            cache.get(&source.source, crate::server_icons::decode_attachment));
+        let preview = self.image_cache.lock().ok().and_then(|mut cache|
+            cache.viewer_preview(&source.source));
         let animated = cx.global::<AppearancePreferences>().options.animate_modals;
         let key = source.anchor_key(self.account_revision).filter(|key|
             animated && preview.is_some() && self.media_anchors.get(key, window).is_some());
@@ -531,8 +560,8 @@ impl Workspace {
         let runtime = self.runtime.clone();
         cx.spawn(async move |view, cx| {
             let result = async {
-                let loaded = load(cache, api, session, runtime.clone(), source.source).await?;
-                Ok::<_, anyhow::Error>(runtime.spawn_blocking(move || copy_for_platform(&loaded)).await??)
+                let bytes = runtime.spawn(async move { cache.download(&api, session.as_ref(), &source.source).await }).await??;
+                Ok::<_, anyhow::Error>(runtime.spawn_blocking(move || copy_for_platform(bytes.as_slice())).await??)
             }
             .await;
             let _ = view.update(cx, |view, cx| {
@@ -609,8 +638,11 @@ impl Workspace {
         let runtime = self.runtime.clone();
         cx.spawn_in(window, async move |view, cx| {
             let result = async {
-                let loaded = load(cache, api, session, runtime.clone(), source.source).await?;
-                let name = file_name(&source.name, &loaded.format);
+                let media_source = source.source;
+                let bytes = runtime.spawn(async move { cache.download(&api, session.as_ref(), &media_source).await }).await??;
+                let header = bytes.clone();
+                let format = runtime.spawn_blocking(move || image_format(header.as_slice())).await??;
+                let name = file_name(&source.name, &format);
                 let dialog = view.update_in(cx, |view, _, cx| {
                     if view.account_revision != revision {
                         return None;
@@ -624,7 +656,7 @@ impl Workspace {
                     return Ok(());
                 };
                 runtime
-                    .spawn_blocking(move || save(&path, &loaded.bytes))
+                    .spawn_blocking(move || save(&path, &bytes))
                     .await??;
                 Ok::<_, anyhow::Error>(())
             }
@@ -708,11 +740,19 @@ impl Focusable for Viewer {
 impl Viewer {
     fn release(&mut self, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
-        if let Some(loaded) = self.loaded.take() {
-            let image = loaded.image.clone();
-            // Defer release until the current window/atlas is back in App.
-            cx.defer(move |cx| cx.drop_image(image, None));
-        }
+        self.loaded = None;
+        self.preview = None;
+        // A closed viewer must not delete an image still cached for reopening
+        // or shared by the chat. The account-scoped LRU owns atlas eviction.
+        let decoded = self.decoded.clone();
+        // The last rendered GPUI frame may still pin the outgoing image.
+        // A one-shot follow-up after the transition can reclaim it without
+        // asking for animation frames or polling in idle.
+        let timer = cx.background_executor().timer(std::time::Duration::from_millis(120));
+        cx.spawn(async move |_, cx| {
+            timer.await;
+            let _ = cx.update(|cx| super::people::trim_images(&decoded, cx));
+        }).detach();
     }
 
     fn switch_image(&mut self, source: Source, preview: Option<Arc<RenderImage>>,
@@ -731,27 +771,28 @@ impl Viewer {
         self.zoom = 1.;
         self.pan = point(0., 0.);
         self.drag = None;
-        self.picture_motion = Motion::new(animated && self.preview.is_some(), 130, 0);
+        self.picture_motion = Motion::themed(cx, crate::appearance::themes::MotionKind::Media, animated && self.preview.is_some(), 130, 0);
         self.load(cx);
         cx.notify();
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
         let cache = self.cache.clone();
+        let decoded = self.decoded.clone();
         let api = self.api.clone();
         let session = self.session.clone();
         let runtime = self.runtime.clone();
         let source = self.source.source.clone();
         let generation = self.generation;
         cx.spawn(async move |view, cx| {
-            let result = load(cache, api, session, runtime, source).await;
+            let result = load(cache, decoded.clone(), api, session, runtime, source).await;
             let _ = view.update(cx, |view, cx| {
                 if view.generation != generation { return; }
                 match result {
                     Ok(image) => {
                         if view.preview.is_none() {
                             let animated = cx.global::<AppearancePreferences>().options.animate_modals;
-                            view.picture_motion = Motion::new(animated && !view.motion.closing(), 130, 0);
+                            view.picture_motion = Motion::themed(cx, crate::appearance::themes::MotionKind::Media, animated && !view.motion.closing(), 130, 0);
                             // A late download must not pop into a closing viewer.
                             if view.motion.closing() {
                                 let _ = view.picture_motion.close(false);
@@ -763,6 +804,7 @@ impl Viewer {
                 }
                 cx.notify();
             });
+            let _ = cx.update(|cx| super::people::trim_images(&decoded, cx));
         })
         .detach();
     }
@@ -848,7 +890,7 @@ impl Viewer {
         let Some(loaded) = self.loaded.clone() else {
             return;
         };
-        let task = self.runtime.spawn_blocking(move || copy_for_platform(&loaded));
+        let task = self.runtime.spawn_blocking(move || copy_for_platform(loaded.bytes.as_slice()));
         cx.spawn(async move |view, cx| {
             let result = async { task.await? }.await;
             let _ = view.update(cx, |view, cx| {
@@ -1208,6 +1250,26 @@ mod tests {
         assert_eq!(safe_attachment_name(".gitignore"), ".gitignore");
     }
     #[test]
+    fn small_static_images_use_the_chat_variant() {
+        assert!(std::ptr::fn_addr_eq(viewer_decoder(&gpui::ImageFormat::Png, 768, 320),
+            icons::decode_attachment as super::super::people::Decoder));
+        assert!(std::ptr::fn_addr_eq(viewer_decoder(&gpui::ImageFormat::Png, 769, 320),
+            icons::decode_full_attachment as super::super::people::Decoder));
+        assert!(std::ptr::fn_addr_eq(viewer_decoder(&gpui::ImageFormat::Gif, 100, 100),
+            icons::decode_full_attachment as super::super::people::Decoder));
+    }
+
+    #[test]
+    fn small_original_is_not_upscaled_in_preview() {
+        let mut encoded = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(37, 23))
+            .write_to(&mut encoded, image::ImageFormat::Png).unwrap();
+        let loaded = decode(encoded.into_inner()).unwrap();
+        let size = loaded.image.size(0);
+        assert_eq!((u32::from(size.width), u32::from(size.height)), (37, 23));
+    }
+
+    #[test]
     fn decoding_is_bounded_and_rejects_non_images() {
         assert!(decode(b"not an image".to_vec()).is_err());
     }
@@ -1224,7 +1286,7 @@ mod clipboard_tests {
             .write_to(&mut encoded, image::ImageFormat::WebP)
             .unwrap();
         let loaded = decode(encoded.into_inner()).unwrap();
-        let item = clipboard(&loaded).unwrap();
+        let item = clipboard(loaded.bytes.as_slice()).unwrap();
         let gpui::ClipboardEntry::Image(image) = &item.entries()[0] else {
             panic!("missing clipboard image")
         };

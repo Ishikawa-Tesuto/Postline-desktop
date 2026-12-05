@@ -248,6 +248,10 @@ impl DerefMut for Stateful<Img> {
 
 /// The image state between frames
 struct ImgState {
+    // Pin the RenderImage for stateful images whose paint commands may be
+    // reused from a cached view. Image-cache eviction must not free a tile
+    // still referenced by the currently rendered frame.
+    image: Option<Arc<RenderImage>>,
     frame_index: usize,
     last_frame_time: Option<Instant>,
     started_loading: Option<(Instant, Task<()>)>,
@@ -286,13 +290,12 @@ impl Element for Img {
         window.with_optional_element_state(global_id, |state, window| {
             let mut state = state.map(|state| {
                 state.unwrap_or(ImgState {
+                    image: None,
                     frame_index: 0,
                     last_frame_time: None,
                     started_loading: None,
                 })
             });
-
-            let frame_index = state.as_ref().map(|state| state.frame_index).unwrap_or(0);
 
             let layout_id = self.interactivity.request_layout(
                 global_id,
@@ -312,6 +315,13 @@ impl Element for Img {
                         Some(Ok(data)) => {
                             if let Some(state) = &mut state {
                                 let frame_count = data.frame_count();
+                                if state.image.as_ref().is_none_or(|image| image.id != data.id)
+                                    || state.frame_index >= frame_count
+                                {
+                                    state.frame_index = 0;
+                                    state.last_frame_time = None;
+                                }
+                                state.image = Some(data.clone());
                                 if frame_count > 1 {
                                     let current_time = Instant::now();
                                     if let Some(last_frame_time) = state.last_frame_time {
@@ -332,7 +342,8 @@ impl Element for Img {
                                 state.started_loading = None;
                             }
 
-                            let image_size = data.render_size(frame_index);
+                            layout_state.frame_index = state.as_ref().map_or(0, |state| state.frame_index);
+                            let image_size = data.render_size(layout_state.frame_index);
                             style.aspect_ratio = Some(image_size.width / image_size.height);
 
                             if let Length::Auto = style.size.width {
@@ -375,10 +386,16 @@ impl Element for Img {
                             }
                             if let Some(state) = &mut state {
                                 state.started_loading = None;
+                                state.image = None;
+                                state.frame_index = 0;
+                                state.last_frame_time = None;
                             }
                         }
                         None => {
                             if let Some(state) = &mut state {
+                                state.image = None;
+                                state.frame_index = 0;
+                                state.last_frame_time = None;
                                 if let Some((started_loading, _)) = state.started_loading {
                                     if started_loading.elapsed() > LOADING_DELAY
                                         && let Some(loading) = self.style.loading.as_ref()
@@ -405,8 +422,6 @@ impl Element for Img {
                     window.request_layout(style, replacement_id, cx)
                 },
             );
-
-            layout_state.frame_index = frame_index;
 
             ((layout_id, layout_state), state)
         })
@@ -464,10 +479,11 @@ impl Element for Img {
                     window,
                     cx,
                 ) {
+                    let frame_index = layout_state.frame_index.min(data.frame_count().saturating_sub(1));
                     let new_bounds = self
                         .style
                         .object_fit
-                        .get_bounds(bounds, data.size(layout_state.frame_index));
+                        .get_bounds(bounds, data.size(frame_index));
                     // Cover can be much larger than its element. Conversely,
                     // Contain may be letterboxed. Round the actual visible image,
                     // not the oversized texture or the surrounding letterbox.
@@ -481,7 +497,7 @@ impl Element for Img {
                             frame,
                             corner_radii,
                             data,
-                            layout_state.frame_index,
+                            frame_index,
                             self.style.grayscale,
                         )
                         .log_err();

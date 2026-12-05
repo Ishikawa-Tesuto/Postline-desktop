@@ -91,6 +91,7 @@ impl Cache {
         let entry = self.entry(source);
         let result = entry
             .get_or_init(|| async {
+                let _perf = gpui::postline_perf::span("media.bytes.fetch");
                 fetch()
                     .await
                     .map(Arc::new)

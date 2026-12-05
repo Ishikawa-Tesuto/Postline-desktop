@@ -2,7 +2,7 @@
 //! keyboard activation and disabled-event handling; content colors are explicit
 //! so library hover defaults cannot leak into labels and icons.
 use crate::{
-    appearance::themes::{parse_hex, ThemeLibrary},
+    appearance::themes::{parse_hex, MotionKind, ThemeLibrary},
     locale::tr,
 };
 use gpui::{
@@ -18,8 +18,12 @@ use gpui_component::{
 /// Shared microinteraction timing. Use the existing interface animation
 /// preference so reduced motion disables these effects as well as popups.
 pub(crate) fn microinteraction_ms(cx: &App) -> u16 {
+    control_transition_ms(cx, MotionKind::Controls, 90)
+}
+
+fn control_transition_ms(cx: &App, kind: MotionKind, base: u64) -> u16 {
     if cx.global::<crate::appearance::AppearancePreferences>().options.animate_modals {
-        90
+        super::motion::duration_ms(cx, kind, base) as u16
     } else {
         0
     }
@@ -329,7 +333,7 @@ pub(crate) fn toggle(
             .child(
                 div()
                     .id("toggle-track")
-                    .background_transition(microinteraction_ms(cx))
+                    .background_transition(control_transition_ms(cx, MotionKind::Switches, 90))
                     .w(px(36.))
                     .h(px(20.))
                     .flex_shrink_0()
@@ -344,7 +348,7 @@ pub(crate) fn toggle(
                     })
                     .child(SwitchThumb {
                         checked,
-                        animated: microinteraction_ms(cx) != 0,
+                        duration_ms: u64::from(control_transition_ms(cx, MotionKind::Switches, 120)),
                         radius: geometry.radius,
                         color: colors.switch_thumb,
                     }),
@@ -356,7 +360,7 @@ pub(crate) fn toggle(
 /// moves, leaving the parent button's hitbox and text layout untouched.
 struct SwitchThumb {
     checked: bool,
-    animated: bool,
+    duration_ms: u64,
     radius: gpui::Pixels,
     color: Hsla,
 }
@@ -416,16 +420,17 @@ impl gpui::Element for SwitchThumb {
         let phase = if let Some(id) = id {
             window.with_element_state(id, |previous: Option<super::motion::Motion>, window| {
                 let mut motion = previous.unwrap_or_else(|| {
-                    let mut motion = super::motion::Motion::new(false, 120, 120);
+                    let mut motion = super::motion::Motion::new(false, self.duration_ms, self.duration_ms);
                     if !self.checked {
                         let _ = motion.close(false);
                     }
                     motion
                 });
+                motion.set_timings(self.duration_ms, self.duration_ms);
                 if self.checked {
-                    motion.reopen(self.animated);
+                    motion.reopen(self.duration_ms != 0);
                 } else {
-                    let _ = motion.close(self.animated);
+                    let _ = motion.close(self.duration_ms != 0);
                 }
                 (motion.frame(window, window.current_view()), motion)
             })

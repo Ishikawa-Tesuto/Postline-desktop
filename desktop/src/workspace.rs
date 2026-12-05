@@ -1113,7 +1113,7 @@ impl Workspace {
                             decode,
                             decode_icon as fn(Vec<u8>) -> Option<Arc<RenderImage>>,
                         ) {
-                            api.server_icon(session.as_ref(), &source).await
+                            api.server_icon(session.as_ref(), &source).await.map(Arc::new)
                         } else {
                             let attachment_decoder = std::ptr::fn_addr_eq(
                                 decode, crate::server_icons::decode_attachment as fn(Vec<u8>) -> Option<Arc<RenderImage>>
@@ -1121,13 +1121,13 @@ impl Workspace {
                                 decode, crate::server_icons::decode_spoiler as fn(Vec<u8>) -> Option<Arc<RenderImage>>
                             );
                             if attachment_decoder {
-                                media_cache.download(&api, session.as_ref(), &source).await.map(|bytes| bytes.as_ref().clone())
+                                media_cache.download(&api, session.as_ref(), &source).await
                             } else {
-                                api.media_image(session.as_ref(), &source).await
+                                api.media_image(session.as_ref(), &source).await.map(Arc::new)
                             }
                         }
                         .ok()?;
-                        tokio::task::spawn_blocking(move || decode(bytes))
+                        tokio::task::spawn_blocking(move || people::decode_shared(bytes, decode))
                             .await
                             .ok()?
                     }

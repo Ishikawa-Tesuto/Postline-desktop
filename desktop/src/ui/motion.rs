@@ -1,6 +1,11 @@
 //! Shared one-shot transitions. Keep the linear phase separate from the
 //! presentation curve so reversing an in-flight transition never jumps.
-use gpui::{EntityId, Window};
+use crate::appearance::themes::{MotionKind, ThemeLibrary};
+use gpui::{App, EntityId, Window};
+
+pub(crate) fn duration_ms(cx: &App, kind: MotionKind, base_ms: u64) -> u64 {
+    cx.global::<ThemeLibrary>().effective_ref().components.motion.duration(kind, base_ms)
+}
 use std::{
     cell::Cell,
     rc::Rc,
@@ -35,6 +40,16 @@ pub(crate) fn popup_scale(progress: f32) -> f32 {
 }
 
 impl Motion {
+    pub(crate) fn themed(cx: &App, kind: MotionKind, animated: bool, enter: u64, exit: u64) -> Self {
+        Self::new(animated, duration_ms(cx, kind, enter), duration_ms(cx, kind, exit))
+    }
+
+    /// Existing transitions keep their current trajectory; future retargets use the new timings.
+    pub(crate) fn set_timings(&mut self, enter: u64, exit: u64) {
+        self.enter = Duration::from_millis(enter);
+        self.exit = Duration::from_millis(exit);
+    }
+
     pub(crate) fn new(animated: bool, enter_ms: u64, exit_ms: u64) -> Self {
         let enter = Duration::from_millis(enter_ms);
         Self {
@@ -159,6 +174,17 @@ mod tests {
         assert_eq!(before, ease_phase(motion.phase_at(reverse)));
         assert_eq!(motion.phase_at(reverse + enter), 1.);
         assert!(!motion.closing());
+    }
+
+    #[test]
+    fn updating_timings_keeps_active_phase_and_changes_next_transition() {
+        let mut motion = Motion::new(true, 200, 100);
+        let now = motion.start + Duration::from_millis(100);
+        let before = motion.phase_at(now);
+        motion.set_timings(400, 200);
+        assert_eq!(motion.phase_at(now), before);
+        let exit = motion.retarget_at(0., true, now).unwrap();
+        assert_eq!(exit, Duration::from_millis(100));
     }
 
     #[test]

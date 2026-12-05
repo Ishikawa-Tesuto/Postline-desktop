@@ -1,6 +1,6 @@
 use super::motion::Motion;
 use crate::appearance::{
-    themes::{parse_hex, ThemeLibrary},
+    themes::{parse_hex, MotionKind, ThemeLibrary},
     AppearancePreferences,
 };
 use gpui::{
@@ -66,7 +66,8 @@ impl Style {
         }
     }
     pub fn motion(self, cx: &App) -> Motion {
-        Motion::new(
+        Motion::themed(
+            cx, MotionKind::Popups,
             cx.global::<AppearancePreferences>().options.animate_modals,
             self.enter_ms as u64,
             self.exit_ms as u64,

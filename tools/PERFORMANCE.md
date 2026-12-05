@@ -192,3 +192,46 @@ postline-desktop`. The GPUI regression module is `solid_background_motion_tests`
 Postline's existing `ui::motion::tests` covers reversal and reduced motion for
 the thumb. Whole-popup scaling, button press scaling and arbitrary gradient
 transitions are not implemented by P3B.
+
+
+## P4A: decoded attachment cache
+
+The existing per-account 128 MiB / 128-entry compressed-byte cache is reused.
+The decoded image cache is shared by previews and viewers: static PNG/JPEG/WebP
+originals up to 768 x 320 pixels use the same RenderImage; larger originals and
+GIFs use a separate on-demand viewer variant (up to 4096 x 4096 for stills,
+existing animation limits for GIF). Small static originals are not upscaled during decode.
+Each variant uses a shared OnceCell; the blurred variant remains independent.
+Composer uploads seed the same cache and derive the blurred preview from the
+already decoded preview. Copy/save from the message no longer builds a display
+texture; clipboard conversion still decodes original pixels where needed.
+
+The decoded-cache target is 96 MiB of frame pixel bytes / 384 completed entries
+across variants, evicted by least recent access. Live references and in-flight
+cells are not evicted. The target is enforced on preview/viewer completion and
+after viewer release, not a hard cap on process RSS, active images, GPU atlas
+allocation, original downloads or temporary decoder allocations. Large images
+and GIFs may be evicted after use, and direct artwork-only requests may defer
+trimming until the next media-cache operation. Two viewer decoding slots are
+separate from the existing thumbnail/artwork slots. Priority scheduling and
+cancellation of obsolete preview jobs are a separate P4 stage. No new disk
+cache or dependency. Account switching detaches both caches and removes old
+completed atlas entries. Server authorization and spoiler reveal rules unchanged.
+
+New diagnostics (enabled only by POSTLINE_PERF=1):
+
+- `media.bytes.fetch`: actual raw-cache fetch, including failed attempts.
+- `media.decode.preview`, `media.decode.full`, `media.decode.spoiler`: worker
+  decode spans. `media.blur.preview` measures the upload preview blur.
+- `media.decoded.hit`: count of viewer loads using a completed decoded variant;
+  its duration is not end-to-end latency.
+- `media.viewer.load`: complete asynchronous viewer preparation, including
+  original bytes, metadata and waiting for shared decoding.
+
+Test in Release: open a small already-loaded PNG several times, then a large
+image several times, and alternate between two loaded images. The first large
+view may decode a higher-quality variant once; subsequent views should not
+increase decode/fetch counts unless the corresponding cache entry was evicted.
+Repeat with a spoiler, animated GIF, newly uploaded image, and after an account
+switch. Scroll a media-heavy channel and use the external process sampler to
+compare memory and frame times. Inspect actual image transitions for regressions.

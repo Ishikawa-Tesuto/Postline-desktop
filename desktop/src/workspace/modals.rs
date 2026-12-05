@@ -398,7 +398,8 @@ impl Workspace {
             restore_focus,
             return_to_settings,
             sequence: self.modal_sequence,
-            motion: Motion::new(
+            motion: Motion::themed(
+                cx, crate::appearance::themes::MotionKind::Modals,
                 cx.global::<AppearancePreferences>().options.animate_modals,
                 165,
                 135,
@@ -1116,6 +1117,7 @@ impl Workspace {
                 }),
                 ("settings-tab", selected as usize),
                 options.animate_modals,
+                cx,
             ),
             cx,
         )

@@ -19,10 +19,55 @@ pub(super) struct Bench {
     pub menu_open: bool,
     assets: Option<Assets>,
 }
+/// A local test surface: the same Motion and controls as the application,
+/// with a fixed preview area so testing cannot resize the whole workshop.
+#[derive(Default)]
+struct MotionPreview {
+    motion: Option<crate::ui::motion::Motion>,
+    checked: bool,
+}
+
+impl gpui::Render for MotionPreview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::{appearance::themes::MotionKind, ui::motion::{duration_ms, modal_scale, Motion}};
+        let animated = cx.global::<AppearancePreferences>().options.animate_modals;
+        let open = self.motion.as_ref().is_some_and(|motion| !motion.closing());
+        let progress = self.motion.as_ref().map_or(0., |motion| {
+            if animated { motion.frame(window, cx.entity_id()) } else if open { 1. } else { 0. }
+        });
+        let colors = Theme::global(cx).colors;
+        let radius = Theme::global(cx).radius;
+        let large_radius = Theme::global(cx).radius_lg;
+        div().w_full().min_w(px(0.)).flex().flex_col().gap_3()
+            .child(div().text_sm().text_color(colors.muted_foreground).child(tr("themes.motion.preview_help")))
+            .child(ui::toggle("motion-preview-switch", tr("themes.motion.sample_switch"), self.checked, cx)
+                .on_click(cx.listener(|view, _, _, cx| { view.checked = !view.checked; cx.notify(); })))
+            .child(ui::Button::new("motion-preview-window").label(tr(if open { "themes.motion.close_example" } else { "themes.motion.open_example" }))
+                .on_click(cx.listener(|view, _, _, cx| {
+                    let animated = cx.global::<AppearancePreferences>().options.animate_modals;
+                    let enter = duration_ms(cx, MotionKind::Modals, 165);
+                    let exit = duration_ms(cx, MotionKind::Modals, 135);
+                    if let Some(motion) = view.motion.as_mut() {
+                        motion.set_timings(enter, exit);
+                        if motion.closing() { motion.reopen(animated); } else { let _ = motion.close(animated); }
+                    } else { view.motion = Some(Motion::new(animated, enter, exit)); }
+                    cx.notify();
+                })))
+            .child(div().w_full().h(px(128.)).flex_shrink_0().flex().items_center().justify_center()
+                .rounded(radius).border_1().border_color(colors.border).bg(colors.background).overflow_hidden()
+                .when(progress > 0., |area| area.child(div().p_3().mx_2().rounded(large_radius)
+                    .bg(colors.popover).text_color(colors.popover_foreground).border_1().border_color(colors.border)
+                    .paint_transition(modal_scale(progress), progress)
+                    .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(tr("themes.motion.sample_title")))
+                    .child(div().text_xs().child(tr("themes.motion.sample_body"))))))
+    }
+}
+
 struct Assets {
     fields: [Entity<InputState>; 3],
     profile: Entity<super::super::modals::ProfileCard>,
     menu: Entity<Menu>,
+    motion_preview: Entity<MotionPreview>,
     _dismiss: Subscription,
     _input: Subscription,
     _profile: Subscription,
@@ -99,15 +144,21 @@ impl Workspace {
                 cx.notify();
             },
         );
+        let motion_preview = cx.new(|_| MotionPreview::default());
         self.theme_workshop.bench.assets = Some(Assets {
             fields,
             profile,
             menu,
+            motion_preview,
             _dismiss: dismiss,
             _input: input,
             _profile: profile_action,
             language: crate::locale::current_language(),
         });
+    }
+
+    pub(super) fn motion_preview(&self, _cx: &mut Context<Self>) -> gpui::AnyElement {
+        div().w_full().min_w(px(0.)).children(self.theme_workshop.bench.assets.as_ref().map(|assets| assets.motion_preview.clone())).into_any_element()
     }
 
     pub(super) fn workbench_body(&self, cx: &mut Context<Self>) -> gpui::AnyElement {

@@ -147,7 +147,8 @@ impl Workspace {
         let previous = window.focused(cx);
         focus.focus(window);
         self.inbox.open = Some(OpenInbox {
-            motion: Motion::new(
+            motion: Motion::themed(
+                cx, crate::appearance::themes::MotionKind::Popups,
                 cx.global::<AppearancePreferences>().options.animate_modals,
                 130,
                 95,

@@ -1066,7 +1066,7 @@ impl Workspace {
         self.account_mini_details = None;
         self.account_mini_banner = None;
         self.account_mini_loading = false;
-        self.image_cache = super::people::new_cache();
+        let old_images = std::mem::replace(&mut self.image_cache, super::people::new_cache());
         self.profile_cards.clear();
         self.panel_drag = None;
         self.servers.clear();
@@ -1075,6 +1075,13 @@ impl Workspace {
         self.positions.clear();
         self.pending_dm_restore = None;
         self.server_cache = Default::default();
+        // Old-account decoded images and atlas entries must not survive the
+        // account switch. Late tasks can only populate the detached cache.
+        cx.defer(move |cx| {
+            let removed = old_images.lock().map(|mut cache| cache.clear()).unwrap_or_default();
+            for image in removed { cx.drop_image(image, None); }
+            cx.refresh_windows();
+        });
     }
 
     pub(super) fn load_security_sessions(
