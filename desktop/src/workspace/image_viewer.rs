@@ -1043,7 +1043,7 @@ impl Render for Viewer {
                                 cx.stop_propagation();
                             }))
                         .child(img(image).size_full()
-                            .rounded(gpui_component::Theme::global(cx).radius)
+                            .rounded(crate::appearance::themes::media_radius(cx))
                             .object_fit(gpui::ObjectFit::Contain)
                             .id("image-viewer-animation"))))
             })

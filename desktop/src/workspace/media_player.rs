@@ -325,7 +325,7 @@ fn video_surface(aspect: Option<f32>, cx: &App) -> Div {
             frame.style().aspect_ratio = aspect;
             frame
         })
-        .rounded(Theme::global(cx).radius)
+        .rounded(crate::appearance::themes::media_radius(cx))
 }
 
 fn video_frame(frame: Arc<RenderImage>, radius: Pixels) -> impl IntoElement + Styled {
@@ -482,7 +482,6 @@ pub(super) fn card(
                     .on_click(open)
                     .disabled(active.is_some());
                 if video {
-                    let theme = Theme::global(cx);
                     let request =
                         (active.is_none() && poster.is_none()).then(|| media_previews::Probe {
                             source,
@@ -495,7 +494,7 @@ pub(super) fn card(
                         .max_h(px(INLINE_VIDEO_MAX_HEIGHT))
                         .when(active.is_none(), |surface| {
                             surface.when_some(poster, |surface, frame| {
-                                surface.child(video_frame(frame, theme.radius))
+                                surface.child(video_frame(frame, crate::appearance::themes::media_radius(cx)))
                             })
                             .child(
                                 div()
@@ -885,9 +884,9 @@ impl Player {
                 })
                 .when_some(self.picture().cloned(), |surface, frame| {
                     if let Some(flight) = flight {
-                        surface.child(flight.layer(video_frame(frame, theme.radius)))
+                        surface.child(flight.layer(video_frame(frame, crate::appearance::themes::media_radius(cx))))
                     } else {
-                        surface.child(video_frame(frame, theme.radius).opacity(progress))
+                        surface.child(video_frame(frame, crate::appearance::themes::media_radius(cx)).opacity(progress))
                     }
                 })
                 .when_some(label, |surface, label| {

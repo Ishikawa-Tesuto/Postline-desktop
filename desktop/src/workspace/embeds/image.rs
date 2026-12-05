@@ -87,7 +87,7 @@ impl Element for FittedImage {
         let image_bounds = ObjectFit::Contain.get_bounds(bounds, self.image.size(0));
         let _ = window.paint_image(
             image_bounds,
-            gpui::Corners::all(gpui_component::Theme::global(cx).radius).clamp_radii_for_quad_size(image_bounds.size),
+            gpui::Corners::all(crate::appearance::themes::media_radius(cx)).clamp_radii_for_quad_size(image_bounds.size),
             self.image.clone(),
             0,
             false,

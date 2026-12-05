@@ -886,7 +886,7 @@ impl RenderOnce for EmbedImage {
                 Some(image) => gpui::img(image)
                     .size_full()
                     .object_fit(gpui::ObjectFit::Contain)
-                    .rounded(gpui_component::Theme::global(cx).radius)
+                    .rounded(crate::appearance::themes::media_radius(cx))
                     .opacity(if hidden { 0. } else { 1. })
                     .id(SharedString::from(animation_id))
                     .into_any_element(),

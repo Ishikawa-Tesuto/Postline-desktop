@@ -301,6 +301,7 @@ impl Workspace {
         let user_id = user.id.clone();
         let portrait_radius = super::people::portrait_radius(px(72.), cx);
         let style = Style::get(Kind::Popover, cx);
+        let banner_radius = (style.radius - px(1.)).max(px(0.));
 
         style
             .shell("account-mini-profile")
@@ -355,6 +356,9 @@ impl Workspace {
                     .w_full()
                     .h(px(108.))
                     .flex_shrink_0()
+                    .rounded_tl(banner_radius)
+                    .rounded_tr(banner_radius)
+                    .overflow_hidden()
                     .bg(colors.list_active)
                     .children(banner.into_iter().map(|image| {
                         // A previous GIF can leave a cached frame index > 0.
@@ -363,6 +367,8 @@ impl Workspace {
                         let image_id = image.id.0;
                         img(image)
                             .size_full()
+                            .rounded_tl(banner_radius)
+                            .rounded_tr(banner_radius)
                             .object_fit(gpui::ObjectFit::Cover)
                             .id(gpui::SharedString::from(format!("account-popup-banner-{image_id}")))
                     })),

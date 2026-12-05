@@ -684,7 +684,7 @@ impl Workspace {
                                     .text_color(colors.muted_foreground)
                                     .child(if draggable { "⠿" } else { " " }),
                             )
-                            .child(role_dot(role.color.as_deref(), colors.muted_foreground))
+                            .child(role_dot(role.color.as_deref(), colors.muted_foreground, cx))
                             .child(div().flex_1().min_w(px(0.)).truncate().child(label))
                             .child(
                                 div()
@@ -792,7 +792,7 @@ impl Workspace {
                                     .text_color(colors.muted_foreground)
                                     .child(if draggable { "⠿" } else { " " }),
                             )
-                            .child(role_dot(role.color.as_deref(), colors.muted_foreground))
+                            .child(role_dot(role.color.as_deref(), colors.muted_foreground, cx))
                             .child(div().min_w(px(0.)).flex_1().truncate().child(label))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.open_role(Some(id.clone()), window, cx)
@@ -943,7 +943,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .size(px(64.))
-                                    .rounded(px(2.))
+                                    .rounded(Theme::global(cx).radius)
                                     .border_1()
                                     .border_color(colors.border)
                                     .bg(preview),
@@ -985,7 +985,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .size(px(30.))
-                                    .rounded(px(2.))
+                                    .rounded(Theme::global(cx).radius)
                                     .border_1()
                                     .border_color(if selected {
                                         colors.list_active_border
@@ -1223,10 +1223,10 @@ impl Workspace {
     }
 }
 
-fn role_dot(color: Option<&str>, fallback: Hsla) -> impl IntoElement {
+fn role_dot(color: Option<&str>, fallback: Hsla, cx: &gpui::App) -> impl IntoElement {
     div()
         .size(px(11.))
         .flex_shrink_0()
-        .rounded(px(2.))
+        .rounded(Theme::global(cx).radius)
         .bg(color.and_then(parse_role_color).unwrap_or(fallback))
 }

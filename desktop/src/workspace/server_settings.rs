@@ -268,6 +268,7 @@ impl Workspace {
             server.banner_url.as_deref().unwrap_or("")
         ));
         let animated = cx.global::<AppearancePreferences>().options.animate_modals;
+        let banner_radius = crate::appearance::themes::FrameTarget::Navigation.current(cx);
         Some(
             div()
                 .id("server-header")
@@ -279,11 +280,13 @@ impl Workspace {
                 } else {
                     42.0
                 }))
+                .rounded_tl(banner_radius)
+                .rounded_tr(banner_radius)
                 .overflow_hidden()
                 .border_b_1()
                 .border_color(colors.border)
                 .when_some(banner, |header, image| {
-                    let art = img(image).size_full().object_fit(ObjectFit::Cover)
+                    let art = img(image).size_full().rounded_tl(banner_radius).rounded_tr(banner_radius).object_fit(ObjectFit::Cover)
                         .id("server-header-banner-image");
                     header
                         .child(if animated {
@@ -296,7 +299,7 @@ impl Workspace {
                         } else {
                             art.into_any_element()
                         })
-                        .child(div().absolute().inset_0().bg(linear_gradient(
+                        .child(div().absolute().inset_0().rounded_tl(banner_radius).rounded_tr(banner_radius).bg(linear_gradient(
                             180.0,
                             linear_color_stop(rgba(0x100b13bb), 0.30),
                             linear_color_stop(rgba(0x100b1300), 0.88),

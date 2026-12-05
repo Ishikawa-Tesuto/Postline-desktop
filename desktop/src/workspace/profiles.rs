@@ -813,7 +813,7 @@ fn role_badge(role: &Role, cx: &gpui::App) -> Div {
         .gap_2()
         .min_w(px(0.))
         .child(
-            div().size(px(8.)).flex_shrink_0().rounded_full().bg(role
+            div().size(px(8.)).flex_shrink_0().rounded(Theme::global(cx).radius).bg(role
                 .color
                 .as_deref()
                 .and_then(parse_role_color)

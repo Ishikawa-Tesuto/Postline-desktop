@@ -21,7 +21,7 @@ impl Metric {
     pub(super) fn range(self) -> (f32, f32) {
         match self {
             Self::Radius | Self::Control(ControlMetric::Radius) => (0., 24.),
-            Self::LargeRadius | Self::FrameRadius | Self::Presence | Self::Frame(_) | Self::Popup(_, PopupMetric::Radius) => (0., 32.),
+            Self::LargeRadius | Self::MediaRadius | Self::FrameRadius | Self::Presence | Self::Frame(_) | Self::Popup(_, PopupMetric::Radius) => (0., 32.),
             Self::Font => (12., 22.),
             Self::Width(panel) => (panel.min_width(), panel.max_width()),
             Self::Popup(_, PopupMetric::Row) => (24., 48.),
@@ -39,6 +39,7 @@ impl Metric {
         Some(match self {
             Self::Radius => document.geometry.radius.into(),
             Self::LargeRadius => document.geometry.large_radius.into(),
+            Self::MediaRadius => return document.geometry.media_radius.map(f32::from),
             Self::FrameRadius => return document.geometry.frame_radius.map(f32::from),
             Self::Presence => document.geometry.presence_radius.into(),
             Self::Font => document.geometry.font_size.into(),
@@ -96,6 +97,7 @@ impl Metric {
         match self {
             Self::Radius => document.geometry.radius = number as u8,
             Self::LargeRadius => document.geometry.large_radius = number as u8,
+            Self::MediaRadius => document.geometry.media_radius = value.map(|radius| radius as u8),
             Self::FrameRadius => document.geometry.frame_radius = value.map(|radius| radius as u8),
             Self::Presence => document.geometry.presence_radius = number as u8,
             Self::Font => document.geometry.font_size = number as u8,
@@ -138,6 +140,7 @@ impl Metric {
         tr(match self {
             Self::Radius => "themes.corner_radius",
             Self::LargeRadius => "themes.large_corner_radius",
+            Self::MediaRadius => "themes.media_corner_radius",
             Self::FrameRadius => "themes.frame_corner_radius",
             Self::Presence => "themes.status_indicator_radius",
             Self::Font => "themes.font_size",

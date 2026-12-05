@@ -102,23 +102,26 @@ impl Workspace {
                                     linear_color_stop(rgb(0xffffff), 0.),
                                     linear_color_stop(hue_color(hsv.h), 1.),
                                 ))
-                                .child(div().absolute().inset_0().bg(linear_gradient(
+                                .child(div().absolute().inset_0().rounded(Theme::global(cx).radius).bg(linear_gradient(
                                     180.,
                                     linear_color_stop(rgba(0x00000000), 0.),
                                     linear_color_stop(rgb(0), 1.),
                                 )))
-                                .child(marker(hsv.s, 1. - hsv.v)),
+                                .child(marker(hsv.s, 1. - hsv.v, Theme::global(cx).radius)),
                         )
                         .child(
                             self.embed_color_surface(true, hsv, cx)
                                 .child(div().flex().size_full().children((0..6).map(|i| {
-                                    div().flex_1().h_full().bg(linear_gradient(
+                                    div().flex_1().h_full()
+                                        .when(i == 0, |segment| segment.rounded_tl(Theme::global(cx).radius).rounded_bl(Theme::global(cx).radius))
+                                        .when(i == 5, |segment| segment.rounded_tr(Theme::global(cx).radius).rounded_br(Theme::global(cx).radius))
+                                        .bg(linear_gradient(
                                         90.,
                                         linear_color_stop(hue_color(i as f32 / 6.), 0.),
                                         linear_color_stop(hue_color((i + 1) as f32 / 6.), 1.),
                                     ))
                                 })))
-                                .child(marker(hsv.h, 0.5)),
+                                .child(marker(hsv.h, 0.5, Theme::global(cx).radius)),
                         ),
                 )
             })
@@ -207,7 +210,7 @@ impl Workspace {
         cx.notify();
     }
 }
-fn marker(x: f32, y: f32) -> gpui::Div {
+fn marker(x: f32, y: f32, radius: Pixels) -> gpui::Div {
     div()
         .absolute()
         .left(gpui::relative(x))
@@ -215,7 +218,7 @@ fn marker(x: f32, y: f32) -> gpui::Div {
         .ml(px(-5.))
         .mt(px(-5.))
         .size(px(10.))
-        .rounded_full()
+        .rounded(radius)
         .border_2()
         .border_color(rgb(0xffffff))
 }

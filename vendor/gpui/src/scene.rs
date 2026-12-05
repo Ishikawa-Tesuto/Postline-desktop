@@ -129,6 +129,7 @@ impl PaintTransition {
             }
             Primitive::PolychromeSprite(p) => {
                 p.bounds = self.bounds(p.bounds);
+                p.rounded_bounds = self.bounds(p.rounded_bounds);
                 self.mask(&mut p.content_mask);
                 p.corner_radii = p.corner_radii.map(|v| *v * self.scale);
                 p.opacity *= self.opacity;
@@ -804,6 +805,8 @@ pub(crate) struct PolychromeSprite {
     pub grayscale: bool,
     pub opacity: f32,
     pub bounds: Bounds<ScaledPixels>,
+    // Texture placement and rounded clip can differ for ObjectFit::Cover.
+    pub rounded_bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
     pub tile: AtlasTile,
@@ -1095,6 +1098,54 @@ mod paint_transition_tests {
         assert!((actual.x.0 - expected.x.0).abs() < 0.0001);
         assert!((actual.y.0 - expected.y.0).abs() < 0.0001);
         assert_eq!(t.sprite_matrix(TransformationMatrix::unit()), TransformationMatrix::unit());
+    }
+
+    #[test]
+    fn rounded_image_frame_transforms_with_texture_and_replays() {
+        use crate::{AtlasTextureKind, DevicePixels, TileId};
+        let frame = rect(20., 30., 80., 60.);
+        let sprite = PolychromeSprite {
+            order: 0,
+            pad: 0,
+            grayscale: false,
+            opacity: 1.,
+            bounds: rect(0., 30., 120., 60.),
+            rounded_bounds: frame,
+            content_mask: ContentMask { bounds: frame },
+            corner_radii: Corners::all(8.0.into()),
+            tile: AtlasTile {
+                texture_id: AtlasTextureId { index: 0, kind: AtlasTextureKind::Polychrome },
+                tile_id: TileId(0),
+                padding: 0,
+                bounds: bounds(point(DevicePixels(0), DevicePixels(0)), size(DevicePixels(16), DevicePixels(16))),
+            },
+        };
+        let mut scene = Scene::default();
+        scene.push_transition(frame.center(), 0.5, 1., rect(0., 0., 200., 200.));
+        let start = scene.len();
+        scene.insert_primitive(sprite.clone());
+        let end = scene.len();
+        scene.pop_transition();
+        let rendered = &scene.polychrome_sprites[0];
+        assert_eq!(rendered.bounds, rect(30., 45., 60., 30.));
+        assert_eq!(rendered.rounded_bounds, rect(40., 45., 40., 30.));
+        assert_eq!(rendered.content_mask.bounds, rendered.rounded_bounds);
+        assert_eq!(rendered.corner_radii, Corners::all(4.0.into()));
+        let mut settled = Scene::default();
+        settled.replay(start..end, &scene);
+        assert_eq!(settled.polychrome_sprites[0].rounded_bounds, frame);
+        assert_eq!(settled.polychrome_sprites[0].bounds, sprite.bounds);
+    }
+
+    #[test]
+    fn rounded_image_sprite_matches_shader_layout() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(offset_of!(PolychromeSprite, bounds), 16);
+        assert_eq!(offset_of!(PolychromeSprite, rounded_bounds), 32);
+        assert_eq!(offset_of!(PolychromeSprite, content_mask), 48);
+        assert_eq!(offset_of!(PolychromeSprite, corner_radii), 64);
+        assert_eq!(offset_of!(PolychromeSprite, tile), 80);
+        assert_eq!(size_of::<PolychromeSprite>(), 112);
     }
 
     #[test]

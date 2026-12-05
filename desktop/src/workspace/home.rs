@@ -1472,7 +1472,7 @@ impl Workspace {
                                                         col.child(
                                                             div()
                                                                 .px_2()
-                                                                .rounded_full()
+                                                                .rounded(Theme::global(cx).radius)
                                                                 .bg(colors.list_active_border)
                                                                 .text_color(colors.background)
                                                                 .text_xs()
@@ -1828,7 +1828,7 @@ impl Workspace {
         (count > 0).then(|| {
             div()
                 .px_1()
-                .rounded_full()
+                .rounded(Theme::global(cx).radius)
                 .bg(colors.danger)
                 .text_color(colors.danger_foreground)
                 .text_xs()

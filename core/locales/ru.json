@@ -808,6 +808,7 @@
     "themes.copy": "— копия",
     "themes.copy_section_from_dark": "Скопировать цвета раздела из тёмной",
     "themes.copy_section_from_light": "Скопировать цвета раздела из светлой",
+    "themes.media_corner_radius": "Скругление изображений и видео",
     "themes.corner_radius": "Скругление элементов",
     "themes.create_copy": "Создать копию",
     "themes.currently_active": "Активна",

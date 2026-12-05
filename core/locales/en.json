@@ -800,6 +800,7 @@
     "themes.copy": "— copy",
     "themes.copy_section_from_dark": "Copy section colors from dark",
     "themes.copy_section_from_light": "Copy section colors from light",
+    "themes.media_corner_radius": "Media corner radius",
     "themes.corner_radius": "Corner radius",
     "themes.create_copy": "Create copy",
     "themes.currently_active": "Active",

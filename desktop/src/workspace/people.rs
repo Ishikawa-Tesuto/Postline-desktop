@@ -320,7 +320,7 @@ pub(super) fn presence_indicator(status: &str, size: Pixels, cx: &App) -> Div {
                 div()
                     .w(size * 0.52)
                     .h((size * 0.14).max(px(1.)))
-                    .rounded(px(1.))
+                    .rounded(style.radius.min(size * 0.07))
                     .bg(style.offline_symbol),
             )
         })

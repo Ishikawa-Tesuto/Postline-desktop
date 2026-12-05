@@ -639,6 +639,7 @@ impl Workspace {
                                                 body.child(
                                                     gpui::img(image)
                                                         .size_full()
+                                                        .rounded(crate::appearance::themes::media_radius(cx))
                                                         .object_fit(gpui::ObjectFit::Contain)
                                                         .id(("attachment-composer-preview", index)),
                                                 )
@@ -873,7 +874,7 @@ pub(super) fn media_card(
                     .h(px(image_height))
                     .max_w_full()
                     .overflow_hidden()
-                    .rounded(Theme::global(cx).radius)
+                    .rounded(crate::appearance::themes::media_radius(cx))
                     .bg(colors.sidebar)
                     .cursor_pointer()
                     .child(super::embeds::EmbedImage {
@@ -893,6 +894,7 @@ pub(super) fn media_card(
                             .items_center()
                             .justify_center()
                             .text_color(colors.foreground)
+                            .rounded(crate::appearance::themes::media_radius(cx))
                             .bg(gpui::rgba(0x00000055))
                             .child(
                                 crate::server_icons::action_icon(crate::server_icons::EYE)

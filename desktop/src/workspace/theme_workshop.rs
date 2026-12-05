@@ -36,6 +36,7 @@ struct Editor {
 enum Metric {
     Radius,
     LargeRadius,
+    MediaRadius,
     FrameRadius,
     Presence,
     Font,
@@ -124,7 +125,7 @@ impl Section {
 
     fn includes(self, metric: Metric) -> bool {
         match metric {
-            Metric::Radius | Metric::LargeRadius | Metric::FrameRadius | Metric::Presence | Metric::Font => self == Self::Geometry,
+            Metric::Radius | Metric::LargeRadius | Metric::MediaRadius | Metric::FrameRadius | Metric::Presence | Metric::Font => self == Self::Geometry,
             Metric::Width(_) => self == Self::Layout,
             Metric::Frame(_) => self == Self::Frames,
             Metric::Control(_) => self == Self::Controls,
@@ -181,6 +182,7 @@ impl Editor {
         let mut metrics = vec![
             Metric::Radius,
             Metric::LargeRadius,
+            Metric::MediaRadius,
             Metric::FrameRadius,
             Metric::Presence,
             Metric::Font,
@@ -1396,7 +1398,7 @@ impl Workspace {
             .flex().flex_col().rounded(frame).overflow_hidden().border_1().border_color(palette.color("border"))
             .text_color(text).bg(themes::surface_for(themes::Surface::Canvas, document, dark))
             .when(document.geometry.shadows, |card| card.shadow_lg())
-            .child(div().px_3().py_2().bg(themes::surface_for(themes::Surface::Toolbar, document, dark))
+            .child(div().px_3().py_2().rounded_tl(frame).rounded_tr(frame).bg(themes::surface_for(themes::Surface::Toolbar, document, dark))
                 .border_b_1().border_color(palette.color("border")).text_sm().child("Postline"))
             .child(div().flex().min_w(px(0.)).min_h(px(230.))
                 .when(document.layout.positions.navigation == Side::Right, |row| row.flex_row_reverse())
@@ -1409,6 +1411,14 @@ impl Workspace {
                     .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(tr("themes.ux.channel_general")))
                     .child(message("Alex", "themes.ux.sample_message_one"))
                     .child(message("Postline", "themes.ux.sample_message_two"))
+                    .when(self.theme_workshop.advanced && self.theme_workshop.section == Section::Geometry, |column| {
+                        column.child(div().flex().items_center().gap_2().min_w(px(0.)).px_2().py_3()
+                            .rounded(px(f32::from(document.geometry.effective_media_radius())))
+                            .border_1().border_color(palette.color("border"))
+                            .bg(themes::surface_for(themes::Surface::Panel, document, dark))
+                            .child(crate::server_icons::action_icon(crate::server_icons::IMAGE).size(px(24.)))
+                            .child(div().min_w(px(0.)).truncate().text_xs().child(tr("themes.media_corner_radius"))))
+                    })
                     .when(self.theme_workshop.advanced, |column| column.child(div().flex().flex_wrap().gap_2().children([
                         ("online", "common.online"), ("idle", "themes.colors.idle"),
                         ("dnd", "themes.colors.do_not_disturb"), ("offline", "common.offline"),

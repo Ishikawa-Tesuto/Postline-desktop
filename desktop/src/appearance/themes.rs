@@ -93,6 +93,8 @@ pub(crate) struct Geometry {
     pub radius: u8,
     pub large_radius: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_radius: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_radius: Option<u8>,
     pub font_size: u8,
     pub round_avatars: bool,
@@ -100,11 +102,23 @@ pub(crate) struct Geometry {
     pub shadows: bool,
     pub gloss: bool,
 }
+impl Geometry {
+    pub fn effective_media_radius(&self) -> u8 {
+        self.media_radius.unwrap_or(self.radius)
+    }
+}
+
+/// Media surfaces share a theme radius across the timeline and viewer.
+pub(crate) fn media_radius(cx: &App) -> gpui::Pixels {
+    gpui::px(f32::from(cx.global::<ThemeLibrary>().effective_ref().geometry.effective_media_radius()))
+}
+
 impl Default for Geometry {
     fn default() -> Self {
         Self {
             radius: 0,
             large_radius: 0,
+            media_radius: None,
             frame_radius: None,
             font_size: 16,
             round_avatars: false,
@@ -517,6 +531,7 @@ impl Document {
         let g = &self.geometry;
         if g.radius > 24
             || g.large_radius > 32
+            || g.media_radius.is_some_and(|radius| radius > 32)
             || g.frame_radius.is_some_and(|radius| radius > 32)
             || g.presence_radius > 32
             || !(12..=22).contains(&g.font_size)
@@ -588,6 +603,7 @@ pub(crate) fn aero() -> Document {
         geometry: Geometry {
             radius: 10,
             large_radius: 18,
+            media_radius: None,
             frame_radius: None,
             font_size: 16,
             round_avatars: true,
@@ -1205,4 +1221,27 @@ mod tests {
         assert!(FrameTarget::ALL.into_iter().all(|target| target.radius(&paper()) == 0));
     }
 
+}
+
+#[cfg(test)]
+mod media_geometry_tests {
+    use super::*;
+
+    #[test]
+    fn media_radius_inherits_and_preserves_square_paper() {
+        let mut geometry = Geometry::default();
+        assert_eq!(geometry.effective_media_radius(), 0);
+        geometry.radius = 12;
+        assert_eq!(geometry.effective_media_radius(), 12);
+        geometry.media_radius = Some(0);
+        assert_eq!(geometry.effective_media_radius(), 0);
+        geometry.media_radius = Some(24);
+        assert_eq!(geometry.effective_media_radius(), 24);
+        let json = serde_json::to_value(&geometry).unwrap();
+        assert_eq!(serde_json::from_value::<Geometry>(json).unwrap(), geometry);
+        geometry.media_radius = None;
+        let json = serde_json::to_value(&geometry).unwrap();
+        assert!(json.get("mediaRadius").is_none());
+        assert_eq!(serde_json::from_value::<Geometry>(json).unwrap(), geometry);
+    }
 }

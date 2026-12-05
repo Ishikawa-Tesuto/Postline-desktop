@@ -468,13 +468,17 @@ impl Element for Img {
                         .style
                         .object_fit
                         .get_bounds(bounds, data.size(layout_state.frame_index));
+                    // Cover can be much larger than its element. Conversely,
+                    // Contain may be letterboxed. Round the actual visible image,
+                    // not the oversized texture or the surrounding letterbox.
+                    let frame = visible_image_frame(new_bounds, bounds);
                     let corner_radii = style
                         .corner_radii
-                        .to_pixels(window.rem_size())
-                        .clamp_radii_for_quad_size(new_bounds.size);
+                        .to_pixels(window.rem_size());
                     window
-                        .paint_image(
+                        .paint_image_in_frame(
                             new_bounds,
+                            frame,
                             corner_radii,
                             data,
                             layout_state.frame_index,
@@ -486,6 +490,29 @@ impl Element for Img {
                 }
             },
         )
+    }
+}
+
+fn visible_image_frame(image: Bounds<Pixels>, element: Bounds<Pixels>) -> Bounds<Pixels> {
+    image.intersect(&element)
+}
+
+#[cfg(test)]
+mod rounded_image_tests {
+    use super::*;
+    use crate::{bounds, point, size, DevicePixels};
+
+    #[test]
+    fn cover_rounds_the_visible_frame_and_contain_rounds_the_picture() {
+        let element = bounds(point(px(10.), px(20.)), size(px(120.), px(60.)));
+        let source = size(DevicePixels(80), DevicePixels(80));
+        let cover = ObjectFit::Cover.get_bounds(element, source);
+        assert_eq!(cover.size, size(px(120.), px(120.)));
+        assert_eq!(visible_image_frame(cover, element), element);
+        let contain = ObjectFit::Contain.get_bounds(element, source);
+        assert_eq!(contain.size, size(px(60.), px(60.)));
+        assert_eq!(visible_image_frame(contain, element), contain);
+        assert_eq!(contain.origin, point(px(40.), px(20.)));
     }
 }
 

@@ -3092,6 +3092,7 @@ impl Window {
                 pad: 0,
                 grayscale: false,
                 bounds,
+                rounded_bounds: bounds,
                 corner_radii: Default::default(),
                 content_mask,
                 tile,
@@ -3176,10 +3177,31 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
-        self.invalidator.debug_assert_paint();
+        self.paint_image_in_frame(bounds, bounds, corner_radii, data, frame_index, grayscale)
+    }
 
+    /// Paint an image whose texture bounds may extend beyond its visible frame.
+    /// Rounded clipping is evaluated in frame coordinates, not texture coordinates.
+    /// The image data and its sprite atlas key are unchanged.
+    pub fn paint_image_in_frame(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        frame: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+        if bounds.is_empty() || frame.is_empty() {
+            return Ok(());
+        }
         let scale_factor = self.scale_factor();
-        let bounds = bounds.scale(scale_factor);
+        let snap = |bounds: Bounds<Pixels>| bounds.scale(scale_factor)
+            .map_origin(|origin| origin.floor())
+            .map_size(|size| size.ceil());
+        let bounds = snap(bounds);
+        let frame = snap(frame);
         let params = RenderImageParams {
             image_id: data.id,
             frame_index,
@@ -3197,17 +3219,17 @@ impl Window {
                 )))
             })?
             .expect("Callback above only returns Some");
-        let content_mask = self.content_mask().scale(scale_factor);
-        let corner_radii = corner_radii.scale(scale_factor);
+        let mut content_mask = self.content_mask().scale(scale_factor);
+        content_mask.bounds = content_mask.bounds.intersect(&frame);
+        let corner_radii = corner_radii.scale(scale_factor).clamp_radii_for_quad_size(frame.size);
         let opacity = self.element_opacity();
 
         self.next_frame.scene.insert_primitive(PolychromeSprite {
             order: 0,
             pad: 0,
             grayscale,
-            bounds: bounds
-                .map_origin(|origin| origin.floor())
-                .map_size(|size| size.ceil()),
+            bounds,
+            rounded_bounds: frame,
             content_mask,
             corner_radii,
             tile,

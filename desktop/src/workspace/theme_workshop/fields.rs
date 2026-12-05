@@ -230,7 +230,7 @@ impl Workspace {
                             })),
                     ),
             )
-            .when(matches!(metric, Metric::Frame(_)), |field| field.child(
+            .when(matches!(metric, Metric::Frame(_) | Metric::MediaRadius), |field| field.child(
                 controls::labelled_action(("inherit-frame", slider_id), tr("themes.inherit_frame_radius"))
                     .disabled(busy || metric.raw(&editor.draft).is_none())
                     .on_click(cx.listener(move |view, _, window, cx| {

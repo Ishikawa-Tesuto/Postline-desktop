@@ -5,7 +5,7 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{
     actions, div, img, linear_color_stop, linear_gradient, point, px, rems, rgba, AnyElement, App,
-    AppContext, BoxShadow, ClipboardItem, Context, Entity, FocusHandle, IntoElement, KeyBinding,
+    BoxShadow, ClipboardItem, Context, Entity, FocusHandle, IntoElement, KeyBinding,
     MouseButton, ObjectFit, Render, RenderImage, Window,
 };
 use gpui_component::{
@@ -882,7 +882,7 @@ impl Workspace {
                             .flex().items_center().justify_center()
                             .child(self.server_action_preview_icon.clone().map_or_else(
                                 || div().text_lg().child(initial(&invite.server_name)).into_any_element(),
-                                |icon| img(icon).size_full().object_fit(ObjectFit::Cover).into_any_element()
+                                |icon| img(icon).size_full().rounded(Theme::global(cx).radius).object_fit(ObjectFit::Cover).into_any_element()
                             )))
                         .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(invite.server_name.clone())))
