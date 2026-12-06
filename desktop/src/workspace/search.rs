@@ -633,7 +633,9 @@ impl Workspace {
                                                         ),
                                                 )
                                                 .child(div().text_sm().truncate().child(
-                                                    if hit.message.content.is_empty() {
+                                                    if hit.message.sticker_id.is_some() {
+                                                        tr("picker.sticker").to_string()
+                                                    } else if hit.message.content.is_empty() {
                                                         hit.message
                                                             .media
                                                             .first()
@@ -904,7 +906,9 @@ impl Workspace {
                                                     .child(place),
                                             )
                                             .child(div().text_sm().max_w_full().truncate().child(
-                                                if hit.message.content.is_empty() {
+                                                if hit.message.sticker_id.is_some() {
+                                                    tr("picker.sticker").to_string()
+                                                } else if hit.message.content.is_empty() {
                                                     hit.message
                                                         .media
                                                         .first()

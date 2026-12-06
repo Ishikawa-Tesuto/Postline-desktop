@@ -33,6 +33,7 @@ pub(super) struct DraftEntry {
 #[serde(default)]
 pub(super) struct Outgoing {
     pub nonce: String,
+    pub sticker_id: Option<String>,
     pub content: String,
     pub embeds: Vec<Embed>,
     pub reply_to: Option<u64>,
@@ -46,6 +47,7 @@ impl Default for Outgoing {
     fn default() -> Self {
         Self {
             nonce: String::new(),
+            sticker_id: None,
             content: String::new(),
             embeds: Vec::new(),
             reply_to: None,
@@ -413,6 +415,7 @@ mod tests {
     fn failed_send_preserves_original_payload() {
         let outgoing = Outgoing {
             nonce: next_nonce(),
+            sticker_id: None,
             content: "hello".into(),
             media: vec![postline_core::Media {
                 url: "/uploads/file.bin".into(),

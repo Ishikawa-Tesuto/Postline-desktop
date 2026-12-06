@@ -28,14 +28,12 @@ struct Pending {
 enum AttachmentInput {
     Path(PathBuf),
     Clipboard(Arc<Vec<u8>>),
-    Sticker(&'static str, &'static [u8]),
 }
 
 impl AttachmentInput {
     fn display_name(&self) -> String {
         match self {
             Self::Path(path) => attachment_name(path),
-            Self::Sticker(name, _) => (*name).into(),
             Self::Clipboard(_) => tr("attachments.clipboard_image_name").into(),
         }
     }
@@ -43,7 +41,6 @@ impl AttachmentInput {
     fn read(self) -> anyhow::Result<(String, &'static str, Vec<u8>)> {
         match self {
             Self::Path(path) => read_attachment(&path),
-            Self::Sticker(name, bytes) => Ok((name.into(), "image/png", bytes.to_vec())),
             Self::Clipboard(bytes) => {
                 let bytes = Arc::try_unwrap(bytes).unwrap_or_else(|bytes| bytes.as_ref().clone());
                 Ok((tr("attachments.clipboard_image_name").into(), "image/png", bytes))
@@ -173,17 +170,6 @@ impl Workspace {
         self.modal.is_none() && self.session.is_some()
             && self.channel_id_on_surface(surface) == Some(channel)
             && self.editing_on(surface).is_none()
-    }
-
-    pub(super) fn stage_chat_sticker(
-        &mut self, surface: media_player::Surface, channel: &str,
-        name: &'static str, bytes: &'static [u8], cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.accepts_attachment(surface, channel) || self.attachment_count(channel) >= ATTACHMENT_COUNT_LIMIT {
-            return false;
-        }
-        self.stage_attachments(channel.into(), vec![AttachmentInput::Sticker(name, bytes)], cx);
-        true
     }
 
     pub(super) fn drop_attachment_paths(

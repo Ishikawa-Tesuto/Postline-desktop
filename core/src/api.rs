@@ -2211,6 +2211,7 @@ impl Api {
         reply_to: Option<u64>,
         client_nonce: &str,
         media: &[crate::Media],
+        sticker_id: Option<&str>,
     ) -> Result<crate::Message> {
         anyhow::ensure!(
             media.len() <= crate::ATTACHMENT_COUNT_LIMIT,
@@ -2225,7 +2226,7 @@ impl Api {
                 .post(append(&self.base, &["channels", channel_id, "messages"]))
                 .bearer_auth(self.access_token(session).await?)
                 .json(&json!({
-                    "content": content, "embeds": embeds,
+                    "content": content, "embeds": embeds, "stickerId": sticker_id,
                     "replyToId": reply_to.map(|id| id.to_string()),
                     "clientNonce": client_nonce,
                     "kind":media.first().map_or("text",crate::Media::kind),
@@ -2669,6 +2670,7 @@ mod attachment_tests {
                     None,
                     "same_nonce",
                     std::slice::from_ref(&media),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -2683,14 +2685,14 @@ mod attachment_tests {
             .collect();
         for _ in 0..2 {
             let ack = api
-                .send(&session, "c", "Caption", &[], None, "batch_nonce", &batch)
+                .send(&session, "c", "Caption", &[], None, "batch_nonce", &batch, None)
                 .await
                 .unwrap();
             assert_eq!(ack.media, batch);
         }
         let too_many = vec![media.clone(); 11];
         assert!(api
-            .send(&session, "c", "", &[], None, "over_limit", &too_many)
+            .send(&session, "c", "", &[], None, "over_limit", &too_many, None)
             .await
             .is_err());
         server.join().unwrap();

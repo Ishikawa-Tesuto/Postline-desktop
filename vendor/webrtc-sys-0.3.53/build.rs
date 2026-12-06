@@ -109,9 +109,7 @@ fn main() {
     let webrtc_include = webrtc_dir.join("include");
     let webrtc_lib = webrtc_dir.join("lib");
 
-    if !webrtc_dir.exists() {
-        webrtc_sys_build::download_webrtc().unwrap();
-    }
+    ensure_webrtc(&webrtc_dir);
 
     builder.includes(&[
         path::PathBuf::from("./include"),
@@ -414,6 +412,39 @@ fn main() {
 
     if target_os.as_str() == "android" {
         copy_libwebrtc_jar(&PathBuf::from(Path::new(&webrtc_dir)));
+    }
+}
+
+fn ensure_webrtc(webrtc_dir: &Path) {
+    if webrtc_dir.is_dir() {
+        return;
+    }
+    if webrtc_sys_build::custom_dir().is_some() {
+        panic!("LK_CUSTOM_WEBRTC must point to an extracted WebRTC directory: {webrtc_dir:?}");
+    }
+
+    const ATTEMPTS: u32 = 3;
+    let archive = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"))
+        .join("webrtc.zip");
+    for attempt in 1..=ATTEMPTS {
+        match webrtc_sys_build::download_webrtc() {
+            Ok(()) => return,
+            // webrtc-sys-build 0.3.21 retries request failures, but copies the body
+            // outside its retry loop and reopens its temporary file without truncating.
+            Err(error) if error.to_string() == "Failed to write WebRTC download to temporary file" => {
+                match std::fs::remove_file(&archive) {
+                    Ok(()) => {}
+                    Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(cleanup) => panic!("WebRTC download failed: {error:#}. Failed to remove partial archive {archive:?}: {cleanup}"),
+                }
+                if attempt == ATTEMPTS {
+                    panic!("WebRTC download failed after {ATTEMPTS} attempts: {error:#}");
+                }
+                println!("cargo:warning=WebRTC download interrupted ({attempt}/{ATTEMPTS}): {error:#}. Retrying in 5s.");
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+            Err(error) => panic!("Failed to prepare WebRTC: {error:#}"),
+        }
     }
 }
 

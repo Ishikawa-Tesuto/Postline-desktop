@@ -1061,7 +1061,7 @@ mod tests {
         postline_core::Message {
             id, channel_id: "channel".into(), author_id: "user".into(),
             author_avatar_url: None, client_nonce: None,
-            content: content.into(), embeds: Vec::new(), kind: "text".into(),
+            content: content.into(), embeds: Vec::new(), kind: "text".into(), sticker_id: None,
             media: Vec::new(), ts: None, edited_at: None, reply_to_id: None,
         }
     }

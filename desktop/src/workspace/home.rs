@@ -2284,7 +2284,9 @@ fn dm_preview(dm: &DirectMessage, own_id: Option<&str>) -> String {
     let text = dm.last_message_content.as_deref().unwrap_or("");
     let summary = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let summary = if summary.is_empty() {
-        if dm.last_message_kind.is_some() {
+        if dm.last_message_kind.as_deref() == Some("sticker") {
+            tr("picker.sticker").to_string()
+        } else if dm.last_message_kind.is_some() {
             tr("home.attachment").to_string()
         } else {
             tr("home.start_a_conversation").to_string()

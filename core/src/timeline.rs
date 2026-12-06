@@ -14,6 +14,7 @@ pub struct Message {
     #[serde(default)]
     pub embeds: Vec<crate::Embed>,
     pub kind: String,
+    pub sticker_id: Option<String>,
     #[serde(default)]
     #[serde(deserialize_with = "crate::deserialize_media")]
     pub media: Vec<crate::Media>,
@@ -160,6 +161,7 @@ mod tests {
             content: content.into(),
             embeds: vec![],
             kind: "text".into(),
+            sticker_id: None,
             media: Vec::new(),
             ts: None,
             edited_at: None,

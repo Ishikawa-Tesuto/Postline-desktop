@@ -898,6 +898,7 @@ impl Workspace {
                     )
                 }),
             )
+            .children(message.sticker_id.as_deref().map(super::chat_picker::render_sticker))
             .children(message.embeds.iter().enumerate().map(|(index, card)| {
                 super::embeds::render_embed(
                     card,
@@ -908,7 +909,8 @@ impl Workspace {
                 )
             }))
             .when(
-                message.content.is_empty() && message.embeds.is_empty() && message.media.is_empty(),
+                message.content.is_empty() && message.embeds.is_empty() && message.media.is_empty()
+                    && message.sticker_id.is_none(),
                 |body| {
                     body.child(
                         div()

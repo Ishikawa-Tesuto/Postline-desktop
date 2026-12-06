@@ -380,7 +380,9 @@ impl Workspace {
                             .clone()
                             .unwrap_or_else(|| tr("messages.could_not_send").to_string())
                     };
-                    let description = if let Some(media) = entry.media.first() {
+                    let description = if entry.sticker_id.is_some() {
+                        tr("picker.sticker").to_string()
+                    } else if let Some(media) = entry.media.first() {
                         format!("{} · {}", media.name(), entry.content)
                     } else if entry.content.is_empty() {
                         tr("messages.message_with_embeds").to_string()
@@ -795,7 +797,11 @@ impl Workspace {
                         .map(|target| {
                             let author = author_name(self, target, surface, cx);
                             let preview: String = target.content.chars().take(85).collect();
-                            format!("{author}: {preview}")
+                            if target.sticker_id.is_some() {
+                                format!("{author}: {}", tr("picker.sticker"))
+                            } else {
+                                format!("{author}: {preview}")
+                            }
                         })
                         .unwrap_or_else(|| format!("#{}", reply_id));
                     composer.child(
@@ -863,17 +869,15 @@ impl Workspace {
                         )
                     })
                     .child(div().flex_1().min_w(px(0.)).child(
-                        Input::new(input).disabled(pending),
-                    ))
-                    .when(!editing, |row| {
-                        row.child(
-                            Button::new("compose-picker").ghost().size(px(30.)).mb(px(4.))
+                        Input::new(input).disabled(pending).suffix(
+                            Button::new("compose-picker").ghost().compact().size(px(26.))
+                                .disabled(pending)
                                 .label("☺").tooltip(tr("picker.open"))
                                 .on_click(cx.listener(move |view, event, window, cx| {
                                     view.open_chat_picker(surface, super::controls::menu_position(event), window, cx);
                                 })),
-                        )
-                    })
+                        ),
+                    ))
                     .when(editing, |row| {
                         row.child(
                             Button::new("save-message-edit")
@@ -1599,7 +1603,7 @@ fn message_row(
 ) -> AnyElement {
     let theme = Theme::global(cx);
     let colors = theme.colors;
-    let bubbles = !cx.global::<crate::appearance::themes::ThemeLibrary>().effective_ref().geometry.message_style.is_inline();
+    let bubbles = message.sticker_id.is_none() && !cx.global::<crate::appearance::themes::ThemeLibrary>().effective_ref().geometry.message_style.is_inline();
     let workspace = view.read(cx);
     let main = surface == Surface::History;
     let history_view = if main { HistoryView::Main } else { HistoryView::VoiceChat };
@@ -1636,7 +1640,11 @@ fn message_row(
             .map(|target| {
                 let author = author_name(workspace, target, surface, cx);
                 let snippet: String = target.content.chars().take(100).collect();
-                format!("{author}: {snippet}")
+                if target.sticker_id.is_some() {
+                    format!("{author}: {}", tr("picker.sticker"))
+                } else {
+                    format!("{author}: {snippet}")
+                }
             })
             .unwrap_or_else(|| format!("#{}", target_id))
     });
@@ -1817,6 +1825,9 @@ fn message_row(
                                 previews.clone(),
                                 cx,
                             )
+                        }))
+                        .children(message.sticker_id.as_deref().map(|id| {
+                            super::chat_picker::render_sticker(id)
                         }))
                         .children(message.embeds.iter().enumerate().map(|(index, embed)| {
                             super::embeds::render_embed(

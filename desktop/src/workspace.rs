@@ -2193,6 +2193,7 @@ impl Workspace {
                     outgoing.reply_to,
                     &outgoing.nonce,
                     &outgoing.media,
+                    outgoing.sticker_id.as_deref(),
                 ).await
             }.await;
             result.map_err(|err| err.to_string())
@@ -2249,6 +2250,7 @@ impl Workspace {
         }
         let outgoing = drafts::Outgoing {
             nonce: drafts::next_nonce(),
+            sticker_id: None,
             content,
             embeds,
             media,
