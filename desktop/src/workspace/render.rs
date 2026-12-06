@@ -9,12 +9,12 @@ use postline_core::Channel;
 use super::{
     panels::{PanelLayout, RAIL_WIDTH, HANDLE_WIDTH},
     smooth_scroll::VerticalRegion,
-    AuthMode, ServerAction, Workspace,
+    AuthMode, Workspace,
 };
 use crate::{
     appearance::layout::{ACCOUNT_ROW_HEIGHT, MARGIN, VOICE_DOCK_SECTION_HEIGHT, VOICE_DOCK_DIVIDER_HEIGHT},
     appearance::{Panel, PRODUCT_NAME},
-    server_icons::{action_icon, initial, ADD, JOIN, MAIL, PEOPLE, SETTINGS, SHIELD},
+    server_icons::{action_icon, initial, ADD, MAIL, PEOPLE, SETTINGS, SHIELD},
 };
 
 impl Render for Workspace {
@@ -42,6 +42,8 @@ impl Render for Workspace {
                 }
             }))
             .child(body)
+            .children(self.chat_picker_layer(window, cx))
+            .children(self.direct_call_banner(cx).map(|banner| deferred(banner).with_priority(2)))
             .when(self.layout_editor.editing(), |root| {
                 root.child(self.layout_editor_backdrop())
             })
@@ -91,6 +93,9 @@ impl Render for Workspace {
             .when_some(self.media_player.as_ref().filter(|player| player.expanded), |root, open| {
                 root.child(deferred(open.view.clone()).with_priority(5))
             })
+            .when_some(self.workshop_picker_overlay(cx), |root, picker| root.child(deferred(picker).with_priority(3)))
+            .when_some(self.embed_picker_overlay(cx), |root, picker| root.child(deferred(picker).with_priority(3)))
+            .when_some(self.role_picker_overlay(cx), |root, picker| root.child(deferred(picker).with_priority(3)))
             .when(self.profile_popover.is_some(), |root| {
                 root.child(deferred(self.profile_menu_surface.clone()).with_priority(3))
             })
@@ -303,12 +308,11 @@ impl Workspace {
         let theme = Theme::global(cx);
         let colors = theme.colors;
         let radius = theme.radius_lg;
-        div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size_full()
-            .relative()
+        div().id("auth-scroll")
+            .flex().flex_col().items_center()
+            .size_full().min_h(px(0.)).min_w(px(0.))
+            .relative().overflow_y_scroll().overflow_x_hidden()
+            .px_3().py_2()
             .child(
                 div().absolute().top(px(14.)).right(px(16.))
                     .child(Button::new("login-proxy-settings").ghost().icon_only()
@@ -316,9 +320,10 @@ impl Workspace {
                         .tooltip(tr("proxy.open_before_login"))
                         .on_click(cx.listener(|view, _, window, cx| view.open_proxy_dialog(window, cx))))
             )
+            .child(div().flex_1().min_h(px(48.)))
             .child(
                 div()
-                    .flex()
+                    .flex().flex_shrink_0().min_w(px(0.))
                     .flex_col()
                     .gap_4()
                     .w(px(380.0))
@@ -492,6 +497,7 @@ impl Workspace {
                             .map(|text| notice(text, colors.danger)),
                     ),
             )
+            .child(div().flex_1().min_h(px(16.)))
     }
 
     fn sync_dock_reveal(&mut self, cx: &Context<Self>) {
@@ -1232,6 +1238,7 @@ impl Workspace {
                         .child(initial(&server.name))
                         .into_any_element()
                 };
+                let menu_id = server.id.clone();
                 let server = server.clone();
                 let button = Button::new(SharedString::from(format!("server-{}", server.id)))
                     .size(px(38.0))
@@ -1249,6 +1256,10 @@ impl Workspace {
                     .flex()
                     .flex_shrink_0()
                     .justify_center()
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        view.open_server_context_menu(menu_id.clone(), event.position, window, cx);
+                    }))
                     .when(selected, |row| {
                         row.child(
                             div()
@@ -1273,15 +1284,13 @@ impl Workspace {
                     .bg(colors.border),
             );
         }
-        for (action, icon) in [(ServerAction::Create, ADD), (ServerAction::Join, JOIN)] {
-            rail = rail.child(
-                rail_action(action.title(), action.title(), icon)
-                    .disabled(self.server_action_pending)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.open_server_action(action, window, cx);
-                    })),
-            );
-        }
+        rail = rail.child(
+            rail_action("rail-add-server", tr("app.add_server"), ADD)
+                .disabled(self.server_action_pending)
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.open_server_chooser(window, cx);
+                })),
+        );
 
         div()
             .relative()

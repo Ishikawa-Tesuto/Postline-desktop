@@ -3,18 +3,140 @@ use super::*;
 pub(super) const SURFACE_COLOR_START: usize = COLOR_KEYS.len() + 15;
 pub(super) const COLOR_COUNT: usize = SURFACE_COLOR_START + 4;
 
+// Keep presentation order independent of the on-disk color and metric IDs.
+// A parameter belongs to one group and one section; reset/copy use the same
+// mapping as rendering, so moving a parameter cannot leave it behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Group {
+    BaseColors, InteractionColors, StatusColors,
+    Effects, Canvas, Panel, Toolbar,
+    GeneralShape, PanelShape, Avatars, Text, PanelWidths,
+    ControlGeometry, ControlColors, MenuGeometry, MenuColors,
+    PopoverGeometry, PopoverColors, MotionSpeed, MenuMotion, PopoverMotion,
+}
+
 impl Section {
-    pub(super) fn color_range(self) -> std::ops::Range<usize> {
-        let base = COLOR_KEYS.len();
+    pub(super) fn groups(self) -> &'static [Group] {
+        use Group::*;
         match self {
-            Self::Palette => 0..base,
-            Self::Menus => base..base + 4,
-            Self::Popovers => base + 4..base + 8,
-            Self::Controls => base + 8..SURFACE_COLOR_START,
-            Self::Surfaces => SURFACE_COLOR_START..COLOR_COUNT,
-            Self::Layout | Self::Geometry | Self::Frames | Self::Motion => 0..0,
+            Self::Identity => &[],
+            Self::Palette => &[BaseColors, InteractionColors, StatusColors],
+            Self::Surfaces => &[Effects, Canvas, Panel, Toolbar],
+            Self::Geometry => &[GeneralShape, PanelShape, Avatars],
+            Self::Typography => &[Text],
+            Self::Layout => &[PanelWidths],
+            Self::Controls => &[ControlGeometry, ControlColors],
+            Self::Menus => &[MenuGeometry, MenuColors],
+            Self::Popovers => &[PopoverGeometry, PopoverColors],
+            Self::Motion => &[MotionSpeed, MenuMotion, PopoverMotion],
         }
     }
+
+    pub(super) fn color_indices(self) -> impl Iterator<Item = usize> {
+        self.groups().iter().copied().flat_map(Group::color_indices)
+    }
+}
+
+impl Group {
+    pub(super) fn label(self) -> &'static str {
+        tr(match self {
+            Self::BaseColors => "themes.studio.group.base_colors",
+            Self::InteractionColors => "themes.studio.group.interactions",
+            Self::StatusColors => "themes.studio.group.status_colors",
+            Self::Effects => "themes.studio.group.effects",
+            Self::Canvas => "themes.surface_canvas",
+            Self::Panel => "themes.surface_panel",
+            Self::Toolbar => "themes.surface_toolbar",
+            Self::GeneralShape => "themes.studio.group.general_shape",
+            Self::PanelShape => "themes.studio.group.panel_shape",
+            Self::Avatars => "themes.studio.group.avatars",
+            Self::Text => "themes.studio.typography",
+            Self::PanelWidths => "themes.studio.group.panel_widths",
+            Self::ControlGeometry | Self::MenuGeometry | Self::PopoverGeometry => "themes.studio.group.dimensions",
+            Self::ControlColors | Self::MenuColors | Self::PopoverColors => "themes.colors",
+            Self::MotionSpeed => "themes.motion.tempo",
+            Self::MenuMotion => "themes.menus",
+            Self::PopoverMotion => "themes.popovers",
+        })
+    }
+
+    pub(super) fn color_indices(self) -> Vec<usize> {
+        let base = COLOR_KEYS.len();
+        match self {
+            Self::BaseColors => (0..5).collect(),
+            Self::InteractionColors => (5..10).collect(),
+            Self::StatusColors => vec![10, 11, 12, 13, 15],
+            Self::Canvas => vec![14],
+            Self::Panel => (SURFACE_COLOR_START..SURFACE_COLOR_START + 2).collect(),
+            Self::Toolbar => (SURFACE_COLOR_START + 2..COLOR_COUNT).collect(),
+            Self::MenuColors => (base..base + 4).collect(),
+            Self::PopoverColors => (base + 4..base + 8).collect(),
+            Self::ControlColors => (base + 8..SURFACE_COLOR_START).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(super) fn includes(self, metric: Metric) -> bool {
+        match metric {
+            Metric::Radius | Metric::LargeRadius | Metric::MediaRadius => self == Self::GeneralShape,
+            Metric::FrameRadius | Metric::Frame(_) => self == Self::PanelShape,
+            Metric::Presence => self == Self::Avatars,
+            Metric::Font => self == Self::Text,
+            Metric::Width(_) => self == Self::PanelWidths,
+            Metric::Motion(_) => self == Self::MotionSpeed,
+            Metric::Control(_) => self == Self::ControlGeometry,
+            Metric::Surface(SurfaceMetric::CanvasAngle) => self == Self::Canvas,
+            Metric::Surface(SurfaceMetric::PanelAngle | SurfaceMetric::PanelLift) => self == Self::Panel,
+            Metric::Surface(SurfaceMetric::ToolbarAngle | SurfaceMetric::ToolbarLift) => self == Self::Toolbar,
+            Metric::Popup(true, PopupMetric::Enter | PopupMetric::Exit | PopupMetric::Offset) => self == Self::MenuMotion,
+            Metric::Popup(false, PopupMetric::Enter | PopupMetric::Exit | PopupMetric::Offset) => self == Self::PopoverMotion,
+            Metric::Popup(true, _) => self == Self::MenuGeometry,
+            Metric::Popup(false, _) => self == Self::PopoverGeometry,
+        }
+    }
+}
+
+/// All slider IDs are independent of their presentation groups.
+pub(super) fn editor_metrics() -> Vec<Metric> {
+    let mut metrics = vec![
+        Metric::Radius,
+        Metric::LargeRadius,
+        Metric::MediaRadius,
+        Metric::FrameRadius,
+        Metric::Presence,
+        Metric::Font,
+        Metric::Width(Panel::Channels),
+        Metric::Width(Panel::Conversations),
+        Metric::Width(Panel::Members),
+    ];
+    for menu in [true, false] {
+        for metric in [
+            PopupMetric::Radius,
+            PopupMetric::Row,
+            PopupMetric::Padding,
+            PopupMetric::Enter,
+            PopupMetric::Exit,
+            PopupMetric::Offset,
+        ] {
+            if menu || !matches!(metric, PopupMetric::Row) {
+                metrics.push(Metric::Popup(menu, metric));
+            }
+        }
+    }
+    for metric in [
+        ControlMetric::Radius,
+        ControlMetric::Height,
+        ControlMetric::Row,
+        ControlMetric::Padding,
+    ] {
+        metrics.push(Metric::Control(metric));
+    }
+    for metric in [SurfaceMetric::CanvasAngle, SurfaceMetric::PanelAngle, SurfaceMetric::ToolbarAngle, SurfaceMetric::PanelLift, SurfaceMetric::ToolbarLift] {
+        metrics.push(Metric::Surface(metric));
+    }
+    metrics.extend(themes::FrameTarget::ALL.map(Metric::Frame));
+    metrics.extend(themes::MotionKind::ALL.map(Metric::Motion));
+    metrics
 }
 
 impl Metric {
@@ -192,14 +314,20 @@ pub(super) fn field_label(index: usize) -> String {
     }
 }
 
-pub(super) fn inherited_color(document: &Document, dark: bool, index: usize, cx: &gpui::App) -> gpui::Hsla {
+pub(super) fn inherited_color(document: &Document, dark: bool, index: usize) -> gpui::Hsla {
     if index >= SURFACE_COLOR_START {
         let offset = index - SURFACE_COLOR_START;
         let kind = if offset < 2 { themes::Surface::Panel } else { themes::Surface::Toolbar };
         let (start, end, _) = themes::surface_colors(kind, document, dark);
         if offset % 2 == 0 { start } else { end }
     } else {
-        COLOR_KEYS.get(index).map_or(Theme::global(cx).colors.popover, |(key, _)| document.palette(dark).color(key))
+        let key = if let Some((key, _)) = COLOR_KEYS.get(index) {
+            *key
+        } else {
+            ["panel", "text", "highlight", "border", "panel", "text", "highlight", "border",
+             "panel", "text", "highlight", "border", "highlight", "panel", "muted"][index - COLOR_KEYS.len()]
+        };
+        document.palette(dark).color(key)
     }
 }
 
@@ -256,6 +384,12 @@ pub(super) fn preview_document(mut draft: Document, fallback: &Document) -> Docu
     if draft.name.is_empty() || draft.name.chars().count() > 64 || draft.name.chars().any(char::is_control) {
         draft.name.clone_from(&fallback.name);
     }
+    if draft.author.chars().count() > 64 || draft.author.chars().any(char::is_control) {
+        draft.author.clone_from(&fallback.author);
+    }
+    if draft.description.chars().count() > 240 || draft.description.chars().any(char::is_control) {
+        draft.description.clone_from(&fallback.description);
+    }
     for dark in [false, true] {
         for index in 0..COLOR_COUNT {
             if !valid_color(color_value(&draft, dark, index), index) {
@@ -276,7 +410,7 @@ mod tests {
         let global = Metric::Motion(themes::MotionKind::Global);
         let media = Metric::Motion(themes::MotionKind::Media);
         assert_eq!(global.range(), (50., 200.));
-        assert!(Section::Motion.color_range().is_empty());
+        assert!(Section::Motion.color_indices().next().is_none());
         assert!(Section::Motion.includes(global));
         assert!(!Section::Geometry.includes(media));
         global.set(&mut document, Some(75.));
@@ -317,6 +451,22 @@ mod tests {
         assert_eq!(preview.light.get("text"), "#334455");
         assert_eq!(preview.geometry.radius, 9);
         assert!(preview.validate().is_ok());
+    }
+
+    #[test]
+    fn invalid_color_retains_the_last_valid_preview_and_inheritance_is_local() {
+        let mut valid = themes::aero();
+        valid.dark.set("panel", "#123456".into());
+        let mut draft = valid.clone();
+        draft.dark.set("panel", "#12".into());
+        draft.geometry.radius = 19;
+        let preview = preview_document(draft, &valid);
+        assert_eq!(preview.dark.get("panel"), "#123456");
+        assert_eq!(preview.geometry.radius, 19);
+        for index in [COLOR_KEYS.len(), COLOR_KEYS.len()+4, COLOR_KEYS.len()+8] {
+            assert_eq!(inherited_color(&preview, true, index), themes::parse_hex("#123456").unwrap());
+        }
+        assert_eq!(inherited_color(&preview, false, COLOR_KEYS.len()), valid.light.color("panel"));
     }
 
     #[test]

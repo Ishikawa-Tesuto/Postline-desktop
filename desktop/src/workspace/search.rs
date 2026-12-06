@@ -716,14 +716,12 @@ impl Workspace {
             .gap_3()
             .child(
                 div()
-                    .flex()
+                    .flex().flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(Input::new(&self.search.query)),
+                        div().flex_1().min_w(px(160.)).max_w_full()
+                            .child(Input::new(&self.search.query).w_full()),
                     )
                     .child(
                         Button::new("search-submit")
@@ -962,7 +960,7 @@ fn filter_field(
 ) -> impl IntoElement {
     let colors = Theme::global(cx).colors;
     div()
-        .w(px(width))
+        .w(px(width)).max_w_full().min_w(px(0.))
         .flex()
         .flex_col()
         .gap_1()
@@ -972,7 +970,7 @@ fn filter_field(
                 .text_color(colors.muted_foreground)
                 .child(label),
         )
-        .child(Input::new(input))
+        .child(Input::new(input).w_full())
 }
 
 fn quick_option(

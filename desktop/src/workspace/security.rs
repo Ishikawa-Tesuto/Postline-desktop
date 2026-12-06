@@ -647,40 +647,6 @@ impl Workspace {
         self.saved_accounts = accounts::list(&self.api).unwrap_or_default();
         self.account_add_mode = false;
         self.session = Some(session);
-        // The full account tag is returned by /me/account, not by the login
-        // User record. Resolve it asynchronously; never invent #0000.
-        if saved {
-            if let Some(active) = self.session.as_ref().filter(|active| {
-                self.saved_accounts.iter().find(|record| record.user_id == active.user.id)
-                    .is_none_or(|record| record.discriminator.is_none())
-            }) {
-                let tag_session = active.clone();
-                let user_id = tag_session.user.id.clone();
-                let tag_api = self.api.clone();
-                let read_api = tag_api.clone();
-                let revision = self.account_revision;
-                let request = self.runtime.spawn(async move {
-                    read_api.account_info(&tag_session).await
-                });
-                cx.spawn(async move |view, cx| {
-                    if let Ok(Ok(info)) = request.await {
-                        if let Err(error) = accounts::remember_discriminator(
-                            &tag_api, &user_id, &info.discriminator,
-                        ) {
-                            eprintln!("Postline accounts: cannot save account tag: {error:#}");
-                        }
-                        let _ = view.update(cx, |view, cx| {
-                            if view.account_revision == revision && view.session.as_ref()
-                                .is_some_and(|session| session.user.id == user_id)
-                            {
-                                view.saved_accounts = accounts::list(&view.api).unwrap_or_default();
-                                cx.notify();
-                            }
-                        });
-                    }
-                }).detach();
-            }
-        }
         // Display the previous Home immediately when switching back to this
         // saved account. Always revalidate below: its Gateway was disconnected.
         if let Some(active) = self.session.as_ref() {
@@ -782,42 +748,25 @@ impl Workspace {
             let api = self.api.clone();
             let background = self.background.clone();
             let runtime = self.runtime.clone();
-            cx.spawn(async move |view, cx| {
+            cx.spawn(async move |_, _| {
                 let restored = match read.await {
                     Ok(Some((_, secret))) => match String::from_utf8(secret) {
                         Ok(token) => runtime.spawn({
                             let api = api.clone();
-                            async move {
-                                let session = api.restore_session(token).await?;
-                                // The /me/account endpoint owns the immutable
-                                // discriminator; the login User does not.
-                                let info = api.account_info(&session).await.ok();
-                                Ok::<_, anyhow::Error>((session, info))
-                            }
+                            async move { api.restore_session(token).await }
                         }).await.ok().and_then(Result::ok),
                         Err(_) => None,
                     },
                     _ => None,
                 };
                 background.finish_restore(&api, &account_id);
-                if let Some((session, info)) = restored {
+                if let Some(session) = restored {
                     // Another window may have removed the account while the
                     // credential request was running. Never revive it.
                     if session.user.id == account_id && accounts::list(&api)
                         .ok().is_some_and(|entries| entries.iter()
                             .any(|entry| entry.user_id == account_id))
                     {
-                        if let Some(info) = info {
-                            if let Err(error) = accounts::remember_discriminator(
-                                &api, &account_id, &info.discriminator,
-                            ) {
-                                eprintln!("Postline accounts: cannot save background tag: {error:#}");
-                            }
-                            let _ = view.update(cx, |view, cx| {
-                                view.saved_accounts = accounts::list(&view.api).unwrap_or_default();
-                                cx.notify();
-                            });
-                        }
                         background.connect_inactive(api, session);
                     }
                 }
@@ -991,6 +940,8 @@ impl Workspace {
         self.persist_navigation();
         self.flush_drafts();
         self.account_revision += 1;
+        self.invite_cards = Default::default();
+        self.marking_servers.clear();
         self.cancel_media_previews();
         self.startup_prefetch = Default::default();
         self.startup_layout = None;
@@ -1004,6 +955,7 @@ impl Workspace {
         // Voice-room text and its watcher are account-scoped too. A floating
         // chat must never remain visible after switching identities.
         self.reset_floating_voice_chat(cx);
+        self.reset_direct_calls(cx);
         self.voice.leave(None);
         self.dock_reveal = Default::default();
         self.members_reveal = Default::default();

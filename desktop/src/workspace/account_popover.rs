@@ -278,13 +278,7 @@ impl Workspace {
             .and_then(|profile| profile.global_name.as_deref())
             .unwrap_or_else(|| user.label())
             .to_owned();
-        let tag = self
-            .account_mini_details
-            .as_ref()
-            .and_then(|profile| profile.discriminator.as_deref())
-            .filter(|tag| !tag.is_empty())
-            .map(|tag| format!("{}#{tag}", user.username))
-            .unwrap_or_else(|| format!("@{}", user.username));
+        let tag = format!("@{}", user.username);
         let bio = self
             .account_mini_details
             .as_ref()
@@ -638,8 +632,6 @@ impl Workspace {
     }
 
     /// Compact account switcher, opened by the button in the mini-profile.
-    /// The list shows an account's real discriminator only if it has been
-    /// returned by the API. The server owns the username/tag, not this view.
     fn accounts_menu(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let style = Style::get(Kind::Menu, cx);
         let current_id = self.session.as_ref().map(|session| session.user.id.as_str());
@@ -671,7 +663,7 @@ impl Workspace {
             }))
             .children(self.saved_accounts.iter().map(|entry| {
                 let id = entry.user_id.clone();
-                let label = entry.tag();
+                let label = entry.handle();
                 let selected = current_id == Some(entry.user_id.as_str());
                 Button::new(gpui::SharedString::from(format!("account-menu-{id}")))
                     .ghost()
@@ -753,7 +745,7 @@ impl Workspace {
                 let pending = self.account_remove_pending.is_some();
                 let removing = self.account_remove_pending.as_deref() == Some(entry.user_id.as_str());
                 let confirming = self.account_remove_confirm.as_deref() == Some(entry.user_id.as_str());
-                let tag = entry.tag();
+                let tag = entry.handle();
                 div()
                     .w_full()
                     .flex()

@@ -140,6 +140,7 @@ pub(super) struct RoleEditor {
     permission_changes: std::collections::BTreeMap<String, bool>,
     adding: bool,
     picker_open: bool,
+    picker_position: Option<gpui::Point<gpui::Pixels>>,
     picker_hue: f32,
 }
 
@@ -192,6 +193,21 @@ enum Saved {
 }
 
 impl Workspace {
+    pub(in crate::workspace) fn dismiss_role_picker(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(editor) = self.role_settings_mut().and_then(|settings| settings.role_editor.as_mut()) else { return false; };
+        if !editor.picker_open { return false; }
+        editor.picker_open = false;
+        editor.picker_position = None;
+        cx.notify();
+        true
+    }
+    pub(in crate::workspace) fn role_picker_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let ModalContent::ServerSettings(settings) = &self.modal.as_ref()?.content else { return None; };
+        let editor = settings.role_editor.as_ref().filter(|editor| editor.picker_open && editor.tab == Tab::Display)?;
+        if !settings.roles_tab || settings.pending || (settings.base_role(&editor.original) && !self.owns_selected_server()) { return None; }
+        let body = self.role_spectrum(editor, cx);
+        Some(self.floating_color_picker("role-floating-picker", editor.picker_position?, body, cx))
+    }
     fn role_settings_mut(&mut self) -> Option<&mut ServerSettings> {
         match &mut self.modal.as_mut()?.content {
             ModalContent::ServerSettings(settings) => Some(settings),
@@ -253,6 +269,7 @@ impl Workspace {
                 permission_changes: Default::default(),
                 adding: false,
                 picker_open: false,
+                picker_position: None,
                 picker_hue: 0.75,
             }
         });
@@ -508,11 +525,13 @@ impl Workspace {
     pub(super) fn role_settings_body(
         &self,
         settings: &ServerSettings,
+        width: f32,
+        rem: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if let Some(editor) = &settings.role_editor {
             return self
-                .role_editor_body(settings, editor, cx)
+                .role_editor_body(settings, editor, width, rem, cx)
                 .into_any_element();
         }
         let colors = Theme::global(cx).colors;
@@ -704,9 +723,14 @@ impl Workspace {
         &self,
         settings: &ServerSettings,
         editor: &RoleEditor,
+        width: f32,
+        rem: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
+        let wide = width >= 182. + rem * 0.75 + 400.;
+        let nav_width = if wide { 182. } else { width };
+        let content_width = if wide { width - nav_width - rem * 0.75 } else { width };
         let base = settings.base_role(&editor.original);
         let label = if base {
             "@everyone".into()
@@ -723,10 +747,9 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_1()
-            .w(px(182.))
-            .max_w(gpui::relative(0.38))
+            .w(px(nav_width))
             .flex_shrink_0()
-            .max_h(px(510.))
+            .max_h(px(if wide { 510. } else { 150. }))
             .overflow_y_scroll()
             .p_2()
             .border_1()
@@ -841,9 +864,9 @@ impl Workspace {
             Tab::Members => self.role_members(settings, editor, cx).into_any_element(),
         };
         let dirty = settings.has_unsaved_role(cx);
-        div().flex().items_start().gap_3().child(nav).child(
-            div()
-                .flex_1()
+        div().w(px(width)).flex().items_start().gap_3()
+            .when(!wide, |shell| shell.flex_col()).child(nav).child(
+            div().w(px(content_width)).flex_shrink_0()
                 .min_w(px(0.))
                 .flex()
                 .flex_col()
@@ -948,20 +971,18 @@ impl Workspace {
                                     .border_color(colors.border)
                                     .bg(preview),
                             )
-                            .on_click(cx.listener(|view, _, _, cx| {
+                            .on_click(cx.listener(|view, event, _, cx| {
                                 if let Some(editor) = view
                                     .role_settings_mut()
                                     .and_then(|settings| settings.role_editor.as_mut())
                                 {
                                     editor.picker_open = !editor.picker_open;
+                                    editor.picker_position = editor.picker_open.then(|| crate::workspace::controls::menu_position(event));
                                     cx.notify();
                                 }
                             })),
                     ),
             )
-            .when(editor.picker_open && !disabled, |body| {
-                body.child(self.role_spectrum(editor, cx))
-            })
             .child(
                 div().flex().flex_wrap().gap_1().children(
                     [

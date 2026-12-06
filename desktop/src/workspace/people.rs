@@ -418,7 +418,9 @@ pub(super) fn presence_label(status: &str) -> &'static str {
 
 /// Respects theme-specific indicator radius and colors, including Paper A3.
 pub(super) fn presence_indicator(status: &str, size: Pixels, cx: &App) -> Div {
-    let style = crate::appearance::presence_style(size, cx);
+    presence_indicator_with_style(status, size, crate::appearance::presence_style(size, cx))
+}
+pub(super) fn presence_indicator_with_style(status: &str, size: Pixels, style: crate::appearance::PresenceStyle) -> Div {
     let border = if size >= px(16.) { px(2.) } else { px(1.) };
     let color = match status {
         "online" => style.online,

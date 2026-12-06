@@ -76,6 +76,7 @@ impl BackgroundSnapshot {
             PresenceEvent::NotificationSettings(preferences) => {
                 self.update_notifications(preferences.clone());
             }
+            PresenceEvent::DirectCall(_) => {},
             PresenceEvent::Notification(_) => {
                 // Message notifications can arrive without a separate inbox event.
                 self.inbox_revision = self.inbox_revision.wrapping_add(1);

@@ -291,8 +291,15 @@ fn member_row(
     status: &str,
     avatar: super::people::PersonAvatar,
     cx: &App,
-) -> Button {
-    Button::new(SharedString::from(format!("member-{}", target.user)))
+) -> gpui::Stateful<gpui::Div> {
+    let menu_view = view.clone();
+    let menu_target = target.clone();
+    div().id(SharedString::from(format!("member-menu-{}", target.user))).w_full().on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
+        cx.stop_propagation();
+        let _ = menu_view.update(cx, |view, cx| {
+            view.open_member_context_menu(menu_target.clone(), event.position, window, cx);
+        });
+    }).child(Button::new(SharedString::from(format!("member-{}", target.user)))
         .ghost()
         .w_full()
         .justify_start()
@@ -333,7 +340,44 @@ fn member_row(
                     cx,
                 )
             });
-        })
+        }))
+}
+
+impl Workspace {
+    fn open_member_context_menu(&mut self, target: super::profiles::ProfileTarget, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::ui::menu::{Item, Menu};
+        use super::menus::MenuKind;
+        if self.modal.is_some() || self.session.is_none() { return; }
+        let own = self.session.as_ref().is_some_and(|session| session.user.id == target.user);
+        let account = self.account_revision;
+        let revision = self.server_revision;
+        let channel = self.channel_revision;
+        let weak = cx.weak_entity();
+        let id = target.user.clone();
+        let action = |label, run: fn(&mut Workspace, super::profiles::ProfileTarget, &mut Window, &mut Context<Workspace>)| {
+            let weak = weak.clone(); let target = target.clone();
+            Item::new(label).on_click(move |_, window, cx| {
+                let weak = weak.clone(); let target = target.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.account_revision != account || view.server_revision != revision || view.channel_revision != channel || view.modal.is_some() { return; }
+                        view.dismiss_context_menu_now(window, cx);
+                        run(view, target, window, cx);
+                    });
+                });
+            })
+        };
+        let profile = self.profile_context_item(target.clone(), cx);
+        let copy = Self::copy_user_id_context_item(id.clone());
+        let popup = Menu::build(window, cx, |menu, _, _| {
+            menu.min_w(px(200.))
+                .item(profile)
+                .when(!own, |menu| menu.item(action(tr("common.message"), |view, target, window, cx| view.open_direct_message(target.user, window, cx))))
+                .separator()
+                .item(copy)
+        });
+        self.show_context_menu(MenuKind::Member(id), popup, position, window, cx);
+    }
 }
 
 #[cfg(test)]

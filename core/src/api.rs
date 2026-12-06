@@ -140,8 +140,6 @@ pub struct AccountInfo {
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
-    pub discriminator: String,
-    #[serde(default)]
     pub email: Option<String>,
     #[serde(default)]
     pub email_verified: bool,
@@ -187,7 +185,6 @@ pub struct Profile {
     pub username: String,
     #[serde(alias = "displayName")]
     pub global_name: Option<String>,
-    pub discriminator: Option<String>,
     #[serde(default)]
     pub badges: Vec<AccountBadge>,
     pub online: Option<bool>,
@@ -209,7 +206,6 @@ struct ProfileReply {
 pub struct Relationship {
     pub user_id: String,
     pub username: String,
-    pub discriminator: String,
     pub display_name: Option<String>,
     pub status: String,
     pub relationship_type: RelationshipType,
@@ -500,6 +496,32 @@ pub struct VoiceJoin {
     pub url: String,
     pub token: String,
     pub room: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum DirectCallPhase {
+    Ringing,
+    Active,
+    Ended,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectCall {
+    pub id: String,
+    pub channel_id: String,
+    pub caller_id: String,
+    pub recipient_id: String,
+    pub caller_name: String,
+    pub recipient_name: String,
+    pub phase: DirectCallPhase,
+    pub expires_at: i64,
+}
+
+#[derive(Deserialize)]
+struct DirectCallResponse {
+    call: Option<DirectCall>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -1089,7 +1111,6 @@ impl Api {
         response(self.get(session, &["me"]).await?).await
     }
 
-    /// The discriminator is intentionally not exposed as a client-editable field.
     pub async fn update_account_credentials(
         &self,
         session: &Session,
@@ -1305,17 +1326,13 @@ impl Api {
         &self,
         session: &Session,
         username: &str,
-        tag: &str,
     ) -> Result<bool> {
         #[derive(Deserialize)]
         struct Reply {
             accepted: bool,
         }
-        let profile: ProfileReply = response(
-            self.get(session, &["users", "by-tag", username, tag])
-                .await?,
-        )
-        .await?;
+        let request = self.get(session, &["users", "by-username", username]).await?;
+        let profile: ProfileReply = response(request).await?;
         let id = profile
             .user
             .id
@@ -1502,6 +1519,14 @@ impl Api {
         )
         .await?;
         Ok(reply.item)
+    }
+
+    /// Only same-origin artwork is safe to fetch automatically for an invite card.
+    /// User-initiated viewers retain their existing media policy.
+    pub fn is_same_origin_media(&self, source: &str) -> bool {
+        self.base.join(source.trim()).is_ok_and(|url| {
+            url.origin() == self.base.origin() && url.username().is_empty() && url.password().is_none()
+        })
     }
 
     pub fn media_url(&self, source: &str) -> Result<String> {
@@ -2224,6 +2249,39 @@ impl Api {
                 .bearer_auth(self.access_token(session).await?)
                 .json(&json!({ "channelId": channel_id })),
         ).await
+    }
+
+    pub async fn direct_call(&self, session: &Session) -> Result<Option<DirectCall>> {
+        let response: DirectCallResponse = response(
+            self.get(session, &["voice", "direct-calls"]).await?,
+        ).await?;
+        Ok(response.call)
+    }
+
+    pub async fn start_direct_call(&self, session: &Session, channel_id: &str) -> Result<DirectCall> {
+        let reply: DirectCallResponse = response(self.client
+            .post(append(&self.base, &["voice", "direct-calls"]))
+            .bearer_auth(self.access_token(session).await?)
+            .json(&json!({ "channelId": channel_id }))).await?;
+        reply.call.ok_or_else(|| anyhow::anyhow!("missing direct call").into())
+    }
+
+    pub async fn accept_direct_call(&self, session: &Session, id: &str) -> Result<DirectCall> {
+        let reply: DirectCallResponse = response(self.client
+            .post(append(&self.base, &["voice", "direct-calls", id, "accept"]))
+            .bearer_auth(self.access_token(session).await?)).await?;
+        reply.call.ok_or_else(|| anyhow::anyhow!("missing direct call").into())
+    }
+
+    pub async fn join_direct_call(&self, session: &Session, id: &str) -> Result<VoiceJoin> {
+        response(self.client.post(append(&self.base, &["voice", "direct-calls", id, "join"]))
+            .bearer_auth(self.access_token(session).await?)).await
+    }
+
+    pub async fn end_direct_call(&self, session: &Session, id: &str) -> Result<()> {
+        let _: serde_json::Value = response(self.client.delete(append(&self.base, &["voice", "direct-calls", id]))
+            .bearer_auth(self.access_token(session).await?)).await?;
+        Ok(())
     }
 
     pub async fn voice_participants(&self, session: &Session, room: &str) -> Result<Vec<VoiceParticipant>> {

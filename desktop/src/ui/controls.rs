@@ -2,7 +2,7 @@
 //! keyboard activation and disabled-event handling; content colors are explicit
 //! so library hover defaults cannot leak into labels and icons.
 use crate::{
-    appearance::themes::{parse_hex, MotionKind, ThemeLibrary},
+    appearance::themes::{parse_hex, MotionKind, PreviewStyle, ThemeLibrary},
     locale::tr,
 };
 use gpui::{
@@ -48,7 +48,9 @@ pub(crate) struct Geometry {
 }
 impl Geometry {
     pub fn get(cx: &App) -> Self {
-        let doc = cx.global::<ThemeLibrary>().effective_ref();
+        Self::for_document(cx.global::<ThemeLibrary>().effective_ref(), Theme::global(cx).radius)
+    }
+    fn for_document(doc: &crate::appearance::themes::Document, radius: gpui::Pixels) -> Self {
         let spec = &doc.components.controls;
         Self {
             height: px(spec.height as f32),
@@ -57,7 +59,7 @@ impl Geometry {
             radius: spec
                 .radius
                 .map(|v| px(v as f32))
-                .unwrap_or(Theme::global(cx).radius),
+                .unwrap_or(radius),
         }
     }
 }
@@ -72,6 +74,7 @@ pub(crate) struct Button {
     selected: bool,
     row: bool,
     icon_only: bool,
+    appearance: Option<PreviewStyle>,
 }
 impl Button {
     pub fn new(id: impl Into<ElementId>) -> Self {
@@ -84,6 +87,7 @@ impl Button {
             selected: false,
             row: false,
             icon_only: false,
+            appearance: None,
         }
     }
     pub fn row(mut self) -> Self {
@@ -92,6 +96,10 @@ impl Button {
     }
     pub fn icon_only(mut self) -> Self {
         self.icon_only = true;
+        self
+    }
+    pub fn preview_style(mut self, appearance: &PreviewStyle) -> Self {
+        self.appearance = Some(appearance.clone());
         self
     }
     pub fn preview(mut self, state: State) -> Self {
@@ -161,50 +169,45 @@ impl RenderOnce for Button {
     fn render(mut self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = Theme::global(cx);
         let colors = theme.colors;
-        let geometry = Geometry::get(cx);
-        let spec = &cx
-            .global::<ThemeLibrary>()
-            .effective_ref()
-            .components
-            .controls;
-        let palette = if theme.mode.is_dark() {
-            &spec.dark
-        } else {
-            &spec.light
-        };
+        let appearance = self.appearance.as_ref();
+        let document = appearance.map_or_else(|| cx.global::<ThemeLibrary>().effective_ref(), |p| p.document.as_ref());
+        let geometry = Geometry::for_document(document, appearance.map_or(theme.radius, PreviewStyle::radius));
+        let spec = &document.components.controls;
+        let palette = if appearance.map_or(theme.mode.is_dark(), |p| p.dark) { &spec.dark } else { &spec.light };
+        let base = |key: &str, fallback| appearance.map_or(fallback, |p| p.color(key));
         let color = |value: &Option<String>, fallback: Hsla| {
             value.as_deref().and_then(parse_hex).unwrap_or(fallback)
         };
         let (background, foreground, hover, pressed) = match self.variant {
             ButtonVariant::Primary => (
-                colors.primary,
-                colors.primary_foreground,
-                colors.primary_hover,
-                colors.primary_active,
+                base("primary", colors.primary),
+                base("primaryText", colors.primary_foreground),
+                base("accent", colors.primary_hover),
+                base("accent", colors.primary_active),
             ),
             ButtonVariant::Danger => (
-                colors.danger,
-                colors.danger_foreground,
-                colors.danger_hover,
-                colors.danger_active,
+                base("danger", colors.danger),
+                base("primaryText", colors.danger_foreground),
+                base("danger", colors.danger_hover),
+                base("danger", colors.danger_active),
             ),
             ButtonVariant::Link => (
                 gpui::transparent_black(),
-                colors.link,
+                base("accent", colors.link),
                 gpui::transparent_black(),
                 gpui::transparent_black(),
             ),
             ButtonVariant::Ghost | ButtonVariant::Text => (
                 gpui::transparent_black(),
-                color(&palette.text, colors.foreground),
-                color(&palette.highlight, colors.list_hover),
-                color(&palette.pressed, colors.list_active),
+                color(&palette.text, base("text", colors.foreground)),
+                color(&palette.highlight, base("highlight", colors.list_hover)),
+                color(&palette.pressed, base("highlight", colors.list_active)),
             ),
             _ => (
-                color(&palette.background, colors.secondary),
-                color(&palette.text, colors.secondary_foreground),
-                color(&palette.highlight, colors.secondary_hover),
-                color(&palette.pressed, colors.secondary_active),
+                color(&palette.background, base("panel", colors.secondary)),
+                color(&palette.text, base("text", colors.secondary_foreground)),
+                color(&palette.highlight, base("highlight", colors.secondary_hover)),
+                color(&palette.pressed, base("highlight", colors.secondary_active)),
             ),
         };
         let disabled = self.disabled || self.state == State::Disabled;
@@ -214,12 +217,12 @@ impl RenderOnce for Button {
             .as_ref()
             .and_then(|style| style.color);
         let foreground = if disabled {
-            color(&palette.disabled_text, colors.muted_foreground)
+            color(&palette.disabled_text, base("muted", colors.muted_foreground))
         } else {
             explicit.unwrap_or(foreground)
         };
         let bg = if disabled {
-            color(&palette.disabled_background, colors.secondary)
+            color(&palette.disabled_background, base("panel", colors.secondary))
         } else {
             match self.state {
                 State::Hover => hover,
@@ -228,8 +231,8 @@ impl RenderOnce for Button {
             }
         };
         let border = match self.state {
-            State::Focus => colors.ring,
-            State::Error => colors.danger,
+            State::Focus => base("accent", colors.ring),
+            State::Error => base("danger", colors.danger),
             _ => color(
                 &palette.border,
                 if matches!(
@@ -238,7 +241,7 @@ impl RenderOnce for Button {
                 ) {
                     gpui::transparent_black()
                 } else {
-                    colors.border
+                    base("border", colors.border)
                 },
             ),
         };
@@ -255,12 +258,21 @@ impl RenderOnce for Button {
                 .active(pressed)
                 .border(border),
         };
+        let focus_color = base("accent", colors.ring);
+        let preview_font = appearance.map(PreviewStyle::font);
+        let native_link = appearance.is_none() && matches!(self.variant, ButtonVariant::Link);
+        let preview_duration = appearance.map(|p| {
+            if cx.global::<crate::appearance::AppearancePreferences>().options.animate_modals {
+                p.duration(MotionKind::Controls, 90) as u16
+            } else { 0 }
+        });
         let caller_style = self.inner.style().clone();
         self.inner = self
             .inner
             .h(geometry.height)
             .px(geometry.padding)
             .rounded(geometry.radius)
+            .when_some(preview_font, |button, font| button.text_size(font))
             .when(self.row, |button| {
                 button
                     .h_auto()
@@ -281,17 +293,17 @@ impl RenderOnce for Button {
         let duration = if disabled || self.state != State::Normal {
             0
         } else {
-            microinteraction_ms(cx)
+            preview_duration.unwrap_or_else(|| microinteraction_ms(cx))
         };
         self.inner
             .background_transition(duration)
             .custom(variant)
-            .when(matches!(self.variant, ButtonVariant::Link), |button| {
+            .when(native_link, |button| {
                 button.link()
             })
             .selected(self.selected)
             .disabled(disabled)
-            .focus(move |style| style.border_1().border_color(colors.ring))
+            .focus(move |style| style.border_1().border_color(focus_color))
             .when(disabled, |button| button.bg(bg).opacity(0.55))
             .when(
                 self.state == State::Focus || self.state == State::Error,
@@ -306,6 +318,7 @@ impl RenderOnce for Button {
                     .justify_center()
                     .gap_2()
                     .text_color(foreground)
+                    .when_some(preview_font, |label, font| label.text_size(font))
                     .when(self.row, |label| label.w_full().flex_1())
                     .children(self.children),
             )
@@ -319,21 +332,32 @@ pub(crate) fn toggle(
     checked: bool,
     cx: &App,
 ) -> Button {
+    toggle_with_style(id, label, checked, cx, None)
+}
+pub(crate) fn toggle_with_style(
+    id: impl Into<ElementId>, label: impl Into<SharedString>, checked: bool, cx: &App,
+    appearance: Option<&PreviewStyle>,
+) -> Button {
     let theme = Theme::global(cx);
     let colors = theme.colors;
-    let geometry = Geometry::get(cx);
-    Button::new(id).ghost().row().child(
+    let geometry = appearance.map_or_else(|| Geometry::get(cx), |p| Geometry::for_document(&p.document, p.radius()));
+    let base = |key, fallback| appearance.map_or(fallback, |p| p.color(key));
+    let timing = |base| appearance.map_or_else(|| control_transition_ms(cx, MotionKind::Switches, base), |p| {
+        if cx.global::<crate::appearance::AppearancePreferences>().options.animate_modals { p.duration(MotionKind::Switches, base) as u16 } else { 0 }
+    });
+    Button::new(id).ghost().row().when_some(appearance, |button, p| button.preview_style(p)).child(
         div()
             .w_full()
             .min_w(px(0.))
             .flex()
             .items_center()
             .gap_3()
-            .child(div().flex_1().min_w(px(0.)).text_sm().child(label.into()))
+            .child(div().flex_1().min_w(px(0.)).text_sm()
+                .when_some(appearance, |label, p| label.text_size(p.font() * 0.875)).child(label.into()))
             .child(
                 div()
                     .id("toggle-track")
-                    .background_transition(control_transition_ms(cx, MotionKind::Switches, 90))
+                    .background_transition(timing(90))
                     .w(px(36.))
                     .h(px(20.))
                     .flex_shrink_0()
@@ -342,15 +366,15 @@ pub(crate) fn toggle(
                     .p(px(2.))
                     .rounded(geometry.radius)
                     .bg(if checked {
-                        colors.primary
+                        base("primary", colors.primary)
                     } else {
-                        colors.switch
+                        base("muted", colors.switch)
                     })
                     .child(SwitchThumb {
                         checked,
-                        duration_ms: u64::from(control_transition_ms(cx, MotionKind::Switches, 120)),
+                        duration_ms: u64::from(timing(120)),
                         radius: geometry.radius,
-                        color: colors.switch_thumb,
+                        color: base("primaryText", colors.switch_thumb),
                     }),
             ),
     )
@@ -456,6 +480,7 @@ pub(crate) struct Field {
     disabled: bool,
     preview: State,
     multiline: bool,
+    appearance: Option<PreviewStyle>,
 }
 impl Field {
     pub fn new(input: &Entity<InputState>) -> Self {
@@ -467,7 +492,12 @@ impl Field {
             disabled: false,
             preview: State::Normal,
             multiline: false,
+            appearance: None,
         }
+    }
+    pub fn preview_style(mut self, appearance: &PreviewStyle) -> Self {
+        self.appearance = Some(appearance.clone());
+        self
     }
     pub fn multiline(mut self) -> Self {
         self.multiline = true;
@@ -499,23 +529,32 @@ impl Disableable for Field {
 impl RenderOnce for Field {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
-        let geometry = Geometry::get(cx);
+        let appearance = self.appearance.as_ref();
+        let geometry = appearance.map_or_else(|| Geometry::get(cx), |p| Geometry::for_document(&p.document, p.radius()));
+        let base = |key, fallback| appearance.map_or(fallback, |p| p.color(key));
+        let danger = base("danger", colors.danger);
+        let ring = base("accent", colors.ring);
+        let muted = base("muted", colors.muted_foreground);
         let invalid = self.error.is_some() || self.preview == State::Error;
         div()
             .w_full()
             .min_w(px(0.))
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap_1()
-            .children(self.label.map(|label| div().text_sm().child(label)))
+            .when_some(appearance, |field, p| field.text_color(p.color("text")).text_size(p.font()))
+            .children(self.label.map(|label| div().w_full().min_w(px(0.)).flex_shrink_0().text_sm().when_some(appearance, |node, p| node.text_size(p.font() * 0.875)).child(label)))
             .child(
                 Input::new(&self.input)
+                    .w_full()
                     .disabled(self.disabled || self.preview == State::Disabled)
                     .when(!self.multiline, |input| input.h(geometry.height))
                     .rounded(geometry.radius)
-                    .when(invalid, |input| input.border_color(colors.danger))
+                    .when_some(appearance, |input, p| input.bg(p.color("background")).text_color(p.color("text")).text_size(p.font()).border_color(p.color("border")))
+                    .when(invalid, |input| input.border_color(danger))
                     .when(self.preview == State::Focus && !invalid, |input| {
-                        input.border_color(colors.ring)
+                        input.border_color(ring)
                     }),
             )
             .children(
@@ -523,12 +562,13 @@ impl RenderOnce for Field {
                     .or_else(|| invalid.then(|| tr("controls.check_this_value").into()))
                     .or(self.hint)
                     .map(|message| {
-                        div()
+                        div().w_full().min_w(px(0.)).flex_shrink_0()
                             .text_xs()
+                            .when_some(appearance, |node, p| node.text_size(p.font() * 0.75))
                             .text_color(if invalid {
-                                colors.danger
+                                danger
                             } else {
-                                colors.muted_foreground
+                                muted
                             })
                             .child(message)
                     }),

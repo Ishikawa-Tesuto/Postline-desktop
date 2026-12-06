@@ -205,15 +205,33 @@ impl Workspace {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
                     .flex_1()
                     .min_w(px(0.0))
-                    .children(self.conversation_portrait(cx))
                     .child(
                         div()
-                            .truncate()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child(channel.name.clone()),
+                            .id("dm-profile-header")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w(px(0.0))
+                            .max_w_full()
+                            .children(self.conversation_portrait(cx))
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child(channel.name.clone()),
+                            )
+                            .when_some(self.conversation_profile_target(), |header, target| {
+                                header.cursor_pointer()
+                                    .tooltip(move |window, cx| Tooltip::new(tr("common.profile")).build(window, cx))
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        if view.modal.is_none() && view.conversation_profile_target().as_ref() == Some(&target) {
+                                            view.show_profile(target.clone(), window, cx);
+                                        }
+                                    }))
+                            }),
                     )
                     .into_any_element()
             } else {
@@ -237,6 +255,12 @@ impl Workspace {
                     })
                     .when(channel.is_some() && voice_room.is_none(), |tools| {
                         tools.children(self.older_history_button(HistoryView::Main, self.live, cx))
+                    })
+                    .when(self.can_start_direct_call(), |tools| {
+                        tools.child(super::controls::icon_action(
+                            "start-direct-call", tr("calls.start"), crate::server_icons::VOICE,
+                        ).disabled(self.call_button_disabled())
+                            .on_click(cx.listener(|view, _, window, cx| view.start_direct_call(window, cx))))
                     })
                     .when(voice_room.is_some(), |tools| tools.child(self.voice_fullscreen_button(window)))
                     .child(self.conversation_tools(width, window, cx)),
@@ -684,7 +708,7 @@ impl Workspace {
         if surface == Surface::VoiceChat { &self.voice_chat.input } else { &self.draft }
     }
 
-    fn composer_input(&self, surface: Surface) -> &Entity<InputState> {
+    pub(super) fn composer_input(&self, surface: Surface) -> &Entity<InputState> {
         self.editing_on(surface)
             .map_or_else(|| self.draft_input(surface), |edit| &edit.input)
     }
@@ -841,6 +865,15 @@ impl Workspace {
                     .child(div().flex_1().min_w(px(0.)).child(
                         Input::new(input).disabled(pending),
                     ))
+                    .when(!editing, |row| {
+                        row.child(
+                            Button::new("compose-picker").ghost().size(px(30.)).mb(px(4.))
+                                .label("☺").tooltip(tr("picker.open"))
+                                .on_click(cx.listener(move |view, event, window, cx| {
+                                    view.open_chat_picker(surface, super::controls::menu_position(event), window, cx);
+                                })),
+                        )
+                    })
                     .when(editing, |row| {
                         row.child(
                             Button::new("save-message-edit")
@@ -1073,10 +1106,6 @@ impl Workspace {
                 } else {
                     Self::start_voice_reply
                 }).disabled(!can_start_edit))
-                .item(item(
-                    tr("messages.author_profile"),
-                    if main { Self::show_main_message_author } else { Self::show_voice_message_author },
-                ))
                 .when(can_edit || can_delete, |menu| {
                     menu.separator()
                         .when(can_edit, |menu| {
@@ -1444,6 +1473,120 @@ fn history_skeleton(
     }).absolute().inset_0())
 }
 
+/// Only native Postline invitation URIs are recognized automatically. Ordinary
+/// URLs and mixed prose stay selectable and are never sent to another host.
+fn native_invitation(content: &str) -> Option<String> {
+    let value = content.trim();
+    let suffix = value.strip_prefix("postline://invite/")?;
+    if !(4..=32).contains(&suffix.len()) || !suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { return None; }
+    postline_core::invite_identifier(value).ok().filter(|id| id.as_str() == suffix)
+}
+
+const INVITE_CARD_LIMIT: usize = 128;
+const INVITE_CARD_IN_FLIGHT: usize = 4;
+
+#[derive(Default)]
+pub(super) struct InviteCards {
+    entries: std::collections::HashMap<String, InviteCardEntry>,
+}
+struct InviteCardEntry {
+    started: std::time::Instant,
+    pending: bool,
+    title: Option<String>,
+    icon: Option<std::sync::Arc<gpui::RenderImage>>,
+}
+impl InviteCards {
+    fn needs_request(&self, id: &str) -> bool {
+        !self.entries.contains_key(id) && self.entries.values().filter(|entry| entry.pending).count() < INVITE_CARD_IN_FLIGHT
+    }
+}
+impl Workspace {
+    fn load_message_invitation(&mut self, identifier: String, account: u64, cx: &mut Context<Self>) {
+        if self.account_revision != account || !self.invite_cards.needs_request(&identifier) { return; }
+        let Some(session) = self.session.clone() else { return; };
+        if self.invite_cards.entries.len() >= INVITE_CARD_LIMIT {
+            let oldest = self.invite_cards.entries.iter().filter(|(_, entry)| !entry.pending)
+                .min_by_key(|(_, entry)| entry.started).map(|(key, _)| key.clone());
+            let Some(oldest) = oldest else { return; };
+            self.invite_cards.entries.remove(&oldest);
+        }
+        let started = std::time::Instant::now();
+        self.invite_cards.entries.insert(identifier.clone(), InviteCardEntry {
+            started, pending: true, title: None, icon: None,
+        });
+        let api = self.api.clone();
+        let request_id = identifier.clone();
+        let request = self.runtime.spawn(async move { api.preview_invite(&session, &request_id).await });
+        cx.spawn(async move |view, cx| {
+            let result = request.await.ok().and_then(Result::ok);
+            let task = view.update(cx, |view, cx| {
+                if view.account_revision != account { return None; }
+                let entry = view.invite_cards.entries.get_mut(&identifier)?;
+                entry.pending = false;
+                entry.title = result.as_ref().map(|preview| preview.server_name.clone());
+                let source = result.and_then(|preview| preview.server_icon)
+                    .filter(|source| !source.is_empty() && view.api.is_same_origin_media(source));
+                view.refresh_invitation_rows(&identifier, cx);
+                source.map(|source| view.request_icon(source))
+            }).ok().flatten();
+            if let Some(task) = task {
+                if let Ok(Some(icon)) = task.await {
+                    let _ = view.update(cx, |view, cx| {
+                        if view.account_revision != account { return; }
+                        if let Some(entry) = view.invite_cards.entries.get_mut(&identifier).filter(|entry| entry.started == started) {
+                            entry.icon = Some(icon);
+                            view.refresh_invitation_rows(&identifier, cx);
+                        }
+                    });
+                }
+            }
+        }).detach();
+    }
+    fn refresh_invitation_rows(&self, identifier: &str, cx: &mut Context<Self>) {
+        for surface in [HistoryView::Main, HistoryView::VoiceChat] {
+            let history = self.history(surface);
+            for (index, message) in history.timeline.items().iter().enumerate() {
+                if native_invitation(&message.content).as_deref() == Some(identifier) {
+                    history.refresh_row(index);
+                }
+            }
+        }
+        cx.notify();
+    }
+}
+
+fn invitation_card(identifier: String, id: u64, surface: Surface, workspace: &Workspace,
+    view: gpui::WeakEntity<Workspace>, cx: &App) -> impl IntoElement {
+    let colors = Theme::global(cx).colors;
+    let account = workspace.account_revision;
+    let entry = workspace.invite_cards.entries.get(&identifier);
+    let name = entry.and_then(|entry| entry.title.clone()).unwrap_or_else(|| identifier.clone());
+    let icon = entry.and_then(|entry| entry.icon.clone());
+    div().flex().flex_col().gap_2().p_3().w(px(300.)).max_w_full()
+        .rounded(Theme::global(cx).radius).border_1().border_color(colors.border)
+        .bg(colors.sidebar)
+        .child(div().text_xs().text_color(colors.muted_foreground).child(tr("invitations.card_title")))
+        .child(div().flex().items_center().gap_2().min_w(px(0.))
+            .child(div().size(px(36.)).flex_shrink_0().flex().items_center().justify_center()
+                .rounded(super::people::portrait_radius(px(36.), cx)).bg(colors.secondary)
+                .when(icon.is_none(), |body| body.child(crate::server_icons::action_icon(crate::server_icons::JOIN)))
+                .when_some(icon, |body, icon| body.child(gpui::img(icon).id(("invite-icon", id)).size(px(36.)).object_fit(gpui::ObjectFit::Cover)
+                        .rounded(super::people::portrait_radius(px(36.), cx)))))
+            .child(div().flex_1().min_w(px(0.)).truncate().child(name)))
+        .child(Button::new(("message-invite", id)).primary().w_full()
+            .label(tr("invitations.card_open"))
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let _ = view.update(cx, |workspace, cx| {
+                    if workspace.account_revision == account && workspace.modal.is_none()
+                        && workspace.message_on_surface(id, surface).and_then(|message| native_invitation(&message.content)).as_ref() == Some(&identifier) {
+                        workspace.open_external_invite(identifier.clone(), window, cx);
+                    }
+                });
+            }))
+}
+
+
 fn message_row(
     view: &Entity<Workspace>,
     message: &Message,
@@ -1456,6 +1599,7 @@ fn message_row(
 ) -> AnyElement {
     let theme = Theme::global(cx);
     let colors = theme.colors;
+    let bubbles = !cx.global::<crate::appearance::themes::ThemeLibrary>().effective_ref().geometry.message_style.is_inline();
     let workspace = view.read(cx);
     let main = surface == Surface::History;
     let history_view = if main { HistoryView::Main } else { HistoryView::VoiceChat };
@@ -1478,7 +1622,10 @@ fn message_row(
                 .is_some_and(|(previous, current)| previous.date_naive() == current.date_naive())
     });
     let name = author_name(workspace, message, surface, cx);
-    let selectable = !message.content.is_empty();
+    let invitation = native_invitation(&message.content);
+    let selectable = !message.content.is_empty() && invitation.is_none();
+    let invite_fetch = invitation.clone();
+    let invite_account = workspace.account_revision;
     let replied_to = message
         .reply_to_id
         .as_deref()
@@ -1517,6 +1664,7 @@ fn message_row(
         }
     }).copied();
     let active = workspace.editing_on(surface).is_some_and(|edit| edit.id == id);
+    let grouped_time = grouped.then(|| time.as_ref().map(|time| crate::locale::date(time, crate::locale::DateStyle::Time))).flatten();
     let timestamp = time.map(|time| {
         let format = if time.date_naive() == Local::now().date_naive() {
             crate::locale::DateStyle::Time
@@ -1560,6 +1708,14 @@ fn message_row(
                 .id("message-avatar-profile")
                 .w(px(32.))
                 .flex_shrink_0()
+                .relative()
+                .when_some(grouped_time, |avatar, time| {
+                    avatar.child(div().absolute().right_0().top_0().w(px(46.))
+                        .text_right().text_size(px(10.))
+                        .text_color(colors.muted_foreground).whitespace_nowrap()
+                        .invisible().group_hover("message-row", |style| style.visible())
+                        .child(time))
+                })
                 .when(!grouped, |avatar| {
                     avatar
                         .cursor_pointer()
@@ -1611,68 +1767,92 @@ fn message_row(
                             })),
                     )
                 })
-                .when_some(
-                    replied_to.zip(reply_preview),
-                    |body, (target_id, description)| {
-                        body.child(
-                            Button::new(("message-reply", id))
-                                .ghost()
-                                .compact()
-                                .justify_start()
-                                .tooltip(tr("messages.jump_to_original_message"))
-                                .child(
-                                    div()
-                                        .min_w(px(0.0))
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(colors.muted_foreground)
-                                        .child(format!("↪ {description}")),
+                .child(
+                    div()
+                        .when(bubbles, |wrapper| wrapper.flex().items_start())
+                    .child(div()
+                        .min_w(px(0.)).max_w_full()
+                        .when(bubbles, |body| {
+                            body.bg(colors.muted).rounded(theme.radius).px_3().py_2()
+                        })
+                        .when_some(
+                            replied_to.zip(reply_preview),
+                            |body, (target_id, description)| {
+                                body.child(
+                                    Button::new(("message-reply", id))
+                                        .ghost()
+                                        .compact()
+                                        .justify_start()
+                                        .tooltip(tr("messages.jump_to_original_message"))
+                                        .child(
+                                            div()
+                                                .min_w(px(0.0))
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(colors.muted_foreground)
+                                                .child(format!("↪ {description}")),
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            let _ = jump_view.update(cx, |view, cx| {
+                                                view.jump_in_history(history_view, target_id, cx);
+                                            });
+                                        }),
                                 )
-                                .on_click(move |_, _, cx| {
-                                    let _ = jump_view.update(cx, |view, cx| {
-                                        view.jump_in_history(history_view, target_id, cx);
-                                    });
-                                }),
+                            },
                         )
-                    },
-                )
-                .when(selectable, |body| body.child(text))
-                .children(message.media.iter().enumerate().map(|(index, media)| {
-                    super::attachments::media_card(
-                        media,
-                        super::media_player::Location {
-                            surface,
-                            message: id,
-                            index,
-                        },
-                        view.downgrade(),
-                        workspace,
-                        previews.clone(),
-                        cx,
-                    )
-                }))
-                .children(message.embeds.iter().enumerate().map(|(index, embed)| {
-                    super::embeds::render_embed(
-                        embed,
-                        &format!("message-{id}-{index}"),
-                        view.downgrade(),
-                        Some((surface, id)),
-                        Some(previews.clone()),
-                    )
-                }))
-                .when(message.edited_at.is_some(), |body| {
-                    body.child(
-                        div()
-                            .text_xs()
-                            .text_color(colors.muted_foreground)
-                            .child(tr("messages.edited")),
-                    )
-                }),
+                        .when(selectable, |body| body.child(text))
+                        .when_some(invitation, |body, identifier| {
+                            body.child(invitation_card(identifier, id, surface, workspace, view.downgrade(), cx))
+                        })
+                        .children(message.media.iter().enumerate().map(|(index, media)| {
+                            super::attachments::media_card(
+                                media,
+                                super::media_player::Location {
+                                    surface,
+                                    message: id,
+                                    index,
+                                },
+                                view.downgrade(),
+                                workspace,
+                                previews.clone(),
+                                cx,
+                            )
+                        }))
+                        .children(message.embeds.iter().enumerate().map(|(index, embed)| {
+                            super::embeds::render_embed(
+                                embed,
+                                &format!("message-{id}-{index}"),
+                                view.downgrade(),
+                                Some((surface, id)),
+                                Some(previews.clone()),
+                            )
+                        }))
+                        .when(message.edited_at.is_some(), |body| {
+                            body.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child(tr("messages.edited")),
+                            )
+                        })),
+            ),
         )
         .child(message_toolbar(workspace, message, surface, menu_view, cx))
         .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| {
             let viewport = window.content_mask().bounds;
             previews.observe_position(index, bounds, viewport);
+            if let Some(identifier) = invite_fetch.as_ref().filter(|_| bounds.intersects(&viewport)) {
+                if let Some(handle) = visibility_view.upgrade() {
+                    let workspace = handle.read(cx);
+                    if workspace.account_revision == invite_account && workspace.invite_cards.needs_request(identifier) {
+                        let identifier = identifier.clone();
+                        let weak = visibility_view.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = weak.update(cx, |workspace, cx| workspace.load_message_invitation(identifier, invite_account, cx));
+                        });
+                    }
+                }
+            }
             if !super::read_state::row_is_readable(bounds, viewport) {
                 return;
             }
@@ -1879,5 +2059,18 @@ mod tests {
         assert!(!valid_edit_content(&format!("{content}я"), true));
         assert!(valid_edit_content(" \n", true));
         assert!(!valid_edit_content(" \n", false));
+    }
+}
+
+#[cfg(test)]
+mod invitation_card_tests {
+    use super::native_invitation;
+    #[test]
+    fn recognizes_only_standalone_native_links() {
+        assert_eq!(native_invitation("postline://invite/Jija").as_deref(), Some("Jija"));
+        for value in ["Jija", "https://example.org/invite/Jija", "postline://invite/Jija?x=1",
+            "join postline://invite/Jija", "postline://invite/Jija hello", "postline://invite/abc"] {
+            assert!(native_invitation(value).is_none(), "{value}");
+        }
     }
 }

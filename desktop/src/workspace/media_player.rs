@@ -16,7 +16,7 @@ use gpui_component::{
     slider::{Slider, SliderEvent, SliderState, SliderValue},
     Disableable, Theme,
 };
-use std::{sync::Arc, time::Duration};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 pub(super) const CARD_WIDTH: f32 = 400.;
 const INLINE_VIDEO_MAX_HEIGHT: f32 = 320.;
@@ -92,8 +92,7 @@ pub(super) struct Player {
     download_failed: bool,
     frame: Option<Arc<RenderImage>>,
     poster: Option<Arc<RenderImage>>,
-    metadata_aspect: Option<f32>,
-    learned_aspect: Option<f32>,
+    geometry: VideoGeometry,
     video_controls: Option<VideoControls>,
     keyboard_controls: bool,
 }
@@ -120,7 +119,10 @@ impl Workspace {
         self.close_media_player_now(cx);
         let workspace = cx.weak_entity();
         let poster = self.attachments.video_previews.poster(&source);
-        let learned_aspect = self.attachments.video_previews.aspect(&source);
+        let geometry = VideoGeometry::new(
+            metadata_aspect(&media),
+            self.attachments.video_previews.aspect(&source),
+        );
         let anchors = self.media_anchors.clone();
         let anchor_key = Key {
             revision: self.account_revision,
@@ -136,7 +138,7 @@ impl Workspace {
                 workspace,
                 format.kind,
                 poster,
-                learned_aspect,
+                geometry,
                 anchors,
                 anchor_key,
                 cx,
@@ -296,6 +298,12 @@ impl Workspace {
         let Some(open) = self.media_player.take() else {
             return;
         };
+        let player = open.view.read(cx);
+        let learned = (player.anchor_key.revision == self.account_revision)
+            .then(|| player.geometry.learned()).flatten();
+        if let Some(aspect) = learned {
+            self.remember_video_aspect(&open.source, aspect, cx);
+        }
         open.view.update(cx, |player, cx| {
             player.stop();
             if let Some(frame) = player.frame.take() {
@@ -312,6 +320,7 @@ impl Workspace {
         &self,
         source: &str,
         poster: Arc<RenderImage>,
+        aspect: Option<f32>,
         cx: &mut Context<Self>,
     ) {
         if let Some(open) = self
@@ -319,12 +328,20 @@ impl Workspace {
             .as_ref()
             .filter(|open| open.source == source)
         {
-            open.view.update(cx, |player, cx| {
+            let resolved = open.view.update(cx, |player, cx| {
+                let resolved = aspect.is_some_and(|aspect| player.geometry.resolve(aspect));
                 if player.frame.is_none() {
                     player.poster = Some(poster);
                     cx.notify();
+                } else if resolved {
+                    cx.notify();
                 }
+                resolved
             });
+            if resolved {
+                self.refresh_media_card(open.location);
+                cx.notify();
+            }
         }
     }
 
@@ -389,14 +406,39 @@ fn video_frame(frame: Arc<RenderImage>, radius: Pixels) -> impl IntoElement + St
     .inset_0()
 }
 
-fn video_aspect(frame: Option<&RenderImage>, metadata: Option<f32>) -> f32 {
-    frame.map_or_else(
-        || metadata.unwrap_or(DEFAULT_VIDEO_ASPECT),
-        |frame| {
-            let size = frame.size(0);
-            u32::from(size.width) as f32 / u32::from(size.height) as f32
-        },
-    )
+/// Layout is independent of decoded texture dimensions and quality changes.
+/// If no trustworthy dimensions are available, do not invent a video viewport.
+#[derive(Clone, Copy, Debug, Default)]
+struct VideoGeometry {
+    metadata: Option<f32>,
+    aspect: Option<f32>,
+}
+
+impl VideoGeometry {
+    fn new(metadata: Option<f32>, cached: Option<f32>) -> Self {
+        let metadata = metadata.filter(|aspect| aspect.is_finite() && *aspect > 0.);
+        Self {
+            metadata,
+            aspect: metadata
+                .or_else(|| cached.filter(|aspect| aspect.is_finite() && *aspect > 0.)),
+        }
+    }
+
+    fn resolve(&mut self, aspect: f32) -> bool {
+        if self.aspect.is_some() || !aspect.is_finite() || aspect <= 0. {
+            return false;
+        }
+        self.aspect = Some(aspect);
+        true
+    }
+
+    fn learned(self) -> Option<f32> {
+        if self.metadata.is_some() {
+            None
+        } else {
+            self.aspect
+        }
+    }
 }
 
 fn metadata_aspect(media: &postline_core::Media) -> Option<f32> {
@@ -419,14 +461,43 @@ fn inline_video_surface(aspect: f32, cx: &App) -> Div {
         .max_h(px(INLINE_VIDEO_MAX_HEIGHT))
 }
 
+// GPUI overflow masks are rectangular. Paint the toolbar's translucent
+// background using the *whole video surface's* rounded quad, restricted to
+// the toolbar rectangle. This also preserves the corner arc when the radius
+// is larger than half the toolbar height.
+type VideoViewport = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+fn overlay_inset(radius: Pixels) -> Pixels {
+    px((f32::from(radius).max(0.) * (1. - std::f32::consts::FRAC_1_SQRT_2)).ceil())
+}
+
+fn video_control_background(
+    viewport: VideoViewport,
+    radius: Pixels,
+    color: gpui::Hsla,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bar, (), window, _| {
+            let Some(surface) = viewport.get() else { return; };
+            if surface.size.width <= px(0.) || surface.size.height <= px(0.) { return; }
+            let corners = Corners::all(radius).clamp_radii_for_quad_size(surface.size);
+            window.with_content_mask(Some(gpui::ContentMask { bounds: bar }), |window| {
+                window.paint_quad(gpui::fill(surface, color).corner_radii(corners));
+            });
+        },
+    ).absolute().inset_0()
+}
+
 fn video_download(button: crate::ui::controls::Button, cx: &App) -> gpui::Stateful<Div> {
     let theme = Theme::global(cx);
+    let inset = px(4.).max(overlay_inset(crate::appearance::themes::media_radius(cx)));
     div()
         .id("media-download-overlay")
         .on_click(|_, _, cx| cx.stop_propagation())
         .absolute()
-        .top(px(4.))
-        .right(px(4.))
+        .top(inset)
+        .right(inset)
         .bg(theme.colors.sidebar.opacity(0.88))
         .rounded(theme.radius)
         .child(button.size(px(26.)).min_w(px(26.)))
@@ -502,14 +573,12 @@ pub(super) fn card(
         .filter(|open| open.location == location && open.source == source);
     let video = format.kind == Kind::Video;
     let poster = workspace.attachments.video_previews.poster(&source);
-    let metadata = metadata_aspect(media);
     let inline_aspect = active.map_or_else(
         || {
-            workspace
-                .attachments
-                .video_previews
-                .aspect(&source)
-                .unwrap_or_else(|| video_aspect(poster.as_deref(), metadata))
+            VideoGeometry::new(
+                metadata_aspect(media),
+                workspace.attachments.video_previews.aspect(&source),
+            ).aspect
         },
         |open| open.view.read(cx).inline_aspect(),
     );
@@ -551,7 +620,11 @@ pub(super) fn card(
             "media-card-{}-{}",
             location.message, location.index
         )))
-        .w(px(CARD_WIDTH))
+        .w(if video {
+            inline_aspect.map(inline_video_width).unwrap_or(px(CARD_WIDTH))
+        } else {
+            px(CARD_WIDTH)
+        })
         .max_w_full()
         .min_w(px(0.))
         .map(|card| {
@@ -565,7 +638,18 @@ pub(super) fn card(
                     let request = (active.is_none() && poster.is_none()
                         && workspace.attachments.video_previews.needs_preview(&source))
                     .then(|| previews.poster(source, format));
-                    inline_video_surface(inline_aspect, cx)
+                    let Some(aspect) = inline_aspect else {
+                        // Older attachments may have no dimensions on the wire.
+                        // A file row remains playable while the visible-only
+                        // scheduler discovers their real display geometry.
+                        return card.child(
+                            card_frame(cx)
+                                .relative()
+                                .child(title_row(name, format.kind).child(play).child(save))
+                                .children(request),
+                        );
+                    };
+                    inline_video_surface(aspect, cx)
                         .group(VIDEO_HOVER_GROUP)
                         .when(active.is_none(), |surface| {
                             surface
@@ -608,7 +692,7 @@ impl Player {
         workspace: WeakEntity<Workspace>,
         kind: Kind,
         poster: Option<Arc<RenderImage>>,
-        learned_aspect: Option<f32>,
+        geometry: VideoGeometry,
         anchors: Registry,
         anchor_key: Key,
         cx: &mut Context<Self>,
@@ -653,8 +737,7 @@ impl Player {
             download_failed: false,
             frame: None,
             poster,
-            metadata_aspect: metadata_aspect(media),
-            learned_aspect,
+            geometry,
             video_controls: None,
             keyboard_controls: false,
         }
@@ -665,12 +748,11 @@ impl Player {
     }
 
     fn aspect(&self) -> f32 {
-        video_aspect(self.picture().map(Arc::as_ref), self.metadata_aspect)
+        self.inline_aspect().unwrap_or(DEFAULT_VIDEO_ASPECT)
     }
 
-    fn inline_aspect(&self) -> f32 {
-        self.learned_aspect
-            .unwrap_or_else(|| video_aspect(self.poster.as_deref(), self.metadata_aspect))
+    fn inline_aspect(&self) -> Option<f32> {
+        self.geometry.aspect
     }
 
     fn start(
@@ -738,15 +820,16 @@ impl Player {
         }
         self.status = status;
         if let Some(frame) = frame {
-            if self.learned_aspect.is_none() {
-                let aspect = video_aspect(Some(&frame), self.metadata_aspect);
-                self.learned_aspect = Some(aspect);
+            if let Some(aspect) = status.video_aspect
+                .filter(|aspect| self.geometry.resolve(*aspect))
+            {
                 let player_id = cx.entity_id();
                 let _ = self.workspace.update(cx, |workspace, cx| {
                     let Some(open) = workspace
                         .media_player
                         .as_ref()
-                        .filter(|open| open.view.entity_id() == player_id)
+                        .filter(|open| open.view.entity_id() == player_id
+                            && self.anchor_key.revision == workspace.account_revision)
                     else {
                         return;
                     };
@@ -814,11 +897,13 @@ impl Player {
         }
     }
 
-    fn controls(&self, layout: VideoControls, cx: &Context<Self>) -> gpui::Stateful<Div> {
+    fn controls(&self, layout: VideoControls, viewport: Option<VideoViewport>, cx: &Context<Self>) -> gpui::Stateful<Div> {
         let theme = Theme::global(cx);
         let video = self.kind == Kind::Video;
         let compact = video && layout != VideoControls::Full;
         let minimal = video && layout == VideoControls::Minimal;
+        let radius = crate::appearance::themes::media_radius(cx);
+        let inset = overlay_inset(radius);
         let (label, icon) = match (self.status.ended, self.status.paused) {
             (true, _) => (tr("media_player.replay"), icons::PLAY),
             (false, true) => (tr("media_player.play"), icons::PLAY),
@@ -846,7 +931,6 @@ impl Player {
                 row.absolute()
                     .bottom_0()
                     .left_0()
-                    .bg(theme.colors.sidebar.opacity(0.9))
             })
             .items_center()
             .when(!compact, |row| row.gap_x_2())
@@ -854,6 +938,13 @@ impl Player {
             .gap_y_1()
             .when(!compact, |row| row.px_2().py_1())
             .when(compact, |row| row.px_1())
+            .when_some(viewport, |row, viewport| {
+                let horizontal = px(if compact { 4. } else { 8. }).max(inset);
+                let bottom = px(if compact { 0. } else { 4. }).max(inset);
+                row.px(horizontal).pb(bottom).child(video_control_background(
+                    viewport, radius, theme.colors.sidebar.opacity(0.9),
+                ))
+            })
             .child(
                 controls::icon_action("media-toggle", label, icon)
                     .when(compact, compact_media_button)
@@ -985,18 +1076,38 @@ impl Player {
         );
         let label = self.status_label();
         if self.kind == Kind::Video {
+            let Some(aspect) = self.inline_aspect() else {
+                // No provisional 16:9 player: keep a compact loading/error row
+                // until preview or playback supplies valid display dimensions.
+                let stop = controls::icon_action("media-close", tr("common.close"), icons::CLOSE)
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(Action::Close);
+                    }));
+                return card_frame(cx)
+                    .child(title_row(self.name.clone(), self.kind).child(save).child(stop))
+                    .child(
+                        div().px_2().pb_2().text_sm()
+                            .text_color(theme.colors.muted_foreground)
+                            .child(label.unwrap_or_else(|| tr("common.loading"))),
+                    );
+            };
             let layout = self.video_controls.unwrap_or_else(|| {
                 let width = if self.expanded {
                     window.viewport_size().width
                 } else {
-                    inline_video_width(self.inline_aspect()).min(window.viewport_size().width)
+                    inline_video_width(aspect).min(window.viewport_size().width)
                 };
                 VideoControls::for_width(width)
             });
             let keyboard = self.keyboard_controls && self.focus.contains_focused(window, cx);
             let player = cx.weak_entity();
+            // Capture actual prepaint bounds, not decoded image dimensions or
+            // viewport guesses. The toolbar canvas reads them in the paint pass.
+            let viewport: VideoViewport = Rc::new(Cell::new(None));
+            let measure_viewport = viewport.clone();
             let measure = canvas(
-                |_, _, _| {},
+                move |bounds, _, _| measure_viewport.set(Some(bounds)),
                 move |bounds, _, window, cx| {
                     let layout = VideoControls::for_width(bounds.size.width);
                     if player
@@ -1021,7 +1132,7 @@ impl Player {
             let surface = if self.expanded {
                 video_surface(None, cx).size_full().bg(gpui::rgba(0x00000000))
             } else {
-                inline_video_surface(self.inline_aspect(), cx)
+                inline_video_surface(aspect, cx)
                     .child(self.anchors.tracker(self.anchor_key.clone(), self.aspect()))
             };
             return surface
@@ -1076,7 +1187,7 @@ impl Player {
                     keyboard,
                 ))
                 .child(video_overlay(
-                    self.controls(layout, cx).opacity(progress),
+                    self.controls(layout, Some(viewport), cx).opacity(progress),
                     keyboard,
                 ));
         }
@@ -1088,7 +1199,7 @@ impl Player {
             }),
         );
         card_frame(cx)
-            .child(self.controls(VideoControls::Full, cx))
+            .child(self.controls(VideoControls::Full, None, cx))
             .child(
                 title_row(self.name.clone(), self.kind)
                     .child(save)
@@ -1235,12 +1346,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn portrait_frames_narrow_the_inline_video() {
-        let portrait = RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(54, 96))]);
-        let aspect = video_aspect(Some(&portrait), Some(DEFAULT_VIDEO_ASPECT));
-        assert_eq!(inline_video_width(aspect), px(180.));
+    fn portrait_geometry_narrows_the_inline_video() {
+        assert_eq!(inline_video_width(9. / 16.), px(180.));
         assert_eq!(inline_video_width(DEFAULT_VIDEO_ASPECT), px(400.));
         assert_eq!(inline_video_width(0.25), px(INLINE_VIDEO_MIN_WIDTH));
+    }
+
+    #[test]
+    fn metadata_geometry_is_available_before_any_frame_and_never_relearned() {
+        let mut geometry = VideoGeometry::new(Some(9. / 16.), Some(16. / 9.));
+        assert_eq!(geometry.aspect, Some(9. / 16.));
+        assert!(!geometry.resolve(16. / 9.));
+        assert_eq!(inline_video_width(geometry.aspect.unwrap()), px(180.));
+        assert_eq!(geometry.learned(), None);
+    }
+
+    #[test]
+    fn preview_geometry_is_shared_with_playback_and_does_not_change() {
+        let mut geometry = VideoGeometry::new(None, Some(9. / 16.));
+        assert!(!geometry.resolve(0.56)); // scaled texture rounding
+        assert!(!geometry.resolve(16. / 9.)); // later stream geometry
+        assert_eq!(geometry.learned(), Some(9. / 16.));
+    }
+
+    #[test]
+    fn missing_geometry_resolves_once_without_a_provisional_viewport() {
+        let mut geometry = VideoGeometry::new(Some(f32::NAN), None);
+        assert_eq!(geometry.aspect, None);
+        assert!(!geometry.resolve(0.));
+        assert!(!geometry.resolve(f32::INFINITY));
+        assert!(geometry.resolve(9. / 16.));
+        assert!(!geometry.resolve(16. / 9.));
+        assert_eq!(geometry.learned(), Some(9. / 16.));
+    }
+
+    #[test]
+    fn overlay_inset_keeps_controls_inside_theme_corners() {
+        assert_eq!(overlay_inset(px(0.)), px(0.));
+        assert_eq!(overlay_inset(px(16.)), px(5.));
+        assert_eq!(overlay_inset(px(32.)), px(10.));
+        for radius in 0..=32 {
+            let r = radius as f32;
+            let inset = f32::from(overlay_inset(px(r)));
+            let d = (r - inset).max(0.);
+            assert!(2. * d * d <= r * r + 0.001);
+        }
     }
 
     #[test]

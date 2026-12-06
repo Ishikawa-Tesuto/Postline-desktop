@@ -34,6 +34,15 @@ use crate::{
 
 const HOME_FRESH_FOR: Duration = Duration::from_secs(30);
 
+fn dm_peer_id<'a>(dm: &'a DirectMessage, own: &str) -> Option<&'a str> {
+    if dm.is_group { return None; }
+    let mut peers = dm.recipient_id.as_deref().into_iter()
+        .chain(dm.recipients.iter().map(|recipient| recipient.id.as_str()))
+        .filter(|id| !id.is_empty() && *id != own);
+    let peer = peers.next()?;
+    peers.all(|id| id == peer).then_some(peer)
+}
+
 fn home_snapshot_is_fresh(last: Option<Instant>, now: Instant) -> bool {
     last.is_some_and(|instant| now.saturating_duration_since(instant) < HOME_FRESH_FOR)
 }
@@ -97,7 +106,7 @@ pub(super) struct HomeSnapshot {
 pub(super) struct Home {
     pub(super) view: HomeView,
     tab: Tab,
-    tag: Entity<InputState>,
+    friend_username: Entity<InputState>,
     friend_search: Entity<InputState>,
     conversation_search: Entity<InputState>,
     friends: Vec<Relationship>,
@@ -262,8 +271,8 @@ impl Home {
     }
 
     pub(super) fn update_language(&self, window: &mut Window, cx: &mut Context<Workspace>) {
-        self.tag.update(cx, |input, cx| {
-            input.set_placeholder(tr("home.user_tag_placeholder"), window, cx)
+        self.friend_username.update(cx, |input, cx| {
+            input.set_placeholder(tr("home.username_placeholder"), window, cx)
         });
         self.folder_name.update(cx, |input, cx| {
             input.set_placeholder(tr("home.folder_name"), window, cx)
@@ -280,8 +289,8 @@ impl Home {
         Self {
             view: HomeView::Chats,
             tab: Tab::All,
-            tag: cx
-                .new(|cx| InputState::new(window, cx).placeholder(tr("home.user_tag_placeholder"))),
+            friend_username: cx
+                .new(|cx| InputState::new(window, cx).placeholder(tr("home.username_placeholder"))),
             friend_search: cx
                 .new(|cx| InputState::new(window, cx).placeholder(tr("home.search_friends"))),
             conversation_search: cx
@@ -318,7 +327,7 @@ impl Home {
 }
 
 enum SocialAction {
-    Add { username: String, tag: String },
+    Add { username: String },
     Accept(String),
     Remove(String),
     OpenDm(String),
@@ -671,22 +680,18 @@ impl Workspace {
     }
 
     fn add_friend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let value = self.home.tag.read(cx).value();
-        let Some((username, tag)) = value.trim().rsplit_once('#').filter(|(username, tag)| {
-            !username.is_empty()
-                && !username.contains('#')
-                && !username.contains(char::is_whitespace)
-                && tag.len() == 4
-                && tag.bytes().all(|byte| byte.is_ascii_hexdigit())
-        }) else {
-            self.home.feedback = Some(Err(tr("home.enter_username_tag").into()));
+        let value = self.home.friend_username.read(cx).value();
+        let username = value.trim().strip_prefix('@').unwrap_or(value.trim());
+        if !(3..=24).contains(&username.encode_utf16().count())
+            || !username.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-'))
+        {
+            self.home.feedback = Some(Err(tr("home.enter_username").into()));
             cx.notify();
             return;
-        };
+        }
         self.social_action(
             SocialAction::Add {
                 username: username.into(),
-                tag: tag.to_ascii_lowercase(),
             },
             window,
             cx,
@@ -753,8 +758,8 @@ impl Workspace {
         let api = self.api.clone();
         let task = self.runtime.spawn(async move {
             let outcome = match action {
-                SocialAction::Add { username, tag } => Outcome::Request {
-                    accepted: api.request_friend(&session, &username, &tag).await?,
+                SocialAction::Add { username } => Outcome::Request {
+                    accepted: api.request_friend(&session, &username).await?,
                 },
                 SocialAction::Accept(id) => {
                     api.accept_friend(&session, &id).await?;
@@ -801,7 +806,7 @@ impl Workspace {
                 match outcome {
                     Outcome::Request { accepted } => {
                         view.home
-                            .tag
+                            .friend_username
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         view.home.feedback = Some(Ok(if accepted {
                             tr("home.request_accepted")
@@ -1012,6 +1017,14 @@ impl Workspace {
         self.author_colors.clear();
     }
 
+    pub(super) fn conversation_profile_target(&self) -> Option<super::profiles::ProfileTarget> {
+        if self.server.is_some() { return None; }
+        let own = &self.session.as_ref()?.user.id;
+        let channel = self.channel.as_ref()?;
+        let dm = self.home.dms.iter().find(|dm| dm.id == channel.id)?;
+        Some(super::profiles::ProfileTarget::new(dm_peer_id(dm, own)?.to_owned(), None))
+    }
+
     pub(super) fn conversation_portrait(
         &self,
         cx: &Context<Self>,
@@ -1022,12 +1035,14 @@ impl Workspace {
             .dms
             .iter()
             .find(|dm| dm.id == channel.id && !dm.is_group)?;
+        let peer = dm_peer_id(dm, &self.session.as_ref()?.user.id)?;
+        let avatar = dm.recipient_avatar_url.as_deref()
+            .filter(|_| dm.recipient_id.as_deref() == Some(peer))
+            .or_else(|| dm.recipients.iter().find(|recipient| recipient.id == peer)?.avatar_url.as_deref());
         Some(
             self.person_avatar(
                 &channel.name,
-                dm.recipient_avatar_url
-                    .as_deref()
-                    .or_else(|| dm.recipients.first()?.avatar_url.as_deref()),
+                avatar,
                 px(25.),
                 cx.weak_entity(),
             ),
@@ -1902,7 +1917,7 @@ impl Workspace {
                             view.home.feedback = None;
                             if destination == Tab::Add {
                                 view.home
-                                    .tag
+                                    .friend_username
                                     .update(cx, |input, cx| input.focus(window, cx));
                             }
                             cx.notify();
@@ -1980,7 +1995,7 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .id("friend-tag-form")
+                            .id("friend-username-form")
                             .flex()
                             .flex_wrap()
                             .gap_2()
@@ -1992,7 +2007,7 @@ impl Workspace {
                                 div()
                                     .w(px(260.0))
                                     .max_w_full()
-                                    .child(Input::new(&self.home.tag).disabled(self.home.busy)),
+                                    .child(Input::new(&self.home.friend_username).disabled(self.home.busy)),
                             )
                             .child(
                                 Button::new("send-friend-request")
@@ -2117,7 +2132,7 @@ impl Workspace {
         let profile = id.clone();
         let accept = id.clone();
         let relationship = friend.relationship_type;
-        let label = format!("{}#{}", friend.username, friend.discriminator);
+        let label = friend.username.clone();
         div()
             .flex()
             .w_full()
@@ -2261,8 +2276,7 @@ impl Workspace {
 fn matches_friend(friend: &Relationship, search: &str) -> bool {
     search.is_empty()
         || friend.label().to_lowercase().contains(search)
-        || format!("{}#{}", friend.username, friend.discriminator)
-            .to_lowercase()
+        || friend.username.to_lowercase()
             .contains(search)
 }
 
@@ -2332,6 +2346,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal.is_some() || self.session.is_none() { return; }
+        // Resolve current data instead of a potentially stale rendered row.
+        let Some(dm) = self.home.dms.iter().find(|current| current.id == dm.id).cloned() else { return; };
         let kind = super::menus::MenuKind::DirectMessage(dm.id.clone());
         if self
             .context_menu
@@ -2366,11 +2383,33 @@ impl Workspace {
                     });
                 })
         };
+        let peer = self.session.as_ref().and_then(|session| dm_peer_id(&dm, &session.user.id));
+        let profile = peer.map(|id| self.profile_context_item(super::profiles::ProfileTarget::new(id.to_owned(), None), cx));
+        let copy_user = peer.map(|id| Self::copy_user_id_context_item(id.to_owned()));
+        let copy_channel = dm.id.clone();
+        let read_id = dm.id.clone();
+        let read_weak = weak.clone();
+        let mark_read = Item::new(tr("inbox.mark_as_read"))
+            .disabled(dm.unread_count == 0)
+            .on_click(move |_, window, cx| {
+                let weak = read_weak.clone();
+                let id = read_id.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.account_revision != revision || view.modal.is_some()
+                            || !view.home.dms.iter().any(|dm| dm.id == id && dm.unread_count > 0) { return; }
+                        view.dismiss_context_menu_now(window, cx);
+                        view.mark_dm_conversation_read(id, cx);
+                    });
+                });
+            });
         let popup = Menu::build(window, cx, |menu, _, _| {
             let weak = weak.clone();
             let target =
                 super::notifications::Target::channel(dm.id.clone(), dm.channel().name, true);
-            menu.item(action(
+            menu.item(mark_read)
+            .separator()
+            .item(action(
                 if dm.pinned {
                     tr("home.unpin")
                 } else {
@@ -2378,6 +2417,7 @@ impl Workspace {
                 },
                 json!({"pinned":!dm.pinned,"archived":false}),
             ))
+            .when_some(profile, |menu, item| menu.item(item))
             .item(action(
                 if dm.archived {
                     tr("home.unarchive")
@@ -2414,6 +2454,11 @@ impl Workspace {
                     )
                 })
             })
+            .separator()
+            .when_some(copy_user, |menu, item| menu.item(item))
+            .item(Item::new(tr("home.copy_channel_id")).on_click(move |_, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_channel.clone()));
+            }))
         });
         self.show_context_menu(kind, popup, position, window, cx);
     }
@@ -2569,6 +2614,38 @@ impl Workspace {
 #[cfg(test)]
 mod home_refresh_tests {
     use super::*;
+
+    fn test_dm(value: serde_json::Value) -> DirectMessage {
+        serde_json::from_value(value).expect("valid DM fixture")
+    }
+
+    #[test]
+    fn direct_message_peer_supports_legacy_and_recipient_array() {
+        let legacy = test_dm(json!({"id":"dm", "recipientId":"peer"}));
+        assert_eq!(dm_peer_id(&legacy, "self"), Some("peer"));
+        let modern = test_dm(json!({"id":"dm", "recipientId":"peer", "recipients":[
+            {"id":"self", "username":"Me"}, {"id":"peer", "username":"Other"}
+        ]}));
+        assert_eq!(dm_peer_id(&modern, "self"), Some("peer"));
+        let array_only = test_dm(json!({"id":"dm", "recipients":[
+            {"id":"peer", "username":"Other"}
+        ]}));
+        assert_eq!(dm_peer_id(&array_only, "self"), Some("peer"));
+    }
+
+    #[test]
+    fn direct_message_peer_rejects_groups_and_ambiguous_identity() {
+        for value in [
+            json!({"id":"dm", "isGroup":true, "recipientId":"peer"}),
+            json!({"id":"dm", "recipientId":"self"}),
+            json!({"id":"dm"}),
+            json!({"id":"dm", "recipientId":"peer", "recipients":[
+                {"id":"different", "username":"Other"}
+            ]}),
+        ] {
+            assert_eq!(dm_peer_id(&test_dm(value), "self"), None);
+        }
+    }
 
     #[test]
     fn cache_has_bounded_freshness() {

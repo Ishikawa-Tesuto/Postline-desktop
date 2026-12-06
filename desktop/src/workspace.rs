@@ -6,6 +6,8 @@ mod attachments;
 mod channel_layout;
 mod channel_list;
 pub(crate) mod chat;
+mod chat_picker;
+mod direct_calls;
 mod controls;
 mod drafts;
 mod embeds;
@@ -174,6 +176,13 @@ enum ServerAction {
 }
 
 impl ServerAction {
+    fn draft_index(self) -> usize {
+        match self {
+            Self::Create => 0,
+            Self::Join => 1,
+        }
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::Create => tr("app.create_server"),
@@ -287,6 +296,8 @@ pub struct Workspace {
     notifications: notifications::Notifications,
     hide_muted_channels: std::collections::HashSet<(String, String)>,
     inbox: inbox::Inbox,
+    chat_picker: Option<chat_picker::Picker>,
+    direct_calls: direct_calls::State,
     theme_workshop: theme_workshop::Workshop,
     update_check: updates::UpdateCheck,
     draft_revision: u64,
@@ -312,6 +323,8 @@ pub struct Workspace {
     artwork_error: Option<String>,
     server_entry: Entity<InputState>,
     server_action: Option<ServerAction>,
+    server_action_from_chooser: bool,
+    server_action_drafts: [String; 2],
     server_action_pending: bool,
     server_action_error: Option<String>,
     server_action_preview: Option<InvitePreview>,
@@ -329,6 +342,8 @@ pub struct Workspace {
     pending_external_invite: Option<String>,
     account_revision: u64,
     startup_prefetch: StartupPrefetch,
+    invite_cards: chat::InviteCards,
+    marking_servers: std::collections::HashSet<String>,
     invite_pending: bool,
     invite_result: Option<Result<String, String>>,
     session: Option<Session>,
@@ -567,6 +582,8 @@ impl Workspace {
             outbox: HashMap::new(),
             notifications: notifications::Notifications::default(),
             inbox: inbox::Inbox::default(),
+            chat_picker: None,
+            direct_calls: direct_calls::State::default(),
             theme_workshop: theme_workshop::Workshop::default(),
             draft_revision: 0,
             draft_writer: Arc::new(drafts::DraftWriter::default()),
@@ -590,6 +607,8 @@ impl Workspace {
             artwork_error: None,
             server_entry: cx.new(|cx| InputState::new(window, cx)),
             server_action: None,
+            server_action_from_chooser: false,
+            server_action_drafts: Default::default(),
             server_action_pending: false,
             server_action_error: None,
             server_action_preview: None,
@@ -605,6 +624,8 @@ impl Workspace {
             pending_external_invite: None,
             account_revision: 0,
             startup_prefetch: StartupPrefetch::default(),
+            invite_cards: Default::default(),
+            marking_servers: Default::default(),
             invite_pending: false,
             invite_result: None,
             session: None,
@@ -896,7 +917,9 @@ impl Workspace {
                         return false;
                     }
                     match event {
+                        PresenceEvent::DirectCall(call) => view.receive_direct_call(call, window, cx),
                         PresenceEvent::Connected => {
+                            view.refresh_direct_call(window, cx);
                             // A reconnect might have missed events. Refresh the
                             // authoritative server projection as well as inbox.
                             view.load_inbox(false, cx);
@@ -1187,6 +1210,62 @@ impl Workspace {
         .detach();
     }
 
+    fn reset_server_action_form(&mut self, action: Option<ServerAction>) {
+        self.server_action = action;
+        self.server_action_from_chooser = false;
+        self.server_action_error = None;
+        self.server_action_preview = None;
+        self.server_action_preview_icon = None;
+        self.server_action_rules = None;
+        self.server_action_rules_loading = false;
+        self.server_action_rules_accepted = false;
+    }
+
+    fn open_server_chooser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.server_action_pending || self.session.is_none() {
+            return;
+        }
+        self.server_action_drafts = Default::default();
+        self.show_server_chooser(window, cx);
+    }
+
+    fn show_server_chooser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_server_action_form(None);
+        // A new modal sequence also invalidates any late invite/rules results.
+        self.open_modal(modals::ModalContent::ServerAction, window, cx);
+    }
+
+    fn choose_server_action(
+        &mut self,
+        action: ServerAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.server_action_pending || self.server_action.is_some()
+            || !matches!(self.modal.as_ref().map(|modal| &modal.content),
+                Some(modals::ModalContent::ServerAction))
+        {
+            return;
+        }
+        let draft = self.server_action_drafts[action.draft_index()].clone();
+        self.open_server_action(action, window, cx);
+        self.server_action_from_chooser = true;
+        if !draft.is_empty() {
+            self.server_entry.update(cx, |input, cx| input.set_value(draft, window, cx));
+        }
+        cx.notify();
+    }
+
+    fn back_to_server_chooser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.server_action_pending || !self.server_action_from_chooser {
+            return;
+        }
+        if let Some(action) = self.server_action {
+            self.server_action_drafts[action.draft_index()] = self.server_entry.read(cx).value().to_string();
+        }
+        self.show_server_chooser(window, cx);
+    }
+
     fn open_server_action(
         &mut self,
         action: ServerAction,
@@ -1198,13 +1277,7 @@ impl Workspace {
         }
         self.server_entry =
             cx.new(|cx| InputState::new(window, cx).placeholder(action.placeholder()));
-        self.server_action = Some(action);
-        self.server_action_error = None;
-        self.server_action_preview = None;
-        self.server_action_preview_icon = None;
-        self.server_action_rules = None;
-        self.server_action_rules_loading = false;
-        self.server_action_rules_accepted = false;
+        self.reset_server_action_form(Some(action));
         let input = self.server_entry.clone();
         cx.subscribe(&input, |view, _, event: &gpui_component::input::InputEvent, cx| {
             if matches!(event, gpui_component::input::InputEvent::Change) {
@@ -1703,6 +1776,7 @@ impl Workspace {
     }
 
     fn clear_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_picker = None;
         self.media_scheduler.clear(media_player::Surface::History);
         self.pending_message_jump = None;
         self.capture_composer_draft(cx);

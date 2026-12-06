@@ -1,4 +1,4 @@
-//! Inline controls: GPUI 0.2.2 cannot nest a deferred popup inside a deferred modal.
+//! The palette is drawn once at the Workspace root, outside modal layout.
 use super::{CardInputs, Workspace};
 use crate::locale::tr;
 use crate::ui::controls::Button;
@@ -29,8 +29,6 @@ impl Workspace {
         let selected = color_value(card, cx)
             .map(rgb)
             .unwrap_or_else(|| rgb(0x9c859b));
-        let hsv = Hsv::from_rgb(selected, card.picker_hue);
-        let hue_color = |h| Hsv { h, s: 1., v: 1. }.rgb();
         div()
             .flex()
             .flex_col()
@@ -57,12 +55,13 @@ impl Workspace {
                                     .border_color(colors.border),
                             )
                             .disabled(pending)
-                            .on_click(cx.listener(|view, _, _, cx| {
+                            .on_click(cx.listener(|view, event, _, cx| {
                                 if let Some(editor) =
                                     view.embed_editor.as_mut().filter(|e| !e.pending)
                                 {
                                     let card = &mut editor.cards[editor.active];
                                     card.picker_open = !card.picker_open;
+                                    card.picker_position = card.picker_open.then(|| crate::workspace::controls::menu_position(event));
                                 }
                                 cx.notify();
                             })),
@@ -81,8 +80,30 @@ impl Workspace {
                         .child(tr("embeds.format_rrggbb")),
                 )
             })
-            .when(card.picker_open, |control| {
-                control.child(
+    }
+    pub(in crate::workspace) fn dismiss_embed_picker(&mut self, cx: &mut Context<Self>) -> bool {
+        if !matches!(self.modal.as_ref().map(|modal| &modal.content), Some(super::ModalContent::EmbedEditor)) { return false; }
+        let Some(editor) = self.embed_editor.as_mut() else { return false; };
+        let Some(card) = editor.cards.get_mut(editor.active) else { return false; };
+        if !card.picker_open { return false; }
+        card.picker_open = false;
+        card.picker_position = None;
+        cx.notify();
+        true
+    }
+    pub(in crate::workspace) fn embed_picker_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !matches!(self.modal.as_ref().map(|modal| &modal.content), Some(super::ModalContent::EmbedEditor)) { return None; }
+        let editor = self.embed_editor.as_ref().filter(|editor| !editor.pending)?;
+        let card = editor.cards.get(editor.active).filter(|card| card.picker_open)?;
+        let position = card.picker_position?;
+        let body = self.embed_color_palette(card, cx);
+        Some(self.floating_color_picker("embed-floating-picker", position, body, cx))
+    }
+    fn embed_color_palette(&self, card: &CardInputs, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = Theme::global(cx).colors;
+        let selected = color_value(card, cx).map(rgb).unwrap_or_else(|| rgb(0x9c859b));
+        let hsv = Hsv::from_rgb(selected, card.picker_hue);
+        let hue_color = |h| Hsv { h, s: 1., v: 1. }.rgb();
                     div()
                         .id("embed-color-palette")
                         .flex()
@@ -122,9 +143,7 @@ impl Workspace {
                                     ))
                                 })))
                                 .child(marker(hsv.h, 0.5, Theme::global(cx).radius)),
-                        ),
-                )
-            })
+                        )
     }
     fn embed_color_surface(
         &self,

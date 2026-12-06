@@ -2,7 +2,7 @@
 //! timeline. All updates use the revision checks enforced by server Patch 04A.
 use crate::locale::tr;
 use gpui::prelude::*;
-use gpui::{div, px, AnyElement, Context, Entity, Window};
+use gpui::{div, AnyElement, Context, Entity, Window};
 use gpui_component::{button::ButtonVariants, input::{Input, InputEvent, InputState},
     Disableable, Theme};
 use postline_core::{RulesDocument, RulesImage, RulesRevision,

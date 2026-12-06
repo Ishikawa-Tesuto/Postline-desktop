@@ -2,7 +2,7 @@
 use super::{AppearancePreferences, Panel, PanelWidths};
 use crate::locale::tr;
 use gpui::{linear_color_stop, linear_gradient, rgb, App, Background, Global, Hsla, Rgba, Window};
-use gpui_component::{Theme, ThemeConfig, ThemeMode};
+use gpui_component::{Theme, ThemeConfig};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -13,6 +13,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+mod presets;
 
 pub(crate) const FORMAT_VERSION: u32 = 1;
 pub(crate) const MAX_BYTES: u64 = 4 * 1024 * 1024;
@@ -87,9 +89,22 @@ impl Layout {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum MessageStyle {
+    #[default]
+    Inline,
+    Bubbles,
+}
+impl MessageStyle {
+    pub fn is_inline(&self) -> bool { *self == Self::Inline }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Geometry {
+    #[serde(default, skip_serializing_if = "MessageStyle::is_inline")]
+    pub message_style: MessageStyle,
     pub radius: u8,
     pub large_radius: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,6 +131,7 @@ pub(crate) fn media_radius(cx: &App) -> gpui::Pixels {
 impl Default for Geometry {
     fn default() -> Self {
         Self {
+            message_style: MessageStyle::Inline,
             radius: 0,
             large_radius: 0,
             media_radius: None,
@@ -554,6 +570,10 @@ pub(crate) struct Document {
     pub version: u32,
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     pub light: Palette,
     pub dark: Palette,
     pub geometry: Geometry,
@@ -594,6 +614,12 @@ impl Document {
             || self.name.chars().any(char::is_control)
         {
             return Err(tr("themes.theme_name_1_64_characters").into());
+        }
+        if self.author.chars().count() > 64 || self.description.chars().count() > 240
+            || self.author.chars().any(char::is_control)
+            || self.description.chars().any(char::is_control)
+        {
+            return Err(tr("themes.gallery.invalid_metadata").into());
         }
         for palette in [&self.light, &self.dark] {
             if palette.0.len() != COLOR_KEYS.len() {
@@ -658,6 +684,8 @@ pub(crate) fn paper() -> Document {
         version: 1,
         id: "paper-a3".into(),
         name: "Paper A3".into(),
+        author: String::new(),
+        description: String::new(),
         light: palette([
             "#f5efe6", "#fbf7ef", "#282027", "#675c62", "#c9b8b0", "#ece1d6", "#c6a9bb", "#5f5157",
             "#282027", "#f5efe6", "#17b26a", "#f0b232", "#ed4245", "#675c62", "#f5efe6", "#e5484d",
@@ -676,6 +704,8 @@ pub(crate) fn aero() -> Document {
         version: 1,
         id: "frutiger-aero".into(),
         name: "Frutiger Aero".into(),
+        author: String::new(),
+        description: String::new(),
         light: palette([
             "#e8f8ff", "#f2fcff", "#123449", "#426779", "#92c9dc", "#d4eff6", "#94d1ed", "#0875a8",
             "#0875a8", "#ffffff", "#21a663", "#d59420", "#d9395a", "#738b99", "#b7e8d6", "#d9395a",
@@ -685,6 +715,7 @@ pub(crate) fn aero() -> Document {
             "#7bdfff", "#092c40", "#57d795", "#ffc861", "#ff7f97", "#8babb9", "#164c49", "#ff7f97",
         ]),
         geometry: Geometry {
+            message_style: MessageStyle::Inline,
             radius: 10,
             large_radius: 18,
             media_radius: None,
@@ -699,12 +730,21 @@ pub(crate) fn aero() -> Document {
         components: Components::default(),
     }
 }
+/// One registry shared by catalog validation, the workshop, and the renderer.
+/// Built-in documents are allocated once, not reconstructed during rendering.
+pub(crate) fn builtins() -> &'static [Document] {
+    static BUILTINS: std::sync::OnceLock<Vec<Document>> = std::sync::OnceLock::new();
+    BUILTINS.get_or_init(|| {
+        let mut documents = vec![paper(), aero()];
+        documents.extend(presets::all());
+        documents
+    }).as_slice()
+}
+fn builtin_ref(id: &str) -> Option<&'static Document> {
+    builtins().iter().find(|document| document.id == id)
+}
 pub(crate) fn builtin(id: &str) -> Option<Document> {
-    match id {
-        "paper-a3" => Some(paper()),
-        "frutiger-aero" => Some(aero()),
-        _ => None,
-    }
+    builtin_ref(id).cloned()
 }
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn new_id() -> String {
@@ -741,7 +781,7 @@ impl Catalog {
     }
     pub fn put(&mut self, doc: Document) -> Result<(), String> {
         doc.validate()?;
-        if builtin(&doc.id).is_some() {
+        if builtin_ref(&doc.id).is_some() {
             return Err(tr("themes.built_in_themes_are_immutable").into());
         }
         if let Some(current) = self.themes.iter_mut().find(|current| current.id == doc.id) {
@@ -756,7 +796,7 @@ impl Catalog {
     }
     /// Remove only custom catalog entries. Active deletion falls back to Paper A3.
     pub fn remove(&mut self, id: &str) -> Result<(), String> {
-        if builtin(id).is_some() {
+        if builtin_ref(id).is_some() {
             return Err(tr("themes.built_in_themes_are_immutable").into());
         }
         let Some(index) = self.themes.iter().position(|theme| theme.id == id) else {
@@ -775,7 +815,7 @@ impl Catalog {
         let mut ids = std::collections::HashSet::new();
         for doc in &self.themes {
             doc.validate()?;
-            if builtin(&doc.id).is_some() || !ids.insert(&doc.id) {
+            if builtin_ref(&doc.id).is_some() || !ids.insert(&doc.id) {
                 return Err(tr("themes.duplicate_theme_id").into());
             }
         }
@@ -785,16 +825,29 @@ impl Catalog {
         Ok(())
     }
 }
+/// Immutable, explicit theme context for a local preview subtree. It is not a Global.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PreviewStyle {
+    pub document: Rc<Document>,
+    pub dark: bool,
+}
+impl PreviewStyle {
+    pub fn new(document: Document, dark: bool) -> Self {
+        Self { document: Rc::new(document), dark }
+    }
+    pub fn color(&self, key: &str) -> Hsla { self.document.palette(self.dark).color(key) }
+    pub fn radius(&self) -> gpui::Pixels { gpui::px(f32::from(self.document.geometry.radius)) }
+    pub fn font(&self) -> gpui::Pixels { gpui::px(f32::from(self.document.geometry.font_size)) }
+    pub fn duration(&self, kind: MotionKind, base: u64) -> u64 { self.document.components.motion.duration(kind, base) }
+}
+
 pub(crate) struct ThemeLibrary {
     pub catalog: Catalog,
-    pub preview: Option<Document>,
-    pub preview_mode: Option<ThemeMode>,
     pub pending: bool,
     pub load_error: Option<String>,
     pub path: Option<PathBuf>,
     light: Rc<ThemeConfig>,
     dark: Rc<ThemeConfig>,
-    presets: [Document; 2],
 }
 impl Global for ThemeLibrary {}
 impl ThemeLibrary {
@@ -815,9 +868,6 @@ impl ThemeLibrary {
             catalog,
             load_error,
             path,
-            presets: [paper(), aero()],
-            preview: None,
-            preview_mode: None,
             pending: false,
             light,
             dark,
@@ -828,35 +878,25 @@ impl ThemeLibrary {
         self.catalog.get(&self.catalog.active).unwrap_or_else(paper)
     }
     pub fn effective_ref(&self) -> &Document {
-        self.preview
-            .as_ref()
-            .unwrap_or_else(|| match self.catalog.active.as_str() {
-                "paper-a3" => &self.presets[0],
-                "frutiger-aero" => &self.presets[1],
-                id => self
-                    .catalog
-                    .themes
-                    .iter()
-                    .find(|doc| doc.id == id)
-                    .unwrap_or(&self.presets[0]),
-            })
+        let id = self.catalog.active.as_str();
+        if let Some(document) = builtin_ref(id) {
+            return document;
+        }
+        self.catalog.themes.iter().find(|doc| doc.id == id)
+            .unwrap_or(&builtins()[0])
     }
     pub fn effective(&self) -> Document {
         self.effective_ref().clone()
     }
     pub fn layout(cx: &App) -> Layout {
-        cx.global::<Self>()
-            .preview
-            .as_ref()
-            .map(|doc| doc.layout)
-            .unwrap_or_else(|| Layout::current(cx))
+        Layout::current(cx)
     }
 
     pub fn frame_radius(cx: &App, fallback: gpui::Pixels) -> gpui::Pixels {
         cx.global::<Self>().effective_ref().geometry.frame_radius
             .map_or(fallback, |radius| gpui::px(f32::from(radius)))
     }
-    pub fn apply(window: Option<&mut Window>, cx: &mut App) {
+    fn apply(window: Option<&mut Window>, cx: &mut App) {
         let library = cx.global::<Self>();
         let document = library.effective();
         let mut light = (*library.light).clone();
@@ -865,18 +905,15 @@ impl ThemeLibrary {
             light = variant(&light, &document, false);
             dark = variant(&dark, &document, true);
         }
-        let mode = library.preview_mode.unwrap_or(Theme::global(cx).mode);
+        let mode = window.as_deref().map_or_else(|| Theme::global(cx).mode, |window| super::window_theme_mode(window, cx));
         let theme = Theme::global_mut(cx);
         theme.light_theme = Rc::new(light);
         theme.dark_theme = Rc::new(dark);
         Theme::change(mode, window, cx);
     }
-    pub fn end_preview(window: &mut Window, cx: &mut App) {
-        let library = cx.global_mut::<Self>();
-        library.preview = None;
-        library.preview_mode = None;
+    /// Called only after committing a saved theme to the catalog.
+    pub fn apply_active(window: &mut Window, cx: &mut App) {
         Self::apply(Some(window), cx);
-        super::apply_window_theme(window, cx);
     }
 }
 fn variant(base: &ThemeConfig, document: &Document, dark: bool) -> ThemeConfig {
@@ -1087,6 +1124,20 @@ mod tests {
 
     use super::*;
     #[test]
+    fn message_style_round_trips_and_legacy_themes_default_to_inline() {
+        let mut document = paper();
+        let legacy = serde_json::to_value(&document).unwrap();
+        assert!(legacy["geometry"].get("messageStyle").is_none());
+        let restored: Document = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.geometry.message_style, MessageStyle::Inline);
+
+        document.geometry.message_style = MessageStyle::Bubbles;
+        let restored: Document = serde_json::from_value(serde_json::to_value(&document).unwrap()).unwrap();
+        assert_eq!(restored.geometry.message_style, MessageStyle::Bubbles);
+        assert_eq!(restored.geometry.radius, 0);
+    }
+
+    #[test]
     fn surface_defaults_preserve_legacy_themes_and_overrides_round_trip() {
         let mut legacy: Document = serde_json::from_value(serde_json::to_value(aero()).unwrap()).unwrap();
         assert_eq!(legacy.components.surfaces, SurfaceAppearance::default());
@@ -1159,15 +1210,85 @@ mod tests {
     }
     #[test]
     fn builtins_round_trip_with_geometry_presence_and_both_palettes() {
-        for document in [paper(), aero()] {
+        for document in builtins() {
             document.validate().unwrap();
             let restored: Document =
-                serde_json::from_slice(&serde_json::to_vec(&document).unwrap()).unwrap();
-            assert_eq!(restored, document);
+                serde_json::from_slice(&serde_json::to_vec(document).unwrap()).unwrap();
+            assert_eq!(&restored, document);
         }
         assert!(paper().paper_style());
         assert!(!aero().paper_style());
     }
+    #[test]
+    fn all_builtin_ids_are_unique_and_immutable_and_can_be_reactivated() {
+        let mut ids = std::collections::HashSet::new();
+        let mut catalog = Catalog::default();
+        assert_eq!(builtins().len(), 9);
+        assert_eq!(builtins()[0], paper());
+        assert_eq!(builtins()[1], aero());
+        for document in builtins() {
+            assert!(ids.insert(document.id.as_str()));
+            assert_eq!(builtin(&document.id).as_ref(), Some(document));
+            assert!(catalog.put(document.clone()).is_err());
+            assert!(catalog.remove(&document.id).is_err());
+            catalog.active = document.id.clone();
+            catalog.validate().unwrap();
+            let restored: Catalog = serde_json::from_slice(&serde_json::to_vec(&catalog).unwrap()).unwrap();
+            restored.validate().unwrap();
+            assert_eq!(restored.get(&restored.active).as_ref(), Some(document));
+            assert!(restored.themes.is_empty());
+        }
+        assert!(builtin("unknown-preset").is_none());
+        assert_eq!(builtin("discord").unwrap().name, "Discord");
+    }
+
+    #[test]
+    fn effective_theme_resolves_only_saved_catalog_documents() {
+        let mut library = ThemeLibrary {
+            catalog: Catalog::default(),
+            pending: false,
+            load_error: None,
+            path: None,
+            light: Rc::new(ThemeConfig::default()),
+            dark: Rc::new(ThemeConfig::default()),
+        };
+        for document in builtins() {
+            library.catalog.active = document.id.clone();
+            assert!(std::ptr::eq(library.effective_ref(), document));
+            assert_eq!(library.active(), *document);
+        }
+        let mut custom = aero();
+        custom.id = "custom-registry-test".into();
+        library.catalog.put(custom.clone()).unwrap();
+        library.catalog.active = custom.id.clone();
+        assert_eq!(library.effective_ref(), &custom);
+        let mut draft = custom.clone();
+        draft.geometry.radius = 24;
+        draft.layout.positions.navigation = Side::Right;
+        assert_ne!(draft, custom);
+        assert_eq!(library.effective_ref(), &custom);
+        library.catalog.active = "missing".into();
+        assert_eq!(library.effective_ref(), &paper());
+    }
+
+    #[test]
+    fn new_presets_use_device_layout_defaults_and_map_both_modes() {
+        let base = ThemeConfig::default();
+        for document in &builtins()[2..] {
+            assert_eq!(document.layout, Layout::default());
+            assert!(!document.paper_style());
+            for dark in [false, true] {
+                let config = variant(&base, document, dark);
+                assert_eq!(config.radius, Some(document.geometry.radius.into()));
+                assert_eq!(config.radius_lg, Some(document.geometry.large_radius.into()));
+                assert_eq!(config.colors.background.as_ref().map(ToString::to_string),
+                    Some(document.palette(dark).get("background").to_owned()));
+                assert_eq!(config.colors.primary.as_ref().map(ToString::to_string),
+                    Some(document.palette(dark).get("primary").to_owned()));
+            }
+        }
+    }
+
     #[test]
     fn import_rejects_unsupported_or_malformed_documents_without_mutating_them() {
         let dir = tempfile::tempdir().unwrap();

@@ -72,6 +72,17 @@ impl ThemeOverrides {
     }
 }
 
+impl PresenceStyle {
+    pub(crate) fn for_preview(size: Pixels, preview: &super::themes::PreviewStyle) -> Self {
+        Self {
+            radius: px(f32::from(preview.document.geometry.presence_radius)).min(size / 2.),
+            online: preview.color("online"), idle: preview.color("idle"),
+            dnd: preview.color("dnd"), offline: preview.color("offline"),
+            border: preview.color("background"), offline_symbol: preview.color("panel"),
+        }
+    }
+}
+
 pub(crate) fn presence_style(size: Pixels, cx: &App) -> PresenceStyle {
     let theme = Theme::global(cx);
     let base = PresenceStyle {

@@ -72,6 +72,8 @@ pub(super) struct Status {
     pub time: f64,
     pub duration: f64,
     pub muted: bool,
+    // Source display geometry, not the rounded software render target.
+    pub video_aspect: Option<f32>,
 }
 
 impl Default for Status {
@@ -84,6 +86,7 @@ impl Default for Status {
             time: 0.,
             duration: 0.,
             muted: false,
+            video_aspect: None,
         }
     }
 }
@@ -172,6 +175,11 @@ impl Worker {
     }
 }
 
+pub(super) struct VideoPreview {
+    pub poster: Arc<RenderImage>,
+    pub aspect: f32,
+}
+
 pub(super) fn preview(
     api: postline_core::Api,
     session: postline_core::Session,
@@ -179,7 +187,7 @@ pub(super) fn preview(
     source: String,
     format: Format,
     mut cancel: watch::Receiver<bool>,
-) -> Option<Arc<RenderImage>> {
+) -> Option<VideoPreview> {
     if is_cancelled(&cancel) {
         return None;
     }
@@ -207,7 +215,11 @@ pub(super) fn preview(
     let (_commands, receiver) = mpsc::channel();
     let output = Mutex::new(Latest::default());
     play(mpv, format, input, receiver, &output, None, true, false).ok()?;
-    output.into_inner().ok()?.frame
+    let latest = output.into_inner().ok()?;
+    Some(VideoPreview {
+        poster: latest.frame?,
+        aspect: latest.status.video_aspect?,
+    })
 }
 
 async fn preview_chunk<T>(
@@ -385,24 +397,26 @@ fn play(
                 player.skip_frame()?;
                 frame_pending = false;
             }
-            if deadline.is_some() && (display_width <= 0 || display_height <= 0) {
-                continue;
-            }
-            let size = render_frame_size(display_width, display_height);
-            let size = match (deadline.is_some(), video_expanded) {
-                (true, _) => limit_frame_edge(size, 400),
-                (false, false) => limit_frame_edge(size, 480),
-                (false, true) => size,
-            };
-            let geometry = (size, rotation);
-            // Display properties can arrive after the first frame, including while paused.
-            if video_visible
-                && (frame_pending || rendered_geometry.is_some_and(|previous| previous != geometry))
-            {
-                frame = Some(player.frame(&mut pixels, size, rotation)?);
-                frame_pending = false;
-                rendered_geometry = Some(geometry);
-                frame_due = Instant::now() + Duration::from_millis(30);
+            // Do not publish a guessed 16:9 frame while mpv is still discovering
+            // display dimensions. Keep polling commands and status in the meantime.
+            if let Some(aspect) = display_aspect(display_width, display_height, rotation) {
+                let size = render_frame_size(display_width, display_height);
+                let size = match (deadline.is_some(), video_expanded) {
+                    (true, _) => limit_frame_edge(size, 400),
+                    (false, false) => limit_frame_edge(size, 480),
+                    (false, true) => size,
+                };
+                let geometry = (size, rotation);
+                // Display properties can arrive after the first frame, including while paused.
+                if video_visible
+                    && (frame_pending || rendered_geometry.is_some_and(|previous| previous != geometry))
+                {
+                    frame = Some(player.frame(&mut pixels, size, rotation)?);
+                    status.video_aspect = Some(aspect);
+                    frame_pending = false;
+                    rendered_geometry = Some(geometry);
+                    frame_due = Instant::now() + Duration::from_millis(30);
+                }
             }
         }
         let mut latest = output.lock().expect("media state lock");
@@ -425,6 +439,18 @@ fn play(
             }
         }
     }
+}
+
+fn display_aspect(width: i64, height: i64, rotation: i64) -> Option<f32> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let (width, height) = if matches!(rotation.rem_euclid(360), 90 | 270) {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    Some(width as f32 / height as f32)
 }
 
 fn limit_frame_edge((width, height): (usize, usize), edge: usize) -> (usize, usize) {
@@ -942,6 +968,16 @@ fn check(code: c_int, operation: &str) -> Result<()> {
 mod tests {
     use super::*;
     use postline_core::Media;
+
+    #[test]
+    fn display_geometry_uses_source_dimensions_and_rotation() {
+        assert_eq!(display_aspect(0, 1080, 0), None);
+        assert_eq!(display_aspect(1920, 1080, 0), Some(16. / 9.));
+        assert_eq!(display_aspect(1920, 1080, 90), Some(9. / 16.));
+        assert_eq!(display_aspect(1920, 1080, 270), Some(9. / 16.));
+        assert_eq!(display_aspect(1920, 1080, 180), Some(16. / 9.));
+        assert_eq!(display_aspect(1001, 2003, 0), Some(1001. / 2003.));
+    }
 
     #[test]
     fn render_target_preserves_display_aspect_with_a_bounded_pixel_budget() {

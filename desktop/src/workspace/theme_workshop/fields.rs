@@ -3,16 +3,21 @@ use gpui::Div;
 
 impl Editor {
     pub(super) fn section_changed(&self, section: Section, dark: bool, document: &Document) -> bool {
-        match section {
-            Section::Geometry => document.geometry != self.original.geometry,
-            Section::Layout => document.layout != self.original.layout,
-            _ => self.sliders.iter().any(|(metric, _)| {
-                section.includes(*metric) && metric.raw(document) != metric.raw(&self.original)
-            }) || section.color_range().any(|index| {
-                parameters::color_value(document, dark, index)
-                    != parameters::color_value(&self.original, dark, index)
-            }),
-        }
+        let original = &self.original;
+        let extra = match section {
+            Section::Identity => document.name != original.name || document.author != original.author || document.description != original.description,
+            Section::Geometry => document.geometry.round_avatars != original.geometry.round_avatars
+                || document.geometry.message_style != original.geometry.message_style,
+            Section::Surfaces => document.geometry.gloss != original.geometry.gloss || document.geometry.shadows != original.geometry.shadows,
+            Section::Layout => document.layout != original.layout,
+            _ => false,
+        };
+        extra || self.sliders.iter().any(|(metric, _)| {
+            section.includes(*metric) && metric.raw(document) != metric.raw(original)
+        }) || section.color_indices().any(|index| {
+            parameters::color_value(document, dark, index)
+                != parameters::color_value(original, dark, index)
+        })
     }
 }
 
@@ -40,17 +45,28 @@ impl Workspace {
         let Some(editor) = state.editors.get_mut(&state.selected) else { return; };
         let section = state.section;
         match section {
-            Section::Geometry => editor.draft.geometry.clone_from(&editor.original.geometry),
-            Section::Layout => editor.draft.layout = editor.original.layout,
-            _ => {
-                for (metric, _) in &editor.sliders {
-                    if section.includes(*metric) {
-                        metric.set(&mut editor.draft, metric.raw(&editor.original));
-                    }
+            Section::Identity => {
+                for (field, original) in [(&editor.name, &editor.original.name), (&editor.author, &editor.original.author), (&editor.description, &editor.original.description)] {
+                    field.update(cx, |input, cx| input.set_value(original.clone(), window, cx));
                 }
             }
+            Section::Geometry => {
+                editor.draft.geometry.round_avatars = editor.original.geometry.round_avatars;
+                editor.draft.geometry.message_style = editor.original.geometry.message_style;
+            }
+            Section::Surfaces => {
+                editor.draft.geometry.gloss = editor.original.geometry.gloss;
+                editor.draft.geometry.shadows = editor.original.geometry.shadows;
+            }
+            Section::Layout => editor.draft.layout = editor.original.layout,
+            _ => {}
         }
-        for index in section.color_range() {
+        for (metric, _) in &editor.sliders {
+            if section.includes(*metric) {
+                metric.set(&mut editor.draft, metric.raw(&editor.original));
+            }
+        }
+        for index in section.color_indices() {
             let original = parameters::color_value(&editor.original, state.dark, index).to_owned();
             editor.color_input(state.dark, index).update(cx, |input, cx| {
                 input.set_value(original, window, cx)
@@ -66,7 +82,7 @@ impl Workspace {
         let state = &self.theme_workshop;
         let Some(editor) = state.editors.get(&state.selected) else { return; };
         let dark = state.dark;
-        let values: Vec<_> = state.section.color_range().map(|index| {
+        let values: Vec<_> = state.section.color_indices().map(|index| {
             (editor.color_input(dark, index).clone(), editor.color_input(!dark, index).read(cx).value().to_string())
         }).collect();
         for (input, value) in values {
@@ -75,6 +91,60 @@ impl Workspace {
         self.theme_workshop.picker = None;
         self.queue_theme_preview(cx);
         cx.notify();
+    }
+
+    pub(super) fn workshop_message_style(
+        &self, document: &Document, busy: bool, cx: &mut Context<Self>,
+    ) -> Div {
+        use themes::MessageStyle;
+        div().flex().flex_col().gap_1()
+            .child(div().text_sm().child(tr("themes.message_style")))
+            .child(div().flex().gap_2().children([
+                (MessageStyle::Inline, "Inline"),
+                (MessageStyle::Bubbles, "Bubbles"),
+            ].map(|(style, label)| {
+                Button::new(label)
+                    .ghost().label(label)
+                    .selected(document.geometry.message_style == style)
+                    .disabled(busy)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if view.workshop_busy(cx) { return; }
+                        if let Some(editor) = view.theme_workshop.editors.get_mut(&view.theme_workshop.selected) {
+                            editor.draft.geometry.message_style = style;
+                            view.queue_theme_preview(cx);
+                            cx.notify();
+                        }
+                    }))
+            })))
+    }
+
+    pub(super) fn workshop_geometry_switches(
+        &self, group: parameters::Group, document: &Document, busy: bool, cx: &mut Context<Self>,
+    ) -> Div {
+        use parameters::Group;
+        let switches: Vec<(&'static str, &'static str, bool, u8)> = match group {
+            Group::Avatars => vec![("workshop-avatars", tr("themes.round_avatars"), document.geometry.round_avatars, 0)],
+            Group::Effects => vec![
+                ("workshop-gloss", tr("themes.glossy_panel_gradients"), document.geometry.gloss, 1),
+                ("workshop-shadows", tr("themes.component_shadows"), document.geometry.shadows, 2),
+            ],
+            _ => Vec::new(),
+        };
+        div().flex().flex_col().gap_2().children(switches.into_iter().map(|(id, label, checked, index)| {
+            controls::switch_row(id, label, checked, cx)
+                .disabled(busy)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if let Some(editor) = view.theme_workshop.editors.get_mut(&view.theme_workshop.selected) {
+                        match index {
+                            0 => editor.draft.geometry.round_avatars = !checked,
+                            1 => editor.draft.geometry.gloss = !checked,
+                            _ => editor.draft.geometry.shadows = !checked,
+                        }
+                    }
+                    view.queue_theme_preview(cx);
+                    cx.notify();
+                }))
+        }))
     }
 
     pub(super) fn workshop_color(
@@ -93,11 +163,11 @@ impl Workspace {
         let radius = theme.radius;
         let label = parameters::field_label(index);
         let parsed = themes::parse_hex(raw);
-        let fallback = parameters::inherited_color(cx.global::<ThemeLibrary>().effective_ref(), dark, index, cx);
+        let fallback = parameters::inherited_color(&editor.preview_document, dark, index);
         let picker_open = self.theme_workshop.picker == Some(index);
         let dirty = raw != parameters::color_value(&editor.original, dark, index);
         div()
-            .flex_1()
+            .w_full().flex_shrink_0()
             .min_w(px(0.))
             .flex()
             .flex_col()
@@ -108,20 +178,20 @@ impl Workspace {
                     .child(
                         Button::new(("theme-color", index))
                             .ghost()
-                            .when(self.theme_workshop.advanced, |button| button.size(px(30.)).p_1())
+                            .size(px(30.)).p_1()
                             .tooltip(label.clone())
                             .disabled(busy)
                             .selected(picker_open)
                             .child(div().size(px(22.)).rounded(radius).border_1()
                                 .border_color(colors.border).bg(parsed.unwrap_or(fallback)))
-                            .when(!self.theme_workshop.advanced, |button| button.child(tr("themes.ux.choose_color")))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                let picker = &mut view.theme_workshop.picker;
-                                *picker = (*picker != Some(index)).then_some(index);
+                            .on_click(cx.listener(move |view, event, _, cx| {
+                                let state = &mut view.theme_workshop;
+                                state.picker = (state.picker != Some(index)).then_some(index);
+                                state.picker_position = state.picker.map(|_| super::controls::menu_position(event));
                                 cx.notify();
                             })),
                     )
-                    .when(self.theme_workshop.advanced, |row| row.child(div().flex_1().min_w(px(0.)).child(Input::new(field).disabled(busy))))
+                    .child(div().flex_1().min_w(px(0.)).child(Input::new(field).w_full().disabled(busy)))
                     .child(
                         controls::icon_action(("reset-color", index), tr("themes.reset_parameter"), ROTATE_LEFT)
                             .disabled(busy || !dirty)
@@ -141,36 +211,24 @@ impl Workspace {
             .when(!parameters::valid_color(raw, index), |row| {
                 row.child(div().text_xs().text_color(colors.danger).child("#RRGGBB"))
             })
-            .when(picker_open, |row| row
-                .child(self.workshop_spectrum(cx))
-                .when(!self.theme_workshop.advanced, |row| row.child(Input::new(field).disabled(busy))))
+
     }
 
-    pub(super) fn workshop_quick_metric(
+    pub(super) fn workshop_motion_presets(
         &self,
         editor: &Editor,
-        metric: Metric,
         busy: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let (id, options) = match metric {
-            Metric::Motion(themes::MotionKind::Global) => ("workshop-quick-motion", [
-                ("themes.motion.fast", 75.), ("themes.motion.normal", 100.), ("themes.motion.smooth", 150.),
-            ]),
-            Metric::Font => ("workshop-quick-font", [
-                ("themes.ux.small", 14.), ("themes.ux.medium", 16.), ("themes.ux.large", 20.),
-            ]),
-            Metric::LargeRadius => ("workshop-quick-large-radius", [
-                ("themes.ux.square", 0.), ("themes.ux.soft", 8.), ("themes.ux.round", 20.),
-            ]),
-            _ => ("workshop-quick-radius", [
-                ("themes.ux.square", 0.), ("themes.ux.soft", 8.), ("themes.ux.round", 20.),
-            ]),
-        };
+        let metric = Metric::Motion(themes::MotionKind::Global);
+        let id = "workshop-quick-motion";
+        let options = [
+            ("themes.motion.fast", 75.), ("themes.motion.normal", 100.), ("themes.motion.smooth", 150.),
+        ];
         let value = metric.value(&editor.draft);
         let custom = !options.iter().any(|(_, preset)| *preset == value);
         let muted = Theme::global(cx).colors.muted_foreground;
-        div().flex().flex_col().gap_1().min_w(px(0.))
+        div().w_full().flex_shrink_0().flex().flex_col().gap_1().min_w(px(0.))
             .child(div().text_sm().child(metric.label()))
             .child(controls::segmented_control(id, options.map(|(key, preset)| (tr(key), value == preset)), cx,
                 |index, button| {
@@ -188,11 +246,7 @@ impl Workspace {
                     }))
                 }))
             .when(custom, |row| row.child(div().text_xs().text_color(muted).child(
-                if matches!(metric, Metric::Motion(_)) {
-                    crate::locale::tf!("themes.motion.custom_percent", value = value as u16)
-                } else {
-                    crate::locale::tf!("themes.ux.custom_value", value = value as u16)
-                }
+                crate::locale::tf!("themes.motion.custom_percent", value = value as u16)
             )))
     }
 
@@ -216,13 +270,13 @@ impl Workspace {
             tr("units.pixels")
         };
         let slider_id = slider.entity_id();
-        div().flex().flex_col().gap_1().min_w(px(0.))
+        div().w_full().flex_shrink_0().flex().flex_col().gap_1().min_w(px(0.))
             .child(
-                div().flex().items_center().gap_2().text_sm()
-                    .child(div().min_w(px(0.)).flex_1().child(metric.label()))
-                    .child(if metric.raw(&editor.draft).is_none() {
+                div().flex().flex_wrap().items_center().gap_2().text_sm()
+                    .child(div().min_w(px(160.)).max_w_full().flex_1().child(metric.label()))
+                    .child(div().max_w_full().child(if metric.raw(&editor.draft).is_none() {
                         format!("{} {units} · {}", value as u16, tr("themes.inherited_value"))
-                    } else { format!("{} {units}", value as u16) })
+                    } else { format!("{} {units}", value as u16) }))
                     .child(
                         controls::icon_action(("reset-metric", slider_id), tr("themes.reset_parameter"), ROTATE_LEFT)
                             .disabled(busy || !dirty)
@@ -250,7 +304,14 @@ impl Workspace {
                         }
                     }))
             ))
-            .child(Slider::new(slider).horizontal().disabled(busy))
+            // gpui-component 0.5.1 centers a 1-rem thumb over the end of
+            // the track with a fixed -8 px offset. Reserve room on both sides
+            // inside the scroll mask, without changing its drag/value mapping.
+            .child(
+                div().w_full().min_w(px(0.)).flex_shrink_0()
+                    .px_4()
+                    .child(Slider::new(slider).horizontal().w_full().disabled(busy)),
+            )
             .when(matches!(metric, Metric::Motion(_)), |field| {
                 let Metric::Motion(kind) = metric else { return field; };
                 use themes::MotionKind;

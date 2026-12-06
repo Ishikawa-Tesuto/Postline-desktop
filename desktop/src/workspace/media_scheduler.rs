@@ -334,6 +334,7 @@ pub(super) fn is_cancelled(cancel: &watch::Receiver<bool>) -> bool {
 enum Outcome {
     Cancelled,
     Ready(Option<Arc<RenderImage>>),
+    Poster(Option<media_player_backend::VideoPreview>),
 }
 
 async fn load_image(
@@ -469,13 +470,16 @@ impl Workspace {
                         if poster.is_none() && is_cancelled(&stop) {
                             Outcome::Cancelled
                         } else {
-                            Outcome::Ready(poster)
+                            Outcome::Poster(poster)
                         }
                     })
                 }
             };
             cx.spawn(async move |view, cx| {
-                let outcome = task.await.unwrap_or(Outcome::Ready(None));
+                let outcome = task.await.unwrap_or_else(|_| match request.preview {
+                    Preview::Poster(_) => Outcome::Poster(None),
+                    Preview::Image { .. } => Outcome::Ready(None),
+                });
                 let _ = view.update(cx, |workspace, cx| {
                     workspace.media_scheduler.running.remove(&request);
                     if workspace.account_revision == revision {
@@ -494,12 +498,15 @@ impl Workspace {
         outcome: Outcome,
         cx: &mut Context<Self>,
     ) {
-        let Outcome::Ready(image) = outcome else {
-            return;
+        let image = match outcome {
+            Outcome::Cancelled => return,
+            Outcome::Ready(image) => image,
+            Outcome::Poster(preview) => {
+                let image = preview.as_ref().map(|preview| preview.poster.clone());
+                self.store_video_preview(request.source.clone(), preview, cx);
+                image
+            }
         };
-        if let Preview::Poster(_) = request.preview {
-            self.store_video_preview(request.source.clone(), image.clone(), cx);
-        }
 
         let mut visible = false;
         for demand in &mut self.media_scheduler.demands {

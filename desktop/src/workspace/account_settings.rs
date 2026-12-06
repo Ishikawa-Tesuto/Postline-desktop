@@ -147,16 +147,11 @@ impl Workspace {
                             session.user.username = info.username.clone();
                         }
                         // Keep the compact multi-account menu in sync with
-                        // edits to the username and the server-assigned tag.
+                        // edits to the username.
                         if let Some(session) = &view.session {
                             if view.security.saved {
                                 if let Err(error) = crate::accounts::remember(&view.api, &session.user) {
                                     eprintln!("Postline accounts: cannot update account label: {error:#}");
-                                }
-                                if let Err(error) = crate::accounts::remember_discriminator(
-                                    &view.api, &session.user.id, &info.discriminator,
-                                ) {
-                                    eprintln!("Postline accounts: cannot update account tag: {error:#}");
                                 }
                                 view.saved_accounts = crate::accounts::list(&view.api).unwrap_or_default();
                             }
@@ -236,7 +231,6 @@ impl Workspace {
             .unwrap_or_else(|| tr("settings.account_username_limit").into());
         let username = info.map(|data| data.username.clone()).unwrap_or_default();
         let email = info.and_then(|data| data.email.clone()).unwrap_or_default();
-        let discriminator = info.map(|data| data.discriminator.clone()).unwrap_or_default();
         div().w_full().min_w(gpui::px(0.)).flex().flex_col().gap_4()
             .when(state.loading, |body| body.child(div().text_sm().text_color(colors.muted_foreground)
                 .child(tr("settings.account_loading"))))
@@ -246,14 +240,12 @@ impl Workspace {
             .children(state.error.iter().map(|error| div().text_sm().text_color(colors.danger).child(error.clone())))
             .children(state.status.iter().map(|text| div().text_sm().text_color(colors.success).child(text.clone())))
             .child(super::modals::settings_card(tr("settings.account_username"), None, cx)
-                .child(div().text_sm().child(format!("{}#{}", username, discriminator)))
+                .child(div().text_sm().child(username))
                 .child(Input::new(&state.username).disabled(busy || next_change.is_some()))
                 .child(div().text_xs().text_color(colors.muted_foreground).child(username_hint))
                 .child(Button::new("account-save-username").label(tr("settings.account_change_username"))
                     .disabled(busy || next_change.is_some())
                     .on_click(cx.listener(|view, _, window, cx| view.save_account_username(window, cx)))))
-            .child(super::modals::settings_card(tr("settings.account_tag"), None, cx)
-                .child(div().text_sm().child(format!("#{discriminator}"))))
             .child(super::modals::settings_card(tr("settings.account_email"), None, cx)
                 .child(div().text_sm().text_color(colors.muted_foreground).child(email))
                 .child(Input::new(&state.email).disabled(busy))

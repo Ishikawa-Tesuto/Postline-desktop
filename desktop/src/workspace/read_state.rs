@@ -103,6 +103,75 @@ fn locate_unread(items: &[Message], has_older: bool, after: u64, me: &str) -> Un
 }
 
 impl Workspace {
+    pub(super) fn mark_dm_conversation_read(&mut self, channel: String, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else { return; };
+        let revision = self.account_revision;
+        let api = self.api.clone();
+        let request_channel = channel.clone();
+        let task = self.runtime.spawn(async move {
+            let page = api.history(&session, &request_channel, None).await?;
+            Ok::<_, anyhow::Error>(page.items.iter().map(|message| message.id).max())
+        });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |view, cx| {
+                if view.account_revision != revision { return; }
+                match result {
+                    Ok(Ok(Some(id))) => {
+                        if let Some(id) = view.read_state.enqueue(&channel, id) {
+                            view.send_read_receipt(channel, id, cx);
+                        }
+                    }
+                    Ok(Ok(None)) => view.refresh_inbox_badges(cx),
+                    _ => view.notice = Some(crate::locale::tr("home.mark_read_failed").to_owned()),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    pub(super) fn mark_server_read(&mut self, server: String, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else { return; };
+        if !self.marking_servers.insert(server.clone()) { return; }
+        let revision = self.account_revision;
+        let api = self.api.clone();
+        let request_server = server.clone();
+        let task = self.runtime.spawn(async move {
+            let channels = api.channels(&session, &request_server).await?;
+            let mut ids = Vec::new();
+            let mut failed = false;
+            for channel in channels.into_iter().filter(|ch| ch.is_text() && ch.unread_count > 0) {
+                match api.history(&session, &channel.id, None).await {
+                    Ok(history) => {
+                        if let Some(id) = history.items.iter().map(|msg| msg.id).max() {
+                            ids.push((channel.id, id));
+                        }
+                    }
+                    Err(_) => failed = true,
+                }
+            }
+            Ok::<_, anyhow::Error>((ids, failed))
+        });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |view, cx| {
+                if view.account_revision != revision { return; }
+                view.marking_servers.remove(&server);
+                match result {
+                    Ok(Ok((ids, failed))) => {
+                        for (channel, id) in ids {
+                            if let Some(id) = view.read_state.enqueue(&channel, id) {
+                                view.send_read_receipt(channel, id, cx);
+                            }
+                        }
+                        if failed { view.notice = Some(crate::locale::tr("servers.mark_read_partial").to_owned()); }
+                    }
+                    _ => view.notice = Some(crate::locale::tr("servers.mark_read_partial").to_owned()),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
     fn read_channel_config(&self, view: HistoryView) -> Option<&postline_core::Channel> {
         let id = self.history_channel_id(view)?;
         match view {

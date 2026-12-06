@@ -3,7 +3,7 @@ pub(crate) mod layout;
 pub(crate) mod themes;
 pub(crate) use color::{owner_accent, Hsv};
 mod presence;
-pub(crate) use presence::{presence_style, ThemeOverrides};
+pub(crate) use presence::{presence_style, PresenceStyle, ThemeOverrides};
 
 use crate::locale::tr;
 use crate::locale::Language;
@@ -282,15 +282,15 @@ fn save_preferences(path: &Path, choice: ThemeChoice, options: ClientOptions) ->
         .map_err(|error| error.error)
 }
 
+pub(crate) fn window_theme_mode(window: &Window, cx: &App) -> ThemeMode {
+    match cx.global::<AppearancePreferences>().choice {
+        ThemeChoice::System => window.appearance().into(),
+        ThemeChoice::Light => ThemeMode::Light,
+        ThemeChoice::Dark => ThemeMode::Dark,
+    }
+}
 pub(crate) fn apply_window_theme(window: &mut Window, cx: &mut App) {
-    let mode = cx
-        .try_global::<themes::ThemeLibrary>()
-        .and_then(|library| library.preview_mode)
-        .unwrap_or_else(|| match cx.global::<AppearancePreferences>().choice {
-            ThemeChoice::System => window.appearance().into(),
-            ThemeChoice::Light => ThemeMode::Light,
-            ThemeChoice::Dark => ThemeMode::Dark,
-        });
+    let mode = window_theme_mode(window, cx);
     Theme::change(mode, Some(window), cx);
 }
 

@@ -10,6 +10,7 @@ use gpui::{
     Window,
 };
 use gpui_component::{Icon, Theme};
+use crate::appearance::themes::{MotionKind, PreviewStyle};
 use std::rc::Rc;
 
 actions!(
@@ -116,6 +117,7 @@ pub(crate) struct Menu {
     max_width: Pixels,
     inline: bool,
     motion: Option<Motion>,
+    preview_style: Option<PreviewStyle>,
 }
 impl gpui::prelude::FluentBuilder for Menu {}
 impl Menu {
@@ -139,6 +141,7 @@ impl Menu {
                     max_width: px(360.),
                     inline: false,
                     motion: None,
+                    preview_style: None,
                 },
                 window,
                 cx,
@@ -149,6 +152,18 @@ impl Menu {
     pub fn inline(mut self) -> Self {
         self.inline = true;
         self
+    }
+    /// Only embedded workshop menus receive an explicit appearance.
+    pub fn set_preview_style(&mut self, style: &PreviewStyle, cx: &mut Context<Self>) {
+        if self.preview_style.as_ref() == Some(style) { return; }
+        self.preview_style = Some(style.clone());
+        for child in self.items.iter().filter_map(|item| item.submenu.clone()) {
+            child.update(cx, |child, cx| child.set_preview_style(style, cx));
+        }
+        cx.notify();
+    }
+    fn appearance(&self, cx: &App) -> Style {
+        self.preview_style.as_ref().map_or_else(|| Style::get(Kind::Menu, cx), |p| Style::for_preview(Kind::Menu, p))
     }
     pub fn min_w(mut self, width: Pixels) -> Self {
         self.min_width = width;
@@ -207,8 +222,12 @@ impl Menu {
             self.opened = Some(ix);
             self.child_generation += 1;
             let parent = cx.entity().downgrade();
-            let style = Style::get(Kind::Menu, cx);
-            let motion = style.motion(cx);
+            let style = self.appearance(cx);
+            let animated = cx.global::<crate::appearance::AppearancePreferences>().options.animate_modals;
+            let motion = self.preview_style.as_ref().map_or_else(|| style.motion(cx), |preview| {
+                Motion::new(animated, preview.duration(MotionKind::Popups, u64::from(style.enter_ms)),
+                    preview.duration(MotionKind::Popups, u64::from(style.exit_ms)))
+            });
             child.update(cx, |child, cx| {
                 child.parent = Some(parent);
                 child.motion = Some(motion);
@@ -312,9 +331,15 @@ impl Focusable for Menu {
 }
 impl Render for Menu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let style = Style::get(Kind::Menu, cx);
+        let style = self.appearance(cx);
         let colors = Theme::global(cx).colors;
-        let transition_ms = super::controls::microinteraction_ms(cx);
+        let preview = self.preview_style.as_ref();
+        let muted = preview.map_or(colors.muted_foreground, |p| p.color("muted"));
+        let danger = preview.map_or(colors.danger, |p| p.color("danger"));
+        let font = preview.map(PreviewStyle::font);
+        let transition_ms = preview.map_or_else(|| super::controls::microinteraction_ms(cx), |p| {
+            if cx.global::<crate::appearance::AppearancePreferences>().options.animate_modals { p.duration(MotionKind::Controls, 90) as u16 } else { 0 }
+        });
         let progress = self
             .motion
             .as_ref()
@@ -336,6 +361,7 @@ impl Render for Menu {
                 .min((window.viewport_size().width - px(16.)).max(px(0.))))
             .max_w(self.max_width.min(window.viewport_size().width - px(16.)))
             .when(self.inline, |body| body.w_full().min_w(px(0.)).max_w_full())
+            .when_some(font, |body, font| body.text_size(font))
             .paint_transition(crate::ui::motion::popup_scale(progress), progress)
             .top(px(-style.offset * (1. - progress)))
             .on_action(cx.listener(|this, _: &Up, _, cx| this.step(-1, cx)))
@@ -403,7 +429,8 @@ impl Render for Menu {
                                         .px_2()
                                         .py_1()
                                         .text_xs()
-                                        .text_color(colors.muted_foreground)
+                                        .when_some(font, |row, font| row.text_size(font * 0.75))
+                                        .text_color(muted)
                                         .child(item.label)
                                         .into_any_element();
                                 }
@@ -425,10 +452,11 @@ impl Render for Menu {
                                     .gap_2()
                                     .rounded(style.radius.min(px(8.)))
                                     .text_sm()
+                                    .when_some(font, |row, font| row.text_size(font))
                                     .when(enabled, |row| row.cursor_pointer())
                                     .when(!enabled, |row| row.opacity(0.45))
                                     .when(selected, |row| row.bg(style.highlight))
-                                    .when(item.danger, |row| row.text_color(colors.danger))
+                                    .when(item.danger, |row| row.text_color(danger))
                                     .when(has_icons, |row| {
                                         row.child(
                                             div()
@@ -444,7 +472,8 @@ impl Render for Menu {
                                     .children(item.shortcut.map(|text| {
                                         div()
                                             .text_xs()
-                                            .text_color(colors.muted_foreground)
+                                            .when_some(font, |row, font| row.text_size(font * 0.75))
+                                            .text_color(muted)
                                             .child(text)
                                     }))
                                     .when(submenu, |row| {
@@ -505,7 +534,11 @@ impl Render for Menu {
             } else {
                 (row.top_right(), Corner::TopLeft)
             };
-            body = body.child(style.place(child, position, corner, 1.));
+            body = if self.inline && preview.is_some() {
+                body.child(div().px(style.padding).pb(style.padding).child(child))
+            } else {
+                body.child(style.place(child, position, corner, 1.))
+            };
         }
         body.when(closing, |body| {
             body.child(div().absolute().inset_0().occlude())

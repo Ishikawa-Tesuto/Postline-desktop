@@ -773,6 +773,7 @@ impl Workspace {
     pub(super) fn layout_editor_body(
         &self,
         dialog: &LayoutDialog,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
@@ -1099,7 +1100,7 @@ impl Workspace {
         } else {
             None
         };
-        super::modals::entity_settings(tabs, form, cx)
+        super::modals::entity_settings(tabs, form, super::modals::modal_inner_width(window, if dialog.channel_settings() { 880. } else { 520. }), window, cx)
     }
 
     pub(super) fn create_channel_in(

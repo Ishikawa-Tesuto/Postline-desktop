@@ -17,6 +17,8 @@ use crate::locale::tr;
 use super::Workspace;
 
 mod activity;
+mod cues;
+use cues::Cue;
 mod settings;
 mod stage;
 use settings::{
@@ -102,6 +104,8 @@ pub(super) struct Voice {
     commands: Option<mpsc::UnboundedSender<Command>>,
     settings: VoiceSettings,
     audio_session: Arc<Mutex<()>>,
+    cue_playback: Option<tokio::task::AbortHandle>,
+    ring_playback: Option<tokio::task::AbortHandle>,
 }
 
 impl Default for Voice {
@@ -127,6 +131,8 @@ impl Default for Voice {
             commands: None,
             settings: VoiceSettings::default(),
             audio_session: Arc::default(),
+            cue_playback: None,
+            ring_playback: None,
         }
     }
 }
@@ -328,10 +334,15 @@ async fn publish_microphone(
     Ok((processing, microphone))
 }
 
+enum RoomTarget {
+    Channel(String),
+    DirectCall(String),
+}
+
 async fn run_room(
     api: postline_core::Api,
     session: postline_core::Session,
-    channel_id: String,
+    target: RoomTarget,
     audio_preferences: AudioPreferences,
     audio_session: Arc<Mutex<()>>,
     mut commands: mpsc::UnboundedReceiver<Command>,
@@ -354,7 +365,12 @@ async fn run_room(
         }
     }
     let join = tokio::select! {
-        result = api.join_voice(&session, &channel_id) => result,
+        result = async {
+            match target {
+                RoomTarget::Channel(id) => api.join_voice(&session, &id).await,
+                RoomTarget::DirectCall(id) => api.join_direct_call(&session, &id).await,
+            }
+        } => result,
         _ = until_leave(&mut commands) => return,
     };
     let join = match join {
@@ -657,19 +673,35 @@ impl Workspace {
         if channel.server_id.is_none() {
             channel.server_id = self.server.as_ref().map(|server| server.id.clone());
         }
-        self.voice.leave(self.session.as_ref().map(|session| session.user.id.as_str()));
+        self.end_current_direct_call(cx);
+        let target = RoomTarget::Channel(channel.id.clone());
+        self.connect_voice(target, channel.name.clone(), Some(channel), window, cx);
+    }
+
+    pub(super) fn connect_direct_voice(
+        &mut self, call_id: String, peer_name: String, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.connect_voice(RoomTarget::DirectCall(call_id), peer_name, None, window, cx);
+    }
+
+    fn connect_voice(
+        &mut self, target: RoomTarget, name: String, channel: Option<Channel>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else { return };
+        self.voice.leave(Some(&session.user.id));
         self.voice.phase = Phase::Connecting;
-        self.voice.channel_name = Some(channel.name.clone());
-        self.voice.channel = Some(channel.clone());
-        self.voice.channel_id = Some(channel.id.clone());
+        self.voice.channel_name = Some(name);
+        self.voice.channel_id = channel.as_ref().map(|channel| channel.id.clone());
+        self.voice.channel = channel;
         let generation = self.voice.generation;
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         self.voice.commands = Some(command_tx);
         self.runtime.spawn(run_room(
             self.api.clone(),
-            self.session.clone().expect("voice requires a session"),
-            channel.id,
+            session,
+            target,
             self.voice.settings.preferences.clone(),
             self.voice.audio_session.clone(),
             command_rx,
@@ -698,6 +730,7 @@ impl Workspace {
                             view.voice.settings.routes = routes;
                             view.voice.settings.warnings = warnings;
                             view.prefetch_voice_banners(cx);
+                            view.play_voice_cue(Cue::Join);
                         }
                         Event::Devices(devices) => {
                             view.voice.settings.devices = devices;
@@ -710,8 +743,26 @@ impl Workspace {
                             view.finish_processing_change(result, cx);
                         }
                         Event::People(people) => {
+                            let joined = people.iter().any(|person| {
+                                Some(person.id.as_str()) != own_id
+                                    && !view.voice.people.iter().any(|previous| previous.id == person.id)
+                            });
+                            let left = view.voice.people.iter().any(|person| {
+                                Some(person.id.as_str()) != own_id
+                                    && !people.iter().any(|next| next.id == person.id)
+                            });
                             view.voice.update_people(people);
                             view.prefetch_voice_banners(cx);
+                            if view.voice.phase == Phase::Connected {
+                                if joined {
+                                    view.play_voice_cue(Cue::Join);
+                                } else if left {
+                                    if view.end_current_direct_call(cx) {
+                                        return;
+                                    }
+                                    view.play_voice_cue(Cue::Leave);
+                                }
+                            }
                         }
                         Event::Speakers(speakers) => {
                             if !view.voice.update_speakers(&speakers, own_id) {
@@ -723,7 +774,12 @@ impl Workspace {
                                 return;
                             }
                         }
-                        Event::Deafened(value) => view.voice.deafened = value,
+                        Event::Deafened(value) => {
+                            if view.voice.deafened != value {
+                                view.voice.deafened = value;
+                                view.play_voice_cue(if value { Cue::Deafen } else { Cue::Undeafen });
+                            }
+                        }
                         Event::Unavailable => {
                             let channel_id = view.voice.channel_id.clone();
                             view.voice.leave(own_id);
@@ -741,10 +797,17 @@ impl Workspace {
                             view.notice = Some(crate::locale::tf!("voice.connect_error", error = display));
                         }
                         Event::Disconnected => {
+                            let was_connected = view.voice.phase == Phase::Connected;
                             view.voice.leave(own_id);
+                            if was_connected {
+                                view.play_voice_cue(Cue::Leave);
+                            }
                             view.voice.departures.remove(&generation);
                             view.invalidate_voice_roster(cx);
                         }
+                    }
+                    if done {
+                        view.end_current_direct_call(cx);
                     }
                     cx.notify();
                 });
@@ -775,6 +838,14 @@ impl Workspace {
     }
 
     pub(super) fn leave_voice(&mut self, cx: &mut Context<Self>) {
+        self.end_current_direct_call(cx);
+        self.leave_voice_transport(cx);
+    }
+
+    pub(super) fn leave_voice_transport(&mut self, cx: &mut Context<Self>) {
+        if self.voice.phase == Phase::Connected {
+            self.play_voice_cue(Cue::Leave);
+        }
         self.voice.leave(self.session.as_ref().map(|session| session.user.id.as_str()));
         cx.notify();
     }
@@ -797,7 +868,10 @@ impl Workspace {
         }) {
             return;
         }
-        self.voice.microphone_muted = muted;
+        if self.voice.microphone_muted != muted {
+            self.voice.microphone_muted = muted;
+            self.play_voice_cue(if muted { Cue::Mute } else { Cue::Unmute });
+        }
         if muted {
             let own_id = self.session.as_ref().map(|session| session.user.id.as_str());
             self.voice.update_local_speaking(own_id, false);

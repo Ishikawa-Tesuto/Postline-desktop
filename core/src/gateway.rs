@@ -268,6 +268,7 @@ pub enum PresenceEvent {
     Preference(String),
     Notification(Box<crate::MessageNotification>),
     NotificationSettings(crate::NotificationPreferences),
+    DirectCall(crate::DirectCall),
     /// Server metadata changed; invalidate permission-checked HTTP projections.
     ServerState { server_id: String, scope: String },
 }
@@ -407,6 +408,10 @@ async fn watch_presence_once(
                                     if updates.send(PresenceEvent::ServerState {
                                         server_id: server_id.to_owned(), scope: scope.to_owned(),
                                     }).await.is_err() { return Ok(()); }
+                                }
+                            } else if message["t"] == "DIRECT_VOICE_CALL" {
+                                if let Ok(call) = serde_json::from_value(message["d"].clone()) {
+                                    if updates.send(PresenceEvent::DirectCall(call)).await.is_err() { return Ok(()); }
                                 }
                             } else if message["t"] == "INBOX_UPDATE" {
                                 let _ = updates.try_send(PresenceEvent::InboxUpdate);

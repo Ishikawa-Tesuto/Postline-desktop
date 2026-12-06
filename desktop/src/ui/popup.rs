@@ -1,6 +1,6 @@
 use super::motion::Motion;
 use crate::appearance::{
-    themes::{parse_hex, MotionKind, ThemeLibrary},
+    themes::{parse_hex, Document, MotionKind, PreviewStyle, ThemeLibrary},
     AppearancePreferences,
 };
 use gpui::{
@@ -39,26 +39,28 @@ impl Style {
     pub fn get(kind: Kind, cx: &App) -> Self {
         let theme = Theme::global(cx);
         let document = cx.global::<ThemeLibrary>().effective_ref();
+        Self::resolve(kind, document, theme.mode.is_dark(), theme.radius,
+            [theme.colors.popover, theme.colors.popover_foreground, theme.colors.list_hover, theme.colors.border])
+    }
+    pub fn for_preview(kind: Kind, preview: &PreviewStyle) -> Self {
+        Self::resolve(kind, &preview.document, preview.dark, preview.radius(),
+            [preview.color("panel"), preview.color("text"), preview.color("highlight"), preview.color("border")])
+    }
+    fn resolve(kind: Kind, document: &Document, dark: bool, radius: Pixels, fallback: [Hsla; 4]) -> Self {
         let spec = match kind {
             Kind::Menu => &document.components.menu,
             Kind::Popover => &document.components.popover,
         };
-        let palette = if theme.mode.is_dark() {
-            &spec.dark
-        } else {
-            &spec.light
-        };
-        let color = |value: &Option<String>, fallback: Hsla| {
-            value.as_deref().and_then(parse_hex).unwrap_or(fallback)
-        };
+        let palette = if dark { &spec.dark } else { &spec.light };
+        let color = |value: &Option<String>, fallback: Hsla| value.as_deref().and_then(parse_hex).unwrap_or(fallback);
         Self {
-            radius: spec.radius.map(|v| px(v as f32)).unwrap_or(theme.radius),
+            radius: spec.radius.map(|v| px(v as f32)).unwrap_or(radius),
             row_height: px(spec.row_height as f32),
             padding: px(spec.padding as f32),
-            background: color(&palette.background, theme.colors.popover),
-            text: color(&palette.text, theme.colors.popover_foreground),
-            highlight: color(&palette.highlight, theme.colors.list_hover),
-            border: color(&palette.border, theme.colors.border),
+            background: color(&palette.background, fallback[0]),
+            text: color(&palette.text, fallback[1]),
+            highlight: color(&palette.highlight, fallback[2]),
+            border: color(&palette.border, fallback[3]),
             enter_ms: spec.enter_ms,
             exit_ms: spec.exit_ms,
             offset: spec.offset as f32,

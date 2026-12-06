@@ -25,7 +25,7 @@ use rules::RulesEditor;
 use super::{artwork::ArtworkTarget, menus::MenuKind, modals::ModalContent, Workspace};
 use crate::{
     appearance::AppearancePreferences,
-    server_icons::{action_icon, decode_banner, initial, ADD, COPY, JOIN, SETTINGS},
+    server_icons::{action_icon, decode_banner, initial, COPY, SETTINGS},
 };
 
 pub(super) struct ServerSettings {
@@ -235,7 +235,7 @@ impl Workspace {
         let show_menu = self
             .context_menu
             .as_ref()
-            .is_some_and(|menu| menu.is_server() && !menu.closing());
+            .is_some_and(|menu| menu.is_server_for(&server.id) && !menu.closing());
         let icon = self.server_icons.get(&server.id).map_or_else(
             || {
                 div()
@@ -366,95 +366,118 @@ impl Workspace {
         )
     }
 
-    fn open_server_menu(
-        &mut self,
-        position: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.modal.is_some() {
-            return;
+    fn open_server_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.server.as_ref().map(|server| server.id.clone()) {
+            self.open_server_context_menu(id, position, window, cx);
         }
-        if self
-            .context_menu
-            .as_ref()
-            .is_some_and(|menu| menu.is_server())
-        {
+    }
+
+    pub(super) fn open_server_context_menu(&mut self, id: String, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal.is_some() { return; }
+        if self.context_menu.as_ref().is_some_and(|menu| menu.is_server_for(&id)) {
             self.close_context_menu(window, cx);
             return;
         }
-        let Some(id) = self.server.as_ref().map(|server| server.id.clone()) else {
-            return;
-        };
-        let can_invite = self.can_invite();
-        let can_manage = self.can_manage_server() || self.server_access.manage_roles
-            || self.can_manage_onboarding() || self.can_manage_rules();
+        let Some(session) = self.session.as_ref() else { return; };
+        let Some(server) = self.servers.iter().find(|server| server.id == id)
+            .or_else(|| self.server.as_ref().filter(|server| server.id == id)).cloned() else { return; };
+        let own = server.owner_id.as_deref() == Some(session.user.id.as_str());
+        let selected = self.server.as_ref().is_some_and(|server| server.id == id);
+        // Only use delegated permissions for the active, authoritative projection.
+        let can_invite = own || (selected && self.can_invite());
+        let can_manage = own || (selected && (self.can_manage_server() || self.server_access.manage_roles
+            || self.can_manage_onboarding() || self.can_manage_rules()));
+        let can_channels = own || (selected && self.can_manage_channels());
+        let visibility = (session.user.id.clone(), id.clone());
+        let muted = self.notifications.preferences.servers.get(&id)
+            .is_some_and(|rule| rule.muted(super::notifications::now_ms()));
+        let target = super::notifications::Target { scope: "servers", id: id.clone(), label: server.name.clone() };
+        let account = self.account_revision;
         let revision = self.server_revision;
-        let view = cx.weak_entity();
-        let item =
-            |name, icon, action: fn(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
-                let view = view.clone();
-                PopupMenuItem::new(name)
-                    .icon(action_icon(icon))
-                    .on_click(move |_, window, cx| {
-                        let view = view.clone();
+        let weak = cx.weak_entity();
+        let item = |name, run: fn(&mut Workspace, Server, &mut Window, &mut Context<Workspace>)| {
+            let weak = weak.clone(); let server = server.clone();
+            PopupMenuItem::new(name).on_click(move |_, window, cx| {
+                let weak = weak.clone(); let id = server.id.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.account_revision != account || view.server_revision != revision || view.modal.is_some() { return; }
+                        let Some(server) = view.servers.iter().find(|server| server.id == id)
+                            .or_else(|| view.server.as_ref().filter(|server| server.id == id)).cloned() else { return; };
+                        view.dismiss_context_menu_now(window, cx);
+                        run(view, server, window, cx);
+                    });
+                });
+            })
+        };
+        let mute_disabled = !self.notifications.loaded || self.notifications.pending;
+        let mute_menu = (!muted).then(|| PopupMenu::build(window, cx, |menu, _, _| {
+            [ ("notifications.15_min", 900_000_i64), ("notifications.1_hour", 3_600_000),
+              ("notifications.8_hours", 28_800_000), ("notifications.until_enabled", -1) ]
+                .into_iter().fold(menu, |menu, (key, duration)| {
+                    let weak = weak.clone(); let target = target.clone();
+                    menu.item(PopupMenuItem::new(tr(key)).disabled(mute_disabled).on_click(move |_, window, cx| {
+                        let weak = weak.clone(); let target = target.clone();
                         window.defer(cx, move |window, cx| {
-                            let _ = view.update(cx, |view, cx| {
-                                if revision == view.server_revision && view.modal.is_none() {
-                                    view.close_context_menu(window, cx);
-                                    action(view, window, cx);
-                                }
+                            let _ = weak.update(cx, |view, cx| {
+                                if view.account_revision != account || view.server_revision != revision || view.modal.is_some()
+                                    || !view.servers.iter().any(|server| server.id == target.id) { return; }
+                                view.dismiss_context_menu_now(window, cx);
+                                let until = if duration < 0 { -1 } else { super::notifications::now_ms() + duration };
+                                view.save_notifications(Some(target), serde_json::json!({"mutedUntil": until}), cx);
                             });
                         });
-                    })
-            };
+                    }))
+                })
+        }));
         let popup = PopupMenu::build(window, cx, |menu, _, _| {
-            menu.min_w(px(208.0))
-                .item(item(
-                    tr("common.notifications"),
-                    crate::server_icons::BELL,
-                    Self::show_server_notification_settings,
-                ))
-                .when(can_invite, |menu| {
-                    menu.item(
-                        item(tr("servers.copy_invite"), JOIN, |view, _, cx| {
-                            view.invite(cx)
-                        })
-                        .disabled(self.invite_pending),
-                    )
-                })
-                .when(can_manage, |menu| {
-                    menu.item(item(
-                        tr("common.server_settings"),
-                        SETTINGS,
-                        Self::show_server_settings,
-                    ))
-                })
-                .when(self.can_manage_channels(), |menu| {
-                    menu.item(item(
-                        tr("common.create_channel"),
-                        ADD,
-                        Self::create_channel_from_menu,
-                    ))
-                    .item(item(
-                        tr("common.create_category"),
-                        ADD,
-                        Self::create_category_from_menu,
-                    ))
-                })
-                .when(
-                    can_invite || can_manage || self.can_manage_channels(),
-                    |menu| menu.separator(),
-                )
-                .item(
-                    PopupMenuItem::new(tr("servers.copy_server_id"))
-                        .icon(action_icon(COPY))
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(id.clone()))
-                        }),
-                )
+            menu.min_w(px(216.))
+                .item(item(tr("inbox.mark_as_read"), |view, server, _, cx| view.mark_server_read(server.id, cx))
+                    .disabled(self.marking_servers.contains(&id)))
+                .separator()
+                .when(can_invite, |menu| menu.item(item(tr("servers.copy_invite"), |view, server, window, cx| {
+                    view.select_server(server, window, cx);
+                    if view.can_invite() { view.invite(cx); }
+                }).disabled(self.invite_pending)).separator())
+                .when_some(mute_menu, |menu, child| menu.item(PopupMenuItem::submenu(tr("servers.mute_server"), child).disabled(mute_disabled)))
+                .when(muted, |menu| menu.item(item(tr("servers.unmute_server"), |view, server, _, cx| {
+                    view.save_notifications(Some(super::notifications::Target {scope: "servers", id: server.id, label: server.name}),
+                        serde_json::json!({"mutedUntil": 0}), cx);
+                }).disabled(mute_disabled)))
+                .item(item(tr("common.notifications"), |view, server, window, cx| {
+                    view.open_notification_settings(Some(super::notifications::Target {scope: "servers", id: server.id, label: server.name}), window, cx);
+                }))
+                .item(item(tr("channels.hide_muted_channels"), |view, server, _, cx| {
+                    let Some(session) = view.session.as_ref() else { return; };
+                    let key = (session.user.id.clone(), server.id);
+                    if !view.hide_muted_channels.remove(&key) { view.hide_muted_channels.insert(key); }
+                    if !view.notifications.loaded { view.load_notifications(cx); }
+                    cx.notify();
+                }).checked(self.hide_muted_channels.contains(&visibility)))
+                .separator()
+                .when(can_manage, |menu| menu.item(item(tr("common.server_settings"), |view, server, window, cx| {
+                    view.select_server(server, window, cx);
+                    view.show_server_settings(window, cx);
+                })))
+                .item(item(tr("servers.edit_server_profile"), |view, server, window, cx| {
+                    let Some(user) = view.session.as_ref().map(|session| session.user.id.clone()) else { return; };
+                    view.show_profile(super::profiles::ProfileTarget::new(user, Some(&server.id)), window, cx);
+                    view.open_profile_editor(window, cx);
+                }))
+                .when(can_channels, |menu| menu.separator()
+                    .item(item(tr("common.create_channel"), |view, server, window, cx| {
+                        view.select_server(server, window, cx);
+                        if view.can_manage_channels() { view.create_channel_from_menu(window, cx); }
+                    }))
+                    .item(item(tr("common.create_category"), |view, server, window, cx| {
+                        view.select_server(server, window, cx);
+                        if view.can_manage_channels() { view.create_category_from_menu(window, cx); }
+                    })))
+                .separator()
+                .item(PopupMenuItem::new(tr("servers.copy_server_id")).icon(action_icon(COPY))
+                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(target.id.clone()))))
         });
-        self.show_context_menu(MenuKind::Server, popup, position, window, cx);
+        self.show_context_menu(MenuKind::Server(id), popup, position, window, cx);
     }
 
     fn show_server_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -728,7 +751,7 @@ impl Workspace {
     pub(super) fn server_settings_body(
         &self,
         settings: &ServerSettings,
-        _wide: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
@@ -970,7 +993,9 @@ impl Workspace {
                 div().text_sm().text_color(colors.danger).child(error.clone())
             }))
             .child(if settings.roles_tab {
-                self.role_settings_body(settings, cx)
+                self.role_settings_body(settings, super::modals::settings_content_width(
+                    super::modals::modal_inner_width(window, 1010.), f32::from(window.rem_size())),
+                    f32::from(window.rem_size()), cx)
             } else if settings.onboarding_tab {
                 self.onboarding_settings_body(settings, cx)
             } else if settings.rules_tab {
@@ -978,7 +1003,7 @@ impl Workspace {
             } else {
                 overview.into_any_element()
             });
-        super::modals::entity_settings(Some(tabs), body, cx)
+        super::modals::entity_settings(Some(tabs), body, super::modals::modal_inner_width(window, 1010.), window, cx)
     }
 
     fn server_art_preview(

@@ -37,6 +37,7 @@ struct CardInputs {
     inputs: Vec<Entity<InputState>>,
     color: Entity<InputState>,
     picker_open: bool,
+    picker_position: Option<gpui::Point<gpui::Pixels>>,
     picker_hue: f32,
     fields: Vec<FieldInputs>,
     timestamp: Option<String>,
@@ -112,6 +113,7 @@ impl CardInputs {
             inputs,
             color,
             picker_open: false,
+            picker_position: None,
             picker_hue: 0.,
             fields,
             timestamp: card.timestamp.clone(),
@@ -339,11 +341,16 @@ impl Workspace {
                     )
             })
     }
-    pub(super) fn embed_editor_body(&self, wide: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn embed_editor_body(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let Some(editor) = &self.embed_editor else {
             return div();
         };
+        let rem = f32::from(window.rem_size());
+        let wide = width >= 780. + rem;
+        let form_width = if wide { (width - rem) * 0.5 } else { width };
+        let preview_width = if wide { width - rem - form_width } else { width };
+        let form_content_width = (form_width - if wide { rem * 0.5 } else { 0. }).max(0.);
         let active = editor.active;
         let pending = editor.pending;
         let card = &editor.cards[active];
@@ -401,12 +408,11 @@ impl Workspace {
             );
         let form = div()
             .id("embed-form")
-            .flex_1()
-            .min_w(px(0.))
+            .w(px(form_content_width)).flex_shrink_0()
+            .min_w(px(form_content_width))
             .flex()
             .flex_col()
             .gap_3()
-            .when(wide, |d| d.min_h(px(0.)).overflow_y_scroll().pr_2())
             .child(div().text_sm().child(tr("embeds.color")))
             .child(self.embed_color_picker(card, pending, cx))
             .children(card.inputs.iter().enumerate().map(|(i, state)| {
@@ -533,20 +539,22 @@ impl Workspace {
                     .id("embed-editor-columns")
                     .flex()
                     .gap_4()
-                    .w_full()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .when(!wide, |d| d.flex_col().overflow_y_scroll())
-                    .child(form)
+                    .w(px(width))
+                    .flex_1().min_h(px(0.))
+                    .when(!wide, |d| d.flex_col().overflow_y_scroll().overflow_x_hidden())
+                    .child(div().id("embed-form-pane").w(px(form_width)).min_w(px(0.)).flex_shrink_0()
+                        .flex().flex_col()
+                        .when(wide, |d| d.h_full().min_h(px(0.)).overflow_y_scroll().overflow_x_hidden().pr_2())
+                        .child(form))
                     .child(
                         div()
                             .id("embed-preview-pane")
-                            .flex_1()
+                            .w(px(preview_width)).flex_shrink_0()
                             .min_w(px(0.))
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .when(wide, |d| d.min_h(px(0.)).overflow_y_scroll())
+                            .when(wide, |d| d.h_full().min_h(px(0.)).overflow_y_scroll().overflow_x_hidden())
                             .child(
                                 div()
                                     .text_sm()

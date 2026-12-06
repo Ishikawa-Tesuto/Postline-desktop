@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     appearance::{AppearancePreferences, ThemeChoice},
-    server_icons::{action_icon, decode_banner, initial, BELL, CHAT, IMAGE, MONITOR, PEOPLE},
+    server_icons::{action_icon, decode_banner, initial, ADD, BELL, CHAT, IMAGE, JOIN, MONITOR, PEOPLE},
 };
 
 const MODAL_CONTEXT: &str = "PostlineModal";
@@ -304,44 +304,67 @@ pub(super) fn settings_card(
         )
 }
 
+/// Mirrors the outer modal p-4, its 1/16-rem border and inner p-4.
+/// The result is a definite logical-pixel width for scrollable content.
+pub(super) fn modal_inner_width(window: &Window, nominal_width: f32) -> f32 {
+    modal_inner_width_for(f32::from(window.viewport_size().width), f32::from(window.rem_size()), nominal_width)
+}
+
+fn modal_inner_width_for(viewport: f32, rem: f32, nominal: f32) -> f32 {
+    ((viewport - 2. * rem).min(nominal * rem / 16.) - 2.125 * rem).max(0.)
+}
+
+fn settings_wide(width: f32, rem: f32) -> bool {
+    width >= 205. + rem * 0.75 + 400. + rem * 0.5
+}
+
+pub(super) fn settings_content_width(width: f32, rem: f32) -> f32 {
+    let sidebar = if settings_wide(width, rem) { 205. + rem * 0.75 } else { 0. };
+    (width - sidebar - rem * 0.5).max(0.)
+}
+
 pub(super) fn entity_settings(
     tabs: Option<impl IntoElement>,
     body: impl IntoElement,
+    width: f32,
+    window: &Window,
     cx: &Context<Workspace>,
 ) -> impl IntoElement {
     let theme = Theme::global(cx);
     let framed = tabs.is_some();
+    let rem = f32::from(window.rem_size());
+    let gap = rem * 0.75;
+    // Reserve room for actual form controls before keeping a sidebar.
+    let wide = framed && settings_wide(width, rem);
+    let nav_width = if wide { 205. } else { width };
+    let pane_width = if wide { width - nav_width - gap } else { width };
+    let content_width = if framed { settings_content_width(width, rem) } else { width };
+    let compact_tabs_height = (f32::from(window.viewport_size().height) * 0.23).min(160.);
     div()
-        .flex()
-        .gap_3()
-        .when(framed, |shell| shell.size_full().min_h(px(0.)).overflow_hidden())
+        .w(px(width)).min_w(px(0.)).flex().gap_3()
+        .when(framed, |shell| shell.h_full().min_h(px(0.)).overflow_hidden())
+        .when(!wide, |shell| shell.flex_col())
         .when_some(tabs, |shell, tabs| {
             shell.child(
-                div()
-                    .id("entity-settings-tabs")
-                    .w(px(205.))
-                    .max_w(gpui::relative(0.34))
-                    .flex_shrink_0()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .overflow_x_hidden()
-                    .p_3()
-                    .rounded(theme.radius)
-                    .border_1()
-                    .border_color(theme.colors.border)
-                    .bg(theme.colors.sidebar)
-                    .child(tabs),
+                div().id("entity-settings-tabs")
+                    .w(px(nav_width)).flex_shrink_0().min_h(px(0.))
+                    .when(wide, |pane| pane.h_full())
+                    .when(!wide, |pane| pane.max_h(px(compact_tabs_height)))
+                    .overflow_y_scroll().overflow_x_hidden()
+                    .p_3().rounded(theme.radius).border_1()
+                    .border_color(theme.colors.border).bg(theme.colors.sidebar)
+                    .child(div().w(px((nav_width - 1.5 * rem - 2.).max(0.)))
+                        .flex().flex_col().flex_shrink_0().child(tabs)),
             )
         })
         .child(
-            div()
-                .id("entity-settings-body")
-                .flex_1()
-                .min_w(px(0.0))
-                .when(framed, |pane| {
-                    pane.h_full().min_h(px(0.0)).overflow_y_scroll().pr_2().pb_6()
-                })
-                .child(body),
+            div().id("entity-settings-body").w(px(pane_width)).min_w(px(0.))
+                .when(wide, |pane| pane.h_full().flex_shrink_0())
+                .when(framed && !wide, |pane| pane.flex_1())
+                .when(framed, |pane| pane.min_h(px(0.)).overflow_y_scroll().overflow_x_hidden().pr_2().pb_6())
+                .flex().flex_col()
+                .child(div().w(px(content_width)).min_w(px(content_width))
+                    .flex().flex_col().flex_shrink_0().child(body)),
         )
 }
 
@@ -365,13 +388,6 @@ impl Workspace {
                     _ => previous.return_to_settings,
                 })
         };
-        if matches!(
-            self.modal.as_ref().map(|modal| &modal.content),
-            Some(ModalContent::ThemeWorkshop)
-        ) && !matches!(&content, ModalContent::ThemeWorkshop)
-        {
-            crate::appearance::themes::ThemeLibrary::end_preview(window, cx);
-        }
         self.dismiss_mini_profile_now(window, cx);
         self.dismiss_account_popup_now(window, cx);
         self.dismiss_folder_popup_now(window, cx);
@@ -438,6 +454,12 @@ impl Workspace {
         {
             return;
         }
+        if self.dismiss_color_picker(cx) { return; }
+        if matches!(self.modal.as_ref().map(|modal| &modal.content), Some(ModalContent::ThemeWorkshop))
+            && self.dismiss_theme_editor(window, cx)
+        {
+            return;
+        }
         if let Some(ModalContent::ServerSettings(settings)) =
             self.modal.as_mut().map(|modal| &mut modal.content) {
             if settings.block_close_for_unsaved_rules(cx) {
@@ -479,7 +501,7 @@ impl Workspace {
             .as_ref()
             .and_then(|modal| modal.return_to_settings)
         {
-            // open_modal handles ending any temporary theme preview and keeps
+            // open_modal keeps
             // the original focus-restoration target for when Settings closes.
             self.open_modal(ModalContent::Settings(tab), window, cx);
         } else {
@@ -494,22 +516,14 @@ impl Workspace {
             if self.context_menu.as_ref().is_some_and(|menu| menu.kind == super::menus::MenuKind::VoiceDevices) {
                 self.dismiss_context_menu_now(window, cx);
             }
-            if matches!(&modal.content, ModalContent::ThemeWorkshop) {
-                crate::appearance::themes::ThemeLibrary::end_preview(window, cx);
-            }
             self.discard_artwork_editor(window);
             self.profile_popover = None;
             self.profile_editor = None;
             self.embed_editor = None;
             self.artwork_loading = false;
             self.artwork_error = None;
-            self.server_action = None;
-            self.server_action_error = None;
-            self.server_action_preview = None;
-            self.server_action_preview_icon = None;
-            self.server_action_rules = None;
-            self.server_action_rules_accepted = false;
-            self.server_action_rules_loading = false;
+            self.reset_server_action_form(None);
+            self.server_action_drafts = Default::default();
             self.delete_error = None;
             if modal.focus.contains_focused(window, cx) || modal.focus.is_focused(window) {
                 if let Some(previous) = modal.restore_focus {
@@ -568,16 +582,16 @@ impl Workspace {
         let body = match &modal.content {
             ModalContent::ThemeWorkshop => self.theme_workshop_body(window, cx).into_any_element(),
             ModalContent::EmbedEditor => self
-                .embed_editor_body(window.viewport_size().width >= px(760.0), cx)
+                .embed_editor_body(modal_inner_width(window, 940.), window, cx)
                 .into_any_element(),
             ModalContent::ServerAction => self.server_action_body(cx).into_any_element(),
             ModalContent::RulesChannel => self.rules_channel_body(cx).into_any_element(),
             ModalContent::Search => self.search_body(cx).into_any_element(),
-            ModalContent::Layout(dialog) => self.layout_editor_body(dialog, cx).into_any_element(),
+            ModalContent::Layout(dialog) => self.layout_editor_body(dialog, window, cx).into_any_element(),
             ModalContent::ServerSettings(settings) => self
-                .server_settings_body(settings, window.viewport_size().width >= px(790.0), cx)
+                .server_settings_body(settings, window, cx)
                 .into_any_element(),
-            ModalContent::Settings(tab) => self.settings_body(*tab, cx).into_any_element(),
+            ModalContent::Settings(tab) => self.settings_body(*tab, window, cx).into_any_element(),
             ModalContent::Proxy => self.proxy_body(cx).into_any_element(),
             ModalContent::ManageAccounts => self.manage_accounts_body(cx).into_any_element(),
             ModalContent::DeleteMessage(_) => self.delete_message_body(cx).into_any_element(),
@@ -587,7 +601,7 @@ impl Workspace {
                 user_id,
                 scope,
             } => self
-                .profile_body(card, *own, user_id, scope, cx)
+                .profile_body(card, *own, user_id, scope, window, cx)
                 .into_any_element(),
         };
         Some(body)
@@ -612,23 +626,27 @@ impl Workspace {
                 | ModalContent::ManageAccounts => true,
                 _ => false,
             };
-        // Dimensions stay constant throughout the animation. Resizing the rem
-        // base on every frame reflows all controls and text inside settings.
+        // Server actions contain short forms as well as variable-length invite
+        // previews. Measure their natural height instead of reserving space
+        // for the largest state. The animation still only changes paint.
+        let fit_server_content = self.artwork.is_none()
+            && matches!(&modal.content, ModalContent::ServerAction);
+        let available_height = (f32::from(window.viewport_size().height)
+            - 2. * f32::from(window.rem_size())).max(0.);
+        // Other modal dimensions stay constant throughout the animation.
+        // Resizing the rem base on every frame reflows controls and text.
         let (title, width, height) = if self.artwork.is_some() {
             (tr("settings.image_editor"), 500.0, 510.0)
         } else {
             match &modal.content {
-                ModalContent::ThemeWorkshop => (tr("settings.theme_workshop"), 1280.0, 820.0),
+                ModalContent::ThemeWorkshop => (tr(if self.theme_workshop_editing() { "themes.gallery.editor_title" } else { "settings.theme_workshop" }), 1280.0, 820.0),
                 ModalContent::EmbedEditor => ("Embed", 940.0, 680.0),
                 ModalContent::Search => (tr("common.advanced_search"), 940.0, 690.0),
-                ModalContent::ServerAction => {
-                    let action = self.server_action?;
-                    if matches!(action, super::ServerAction::Join) {
-                        (action.title(), 560.0, 470.0)
-                    } else {
-                        (action.title(), 420.0, 245.0)
-                    }
-                }
+                ModalContent::ServerAction => match self.server_action {
+                    None => (tr("app.add_server"), 420.0, 280.0),
+                    Some(action @ super::ServerAction::Join) => (action.title(), 560.0, 470.0),
+                    Some(action @ super::ServerAction::Create) => (action.title(), 420.0, 245.0),
+                },
                 ModalContent::Layout(dialog) => (
                     dialog.action.title(),
                     if dialog.channel_settings() {
@@ -674,7 +692,10 @@ impl Workspace {
             && !self.delete_pending
             && !self.server_settings_pending()
             && !self.layout_dialog_pending()
-            && !self.profile_busy();
+            && !self.profile_busy()
+            && !(matches!(&modal.content, ModalContent::ThemeWorkshop) && self.workshop_busy(cx));
+        let goes_back = modal.return_to_settings.is_some()
+            || (matches!(&modal.content, ModalContent::ThemeWorkshop) && self.theme_workshop_editing());
         let focus = modal.focus.clone();
         let (scrim_top, scrim_bottom) = if Theme::global(cx).mode.is_dark() {
             (rgba(0x151019a6), rgba(0x09070ddb))
@@ -707,8 +728,15 @@ impl Workspace {
                 } else if view.artwork.is_some() {
                     view.save_artwork(window, cx);
                     cx.stop_propagation();
-                } else if view.server_action.is_some() {
-                    view.submit_server_action(window, cx);
+                } else if matches!(
+                    view.modal.as_ref().map(|modal| &modal.content),
+                    Some(ModalContent::ServerAction)
+                ) {
+                    if view.server_action.is_some() {
+                        view.submit_server_action(window, cx);
+                    }
+                    // The chooser has no default action. Do not send a message
+                    // or submit a stale server form behind the modal.
                     cx.stop_propagation();
                 } else if matches!(
                     view.modal.as_ref().map(|modal| &modal.content),
@@ -754,7 +782,8 @@ impl Workspace {
         let panel = div()
             .id("modal-frame")
             .w(rems(width / 16.0))
-            .h(rems(height / 16.0))
+            .when(!fit_server_content, |panel| panel.h(rems(height / 16.0)))
+            .when(fit_server_content, |panel| panel.flex().flex_col())
             .text_base()
             .relative()
             .occlude()
@@ -779,9 +808,12 @@ impl Workspace {
             .rounded(radius)
             .max_w_full()
             .max_h_full()
+            .when(fit_server_content, |panel| panel.max_h(px(available_height)))
             .child(
                 div()
-                    .size_full()
+                    .w_full()
+                    .when(!fit_server_content, |body| body.h_full())
+                    .when(fit_server_content, |body| body.flex_initial().min_h(px(0.)))
                     .flex()
                     .flex_col()
                     .child(
@@ -809,13 +841,13 @@ impl Workspace {
                                 header.child(
                                     Button::new("modal-close")
                                         .ghost()
-                                        .when(modal.return_to_settings.is_some(), |button| {
+                                        .when(goes_back, |button| {
                                             button.child(div().text_lg().child("←"))
                                         })
-                                        .when(modal.return_to_settings.is_none(), |button| {
+                                        .when(!goes_back, |button| {
                                             button.child(Icon::new(IconName::Close).size(rems(1.0)))
                                         })
-                                        .tooltip(if modal.return_to_settings.is_some() {
+                                        .tooltip(if goes_back {
                                             tr("common.back")
                                         } else {
                                             tr("common.close")
@@ -829,7 +861,10 @@ impl Workspace {
                     .child(
                         div()
                             .id("modal-content")
-                            .flex_1()
+                            .w_full().min_w(px(0.))
+                            .flex().flex_col()
+                            .when(!fit_server_content, |content| content.flex_1())
+                            .when(fit_server_content, |content| content.flex_initial())
                             .min_h(px(0.0))
                             .when(!framed, |content| content.overflow_y_scroll())
                             .p_4()
@@ -840,7 +875,11 @@ impl Workspace {
                                     .text_color(colors.danger)
                                     .child(error.clone())
                             }))
-                            .child(self.modal_content_surface.clone()),
+                            .child(div().w(px(modal_inner_width(window, width)))
+                                .min_w(px(0.))
+                                .when(framed, |content| content.flex_1().min_h(px(0.)).flex().flex_col())
+                                .when(!framed, |content| content.flex_shrink_0())
+                                .child(self.modal_content_surface.clone())),
                     ),
             )
             .paint_transition(crate::ui::motion::modal_scale(progress), progress);
@@ -860,7 +899,30 @@ impl Workspace {
         )
     }
 
+    fn server_chooser_body(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let colors = Theme::global(cx).colors;
+        let options = [
+            ("server-choose-join", super::ServerAction::Join, JOIN, "app.join_server_hint"),
+            ("server-choose-create", super::ServerAction::Create, ADD, "app.create_server_hint"),
+        ];
+        div().w_full().min_w(px(0.)).flex().flex_col().gap_3()
+            .children(options.into_iter().map(|(id, action, icon, hint)| {
+                Button::new(id).row()
+                    .disabled(self.server_action_pending)
+                    .child(div().flex_shrink_0().child(action_icon(icon).size(px(20.))))
+                    .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap_1()
+                        .child(div().font_weight(gpui::FontWeight::MEDIUM).child(action.title()))
+                        .child(div().text_sm().text_color(colors.muted_foreground).child(tr(hint))))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.choose_server_action(action, window, cx);
+                    }))
+            }))
+    }
+
     fn server_action_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.server_action.is_none() {
+            return self.server_chooser_body(cx);
+        }
         let colors = Theme::global(cx).colors;
         let pending = self.server_action_pending;
         let join = matches!(self.server_action, Some(super::ServerAction::Join));
@@ -918,10 +980,7 @@ impl Workspace {
                         .filter(|(_, account)| selected_id != Some(account.user_id.as_str()))
                         .map(|(index, account)| {
                             let id = account.user_id.clone();
-                            let label = match account.discriminator.as_deref() {
-                                Some(tag) => format!("{} · {}#{}", account.display_name, account.username, tag),
-                                None => format!("{} · {}", account.display_name, account.username),
-                            };
+                            let label = format!("{} · @{}", account.display_name, account.username);
                             super::controls::navigation_row(("invite-account", index), label)
                                 .disabled(pending)
                                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -936,7 +995,7 @@ impl Workspace {
             div().text_sm().text_color(colors.danger).child(error)
         ));
         body.child(
-            div().flex().justify_end().gap_2()
+            div().flex().flex_wrap().justify_end().gap_2()
                 .when(preview.is_some(), |actions| actions.child(
                     Button::new("server-invite-edit")
                         .label(tr("invitations.change_link"))
@@ -951,8 +1010,15 @@ impl Workspace {
                             cx.notify();
                         }))
                 ))
-                .child(Button::new("server-cancel").label(tr("common.cancel"))
-                    .disabled(pending).on_click(cx.listener(|view, _, window, cx| view.close_modal(window, cx))))
+                .child(Button::new("server-cancel")
+                    .label(tr(if self.server_action_from_chooser { "common.back" } else { "common.cancel" }))
+                    .disabled(pending).on_click(cx.listener(|view, _, window, cx| {
+                        if view.server_action_from_chooser {
+                            view.back_to_server_chooser(window, cx);
+                        } else {
+                            view.close_modal(window, cx);
+                        }
+                    })))
                 .child(Button::new("server-confirm").primary()
                     .label(if pending { tr("settings.working") } else { label })
                     .disabled(pending || preview.is_some_and(|p|
@@ -974,7 +1040,7 @@ impl Workspace {
         }
     }
 
-    fn settings_body(&self, selected: SettingsTab, cx: &mut Context<Self>) -> AnyElement {
+    fn settings_body(&self, selected: SettingsTab, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let started = std::time::Instant::now();
         let colors = Theme::global(cx).colors;
         let busy = self.profile_busy();
@@ -1119,6 +1185,8 @@ impl Workspace {
                 options.animate_modals,
                 cx,
             ),
+            modal_inner_width(window, 870.),
+            window,
             cx,
         )
         .into_any_element();
@@ -1137,19 +1205,22 @@ impl Workspace {
         own: bool,
         user_id: &str,
         scope: &super::profiles::ProfileScope,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let user_id = user_id.to_owned();
         let editing = self.profile_editor.is_some();
-        div()
+        let width = modal_inner_width(window, 700.);
+        let show_activity = width >= super::profiles::PROFILE_WIDTH + 180. + f32::from(window.rem_size());
+        div().w(px(width))
             .flex()
             .flex_wrap()
             .items_start()
             .gap_4()
             .child(
                 div()
-                    .w(px(super::profiles::PROFILE_WIDTH))
+                    .w(px(super::profiles::PROFILE_WIDTH.min(width)))
                     .max_w_full()
                     .min_w(px(0.))
                     .rounded(Theme::global(cx).radius)
@@ -1287,13 +1358,9 @@ impl Workspace {
                     ),
             )
             // Reserved for activity and RPC. No personal description belongs here.
-            .child(
-                div()
-                    .id("profile-activity")
-                    .flex_1()
-                    .min_w(px(180.))
-                    .min_h(px(260.)),
-            )
+            .when(show_activity, |row| row.child(
+                div().id("profile-activity").flex_1().min_w(px(180.)).min_h(px(260.)),
+            ))
             .children(self.social_error().map(|error| {
                 div()
                     .text_sm()
@@ -1461,6 +1528,7 @@ pub(super) struct ProfileCard {
     pub(super) compact_user: Option<String>,
     avatar: Option<Arc<RenderImage>>,
     banner: Option<Arc<RenderImage>>,
+    preview_style: Option<crate::appearance::themes::PreviewStyle>,
 }
 
 impl ProfileCard {
@@ -1501,6 +1569,14 @@ impl ProfileCard {
             name_override: None,
             generation: 0,
             compact_user: None,
+            preview_style: None,
+        }
+    }
+
+    pub(super) fn set_preview_style(&mut self, style: &crate::appearance::themes::PreviewStyle, cx: &mut Context<Self>) {
+        if self.preview_style.as_ref() != Some(style) {
+            self.preview_style = Some(style.clone());
+            cx.notify();
         }
     }
 
@@ -1520,8 +1596,7 @@ impl ProfileCard {
 
     pub(super) fn tag(&self) -> Option<String> {
         let profile = self.result.as_ref()?.as_ref().ok()?;
-        let tag = profile.discriminator.as_ref()?;
-        Some(format!("{}#{tag}", profile.username))
+        Some(format!("@{}", profile.username))
     }
 }
 
@@ -1532,21 +1607,17 @@ impl Render for ProfileCard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let theme = Theme::global(cx);
         let colors = theme.colors;
-        let identity_padding = if self.compact_user.is_some() {
-            crate::ui::popup::Style::get(crate::ui::popup::Kind::Popover, cx).padding
-        } else {
-            px(16.)
-        };
-        let identity_background = if self.compact_user.is_some() {
-            crate::ui::popup::Style::get(crate::ui::popup::Kind::Popover, cx).background
-        } else {
-            colors.background
-        };
-        let banner_radius = if self.compact_user.is_some() {
-            crate::ui::popup::Style::get(crate::ui::popup::Kind::Popover, cx).radius
-        } else {
-            theme.radius
-        };
+        let preview = self.preview_style.as_ref();
+        let base = |key, fallback| preview.map_or(fallback, |p| p.color(key));
+        let radius = preview.map_or(theme.radius, |p| p.radius());
+        let font = preview.map(|p| p.font());
+        let popup = || preview.map_or_else(|| crate::ui::popup::Style::get(crate::ui::popup::Kind::Popover, cx),
+            |p| crate::ui::popup::Style::for_preview(crate::ui::popup::Kind::Popover, p));
+        let portrait_radius = |size| preview.map_or_else(|| super::people::portrait_radius(size, cx),
+            |p| if p.document.geometry.round_avatars { size / 2. } else { px(0.) });
+        let identity_padding = if self.compact_user.is_some() { popup().padding } else { px(16.) };
+        let identity_background = if self.compact_user.is_some() { popup().background } else { base("background", colors.background) };
+        let banner_radius = if self.compact_user.is_some() { popup().radius } else { radius };
         let profile = self.result.as_ref().and_then(|result| result.as_ref().ok());
         let name = profile.map_or(self.name.as_str(), |profile| {
             profile.global_name.as_deref().unwrap_or(&profile.username)
@@ -1562,21 +1633,21 @@ impl Render for ProfileCard {
             .filter(|hex| hex.len() == 6)
             .and_then(|hex| u32::from_str_radix(hex, 16).ok())
             .map(|value| gpui::Hsla::from(gpui::rgb(value)))
-            .unwrap_or(colors.accent);
+            .unwrap_or(base("highlight", colors.accent));
         let portrait = match &self.avatar {
             Some(image) => img(image.clone())
                 .size_full()
-                .rounded(super::people::portrait_radius(px(88.), cx))
+                .rounded(portrait_radius(px(88.)))
                 .object_fit(ObjectFit::Cover)
                 .into_any_element(),
             None => div()
                 .size_full()
-                .rounded(super::people::portrait_radius(px(96.), cx))
+                .rounded(portrait_radius(px(96.)))
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(colors.list_active)
-                .text_xl()
+                .bg(base("highlight", colors.list_active))
+                .text_xl().when_some(font, |node, font| node.text_size(font * 1.25))
                 .child(initial(name))
                 .into_any_element(),
         };
@@ -1585,6 +1656,7 @@ impl Render for ProfileCard {
             .flex()
             .flex_col()
             .gap_3()
+            .when_some(font, |body, font| body.text_size(font))
             .child(
                 div()
                     .relative()
@@ -1627,7 +1699,7 @@ impl Render for ProfileCard {
                                     ))
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenFullProfile)))
                             })
-                            .rounded(super::people::portrait_radius(px(96.), cx))
+                            .rounded(portrait_radius(px(96.)))
                             .p_1()
                             .bg(identity_background)
                             .child(portrait)
@@ -1640,7 +1712,7 @@ impl Render for ProfileCard {
                                     },
                                 );
                                 let label = super::people::presence_label(status);
-                                super::people::presence_indicator(status, px(20.), cx)
+                                super::people::presence_indicator_with_style(status, px(20.), preview.map_or_else(|| crate::appearance::presence_style(px(20.), cx), |p| crate::appearance::PresenceStyle::for_preview(px(20.), p)))
                                     .id("profile-presence")
                                     .absolute()
                                     .left(px(8.))
@@ -1678,7 +1750,7 @@ impl Render for ProfileCard {
                                     ))
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenFullProfile)))
                             })
-                            .text_xl()
+                            .text_xl().when_some(font, |node, font| node.text_size(font * 1.25))
                             .truncate()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(name.to_owned()),
@@ -1688,11 +1760,12 @@ impl Render for ProfileCard {
                             .flex()
                             .flex_wrap()
                             .gap_3()
-                            .text_sm()
-                            .text_color(colors.muted_foreground)
+                            .text_sm().when_some(font, |node, font| node.text_size(font * 0.875))
+                            .text_color(base("muted", colors.muted_foreground))
                             .when_some(tag, |row, tag| {
                                 row.child(
                                     Button::new("profile-tag")
+                                        .when_some(preview, |button, style| button.preview_style(style))
                                         .link()
                                         .compact()
                                         .p_0()
@@ -1738,12 +1811,12 @@ impl Render for ProfileCard {
                                     .items_center()
                                     .justify_center()
                                     .size(px(25.))
-                                    .rounded(theme.radius)
+                                    .rounded(radius)
                                     .overflow_hidden()
                                     .bg(background)
                                     .text_color(foreground)
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_sm()
+                                    .text_sm().when_some(font, |node, font| node.text_size(font * 0.875))
                                     .child(if badge.icon.is_empty() { "✦".to_owned() } else { badge.icon.clone() })
                                     .tooltip(move |window, cx| {
                                         gpui_component::tooltip::Tooltip::new(title.clone()).build(window, cx)
@@ -1754,14 +1827,14 @@ impl Render for ProfileCard {
             .children(match &self.result {
                 None => Some(
                     div()
-                        .text_sm()
-                        .text_color(colors.muted_foreground)
+                        .text_sm().when_some(font, |node, font| node.text_size(font * 0.875))
+                        .text_color(base("muted", colors.muted_foreground))
                         .child(tr("common.loading")),
                 ),
                 Some(Err(_)) => Some(
                     div()
-                        .text_sm()
-                        .text_color(colors.danger)
+                        .text_sm().when_some(font, |node, font| node.text_size(font * 0.875))
+                        .text_color(base("danger", colors.danger))
                         .child(tr("settings.could_not_load_the_profile")),
                 ),
                 Some(Ok(_)) => None,
@@ -1824,4 +1897,28 @@ fn controls_workshop_entry(_view: &Workspace, cx: &Context<Workspace>) -> impl I
                 .label(tr("settings.open_theme_workshop"))
                 .on_click(cx.listener(|view, _, window, cx| view.show_theme_workshop(window, cx))),
         )
+}
+
+#[cfg(test)]
+mod responsive_modal_tests {
+    use super::*;
+    #[test]
+    fn content_budget_matches_modal_cap_and_padding() {
+        assert_eq!(modal_inner_width_for(960., 16., 1280.), 894.);
+        assert_eq!(modal_inner_width_for(2000., 16., 940.), 906.);
+        assert_eq!(modal_inner_width_for(40., 16., 940.), 0.);
+        assert_eq!(modal_inner_width_for(960., 20., 1280.), 877.5);
+    }
+
+    #[test]
+    fn settings_sidebar_never_starves_the_form() {
+        for rem in [12., 16., 20., 24.] {
+            for width in (320..=1300).map(|w| w as f32) {
+                let content = settings_content_width(width, rem);
+                assert!(content >= 0. && content <= width);
+                if settings_wide(width, rem) { assert!(content >= 400.); }
+                else { assert_eq!(content, width - rem * 0.5); }
+            }
+        }
+    }
 }

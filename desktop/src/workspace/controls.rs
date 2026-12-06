@@ -90,3 +90,29 @@ pub(super) fn menu_position(event: &gpui::ClickEvent) -> gpui::Point<gpui::Pixel
         gpui::ClickEvent::Keyboard(event) => event.bounds.bottom_left(),
     }
 }
+
+
+impl super::Workspace {
+    pub(super) fn dismiss_color_picker(&mut self, cx: &mut gpui::Context<Self>) -> bool {
+        self.dismiss_workshop_picker(cx) || self.dismiss_embed_picker(cx) || self.dismiss_role_picker(cx)
+    }
+
+    /// Root-level only: GPUI 0.2.2 asserts against nested deferred draws.
+    pub(super) fn floating_color_picker(&self, id: &'static str, position: gpui::Point<gpui::Pixels>,
+        body: impl IntoElement, cx: &mut gpui::Context<Self>) -> gpui::AnyElement {
+        let style = crate::ui::popup::Style::get(crate::ui::popup::Kind::Popover, cx);
+        div().absolute().inset_0()
+            .child(div().id("color-picker-dismiss").absolute().inset_0().occlude()
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, _, _, cx| {
+                    view.dismiss_color_picker(cx);
+                    cx.stop_propagation();
+                }))
+                .on_mouse_down(gpui::MouseButton::Right, cx.listener(|view, _, _, cx| {
+                    view.dismiss_color_picker(cx);
+                    cx.stop_propagation();
+                })))
+            .child(style.place(div().id(id).occlude().w(px(280.)).child(body),
+                position + gpui::point(px(4.), px(8.)), gpui::Corner::TopLeft, 1.))
+            .into_any_element()
+    }
+}

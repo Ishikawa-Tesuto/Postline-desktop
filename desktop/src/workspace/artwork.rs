@@ -545,7 +545,7 @@ impl Workspace {
     ) -> impl IntoElement {
         let (out_w, out_h) = editor.target.dimensions();
         let viewport = window.viewport_size();
-        let width = (f32::from(viewport.width) - 88.).clamp(100., 430.);
+        let width = super::modals::modal_inner_width(window, 500.).clamp(1., 430.);
         let height = (f32::from(viewport.height) - 250.).clamp(120., 310.);
         let square = out_w == out_h;
         let round = square && super::people::rounded_portraits(cx);
@@ -627,8 +627,8 @@ impl Workspace {
                             .child(div().text_sm().child(tr("artwork.zoom")))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .child(Slider::new(&editor.zoom_slider).horizontal()),
+                                    .flex_1().min_w(px(0.)).px_3()
+                                    .child(Slider::new(&editor.zoom_slider).horizontal().w_full()),
                             )
                     }))
                     .children(

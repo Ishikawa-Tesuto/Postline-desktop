@@ -3,8 +3,8 @@
 //! from OnboardingSettings PATCH so a stale settings revision is not overwritten.
 use crate::locale::tr;
 use gpui::prelude::*;
-use gpui::{div, px, AnyElement, ClipboardItem, Context, Window};
-use gpui_component::{button::ButtonVariants, input::Input, Disableable, Selectable, Theme};
+use gpui::{div, AnyElement, ClipboardItem, Context, Window};
+use gpui_component::{button::ButtonVariants, input::Input, Disableable, Theme};
 use super::ServerSettings;
 use crate::workspace::{modals::ModalContent, Workspace};
 

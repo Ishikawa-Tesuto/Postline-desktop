@@ -1,5 +1,5 @@
-//! Inline spectrum: no nested deferred popovers in a settings modal.
-use super::{parameters, ThemeLibrary, Workspace};
+//! Anchored, out-of-flow spectrum within the theme editor modal.
+use super::{parameters, Workspace};
 use crate::{
     appearance::{
         themes,
@@ -13,6 +13,21 @@ use gpui::{
 use gpui_component::Theme;
 use std::{cell::Cell, rc::Rc};
 impl Workspace {
+    pub(in crate::workspace) fn dismiss_workshop_picker(&mut self, cx: &mut Context<Self>) -> bool {
+        if !matches!(self.modal.as_ref().map(|modal| &modal.content), Some(super::ModalContent::ThemeWorkshop))
+            || self.theme_workshop.picker.take().is_none() { return false; }
+        self.theme_workshop.picker_position = None;
+        cx.notify();
+        true
+    }
+
+    pub(in crate::workspace) fn workshop_picker_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !matches!(self.modal.as_ref().map(|modal| &modal.content), Some(super::ModalContent::ThemeWorkshop))
+            || self.theme_workshop.page != super::Page::Editor || self.workshop_busy(cx) { return None; }
+        let (_, position) = self.theme_workshop.picker.zip(self.theme_workshop.picker_position)?;
+        let body = self.workshop_spectrum(cx);
+        Some(self.floating_color_picker("workshop-floating-picker", position, body, cx))
+    }
     pub(super) fn workshop_spectrum(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let state = &self.theme_workshop;
         let Some((editor, index)) = state.editors.get(&state.selected).zip(state.picker) else {
@@ -20,7 +35,7 @@ impl Workspace {
         };
         let raw = editor.color_input(state.dark, index).read(cx).value();
         let color = themes::parse_hex(raw.trim()).unwrap_or_else(|| {
-            parameters::inherited_color(cx.global::<ThemeLibrary>().effective_ref(), state.dark, index, cx)
+            parameters::inherited_color(&editor.preview_document, state.dark, index)
         });
         let hsv = Hsv::from_rgb(Rgba::from(color), state.hue);
         let hue = |h| Hsv { h, s: 1., v: 1. }.rgb();

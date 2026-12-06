@@ -2,7 +2,7 @@
 use super::{motion::Motion, Workspace};
 use crate::appearance::AppearancePreferences;
 use crate::ui::{
-    menu::Menu as PopupMenu,
+    menu::{Item, Menu as PopupMenu},
     popup::{Kind, Style},
 };
 use gpui::{
@@ -14,7 +14,8 @@ pub(super) enum MenuKind {
     Message(u64),
     Composer(String),
     Image(String),
-    Server,
+    Server(String),
+    Member(String),
     ChannelList(String),
     ChannelListBackground,
     DirectMessage(String),
@@ -33,7 +34,10 @@ pub(super) struct ContextMenu {
 
 impl ContextMenu {
     pub(super) fn is_server(&self) -> bool {
-        self.kind == MenuKind::Server
+        matches!(&self.kind, MenuKind::Server(_))
+    }
+    pub(super) fn is_server_for(&self, id: &str) -> bool {
+        matches!(&self.kind, MenuKind::Server(current) if current == id)
     }
     pub(super) fn is_channel_list(&self, id: &str) -> bool {
         matches!(&self.kind, MenuKind::ChannelList(current) if current.as_str() == id)
@@ -55,6 +59,37 @@ impl ContextMenu {
 }
 
 impl Workspace {
+    pub(super) fn profile_context_item(
+        &self,
+        target: super::profiles::ProfileTarget,
+        cx: &Context<Self>,
+    ) -> Item {
+        let weak = cx.weak_entity();
+        let account = self.account_revision;
+        let server = self.server_revision;
+        let channel = self.channel_revision;
+        Item::new(crate::locale::tr("common.profile")).on_click(move |_, window, cx| {
+            let weak = weak.clone();
+            let target = target.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if view.account_revision != account || view.server_revision != server
+                        || view.channel_revision != channel || view.modal.is_some()
+                    {
+                        return;
+                    }
+                    view.dismiss_context_menu_now(window, cx);
+                    view.show_profile(target, window, cx);
+                });
+            });
+        })
+    }
+
+    pub(super) fn copy_user_id_context_item(id: String) -> Item {
+        Item::new(crate::locale::tr("account_popup.copy_user_id"))
+            .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(id.clone())))
+    }
+
     pub(super) fn show_context_menu(
         &mut self,
         kind: MenuKind,
