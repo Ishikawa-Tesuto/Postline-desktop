@@ -3,6 +3,12 @@ name: Windows portable alpha
 # Build on demand or for version tags. Branch pushes do not run Windows CI.
 on:
   workflow_dispatch:
+    inputs:
+      run_core_tests:
+        description: 'Run Core tests (disable only for a quick portable alpha build)'
+        type: boolean
+        default: true
+        required: true
   push:
     tags:
       - 'v[0-9]*'
@@ -18,6 +24,7 @@ jobs:
 
     env:
       CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
       # Override the cross-platform .cargo/config.toml (CC=clang, CXX=clang++).
       # cxx / cc-rs must compile against the MSVC standard library using cl.exe.
       CC: cl
@@ -48,6 +55,7 @@ jobs:
           "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Verify native toolchain
+        id: native
         shell: pwsh
         run: |
           where.exe cl
@@ -56,9 +64,14 @@ jobs:
           Write-Host "CXX=$env:CXX"
           rustc -vV
           cargo -V
+          $cl = (Get-Command cl.exe -ErrorAction Stop).Source
+          $msvcVersion = (Get-Item -LiteralPath $cl).VersionInfo.FileVersion -replace '[^a-zA-Z0-9._-]', '_'
+          if (-not $msvcVersion) { throw 'MSVC file version was not found' }
+          "msvc=$msvcVersion" >> $env:GITHUB_OUTPUT
 
       # The vendored GPUI 0.2.2 builds Release HLSL shaders using fxc.exe.
       - name: Locate Windows SDK shader compiler
+        id: shader
         shell: pwsh
         run: |
           $sdkBin = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Windows Kits\10\bin'
@@ -78,17 +91,40 @@ jobs:
           }
           Write-Host "GPUI shader compiler: $fxc"
           "GPUI_FXC_PATH=$fxc" >> $env:GITHUB_ENV
-
-      - name: Cache Rust dependencies and build artifacts
-        uses: Swatinem/rust-cache@v2
+          "sdk=$($version.Name)" >> $env:GITHUB_OUTPUT
 
       - name: Validate translations
         shell: pwsh
         run: python tools/check_i18n.py
 
-      - name: Run core tests on Windows
+      # Keep the cache independent of source commits, but separate native ABI/toolchain changes.
+      # Cargo still validates fingerprints for all dependencies, including the vendored crates.
+      - name: Cache Rust dependencies and build artifacts
+        id: rust_cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64-release-v2-${{ steps.native.outputs.msvc }}-${{ steps.shader.outputs.sdk }}
+          cache-bin: "false"
+          cache-targets: "true"
+          cache-on-failure: "false"
+
+      # Release tags always run tests. Manual builds may opt out for a quick alpha.
+      # Use the same profile/target as the client instead of building a second Debug tree.
+      - name: Run core tests on Windows (Release)
+        id: core_tests
+        if: ${{ github.ref_type == 'tag' || inputs.run_core_tests }}
         shell: pwsh
-        run: cargo test --locked -p postline-core --target x86_64-pc-windows-msvc
+        run: cargo test --release --locked -p postline-core --target x86_64-pc-windows-msvc --timings
+
+      - name: Preserve Core test timings
+        if: ${{ !cancelled() && (steps.core_tests.outcome == 'success' || steps.core_tests.outcome == 'failure') }}
+        shell: pwsh
+        run: |
+          $report = 'target/cargo-timings/cargo-timing.html'
+          if (Test-Path -LiteralPath $report) {
+            Copy-Item -LiteralPath $report -Destination 'target/cargo-timings/core-test-timing.html' -Force
+            Remove-Item -LiteralPath $report -Force
+          }
 
       - name: Build Windows release
         id: release_build
@@ -113,11 +149,29 @@ jobs:
           retention-days: 30
 
       - name: Upload Cargo timings
-        if: ${{ !cancelled() && steps.release_build.outcome != 'skipped' }}
+        if: ${{ !cancelled() && (steps.core_tests.outcome == 'success' || steps.core_tests.outcome == 'failure' || steps.release_build.outcome == 'success' || steps.release_build.outcome == 'failure') }}
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: Postline-Windows-Cargo-Timings-${{ github.run_number }}
-          path: target/cargo-timings/cargo-timing.html
+          path: |
+            target/cargo-timings/cargo-timing.html
+            target/cargo-timings/core-test-timing.html
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Summarize Windows build
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        env:
+          POSTLINE_CACHE_HIT: ${{ steps.rust_cache.outputs.cache-hit }}
+          POSTLINE_TEST_OUTCOME: ${{ steps.core_tests.outcome }}
+          POSTLINE_BUILD_OUTCOME: ${{ steps.release_build.outcome }}
+        run: |
+          @"
+          ## Windows x64 / MSVC
+          - Exact dependency cache hit: $env:POSTLINE_CACHE_HIT
+          - Core Release tests: $env:POSTLINE_TEST_OUTCOME
+          - Client Release build: $env:POSTLINE_BUILD_OUTCOME
+          - Cargo timing reports are in the separate timing artifact, if produced.
+          "@ >> $env:GITHUB_STEP_SUMMARY
