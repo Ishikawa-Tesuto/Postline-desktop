@@ -5,6 +5,8 @@ mod onboarding;
 mod official_invite;
 mod role_editor;
 mod rules;
+mod lifecycle;
+pub(super) use lifecycle::ServerRemoval;
 
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
@@ -63,12 +65,17 @@ pub(super) struct ServerSettings {
 impl ServerSettings {
     /// Prevents the settings modal from closing when the rules draft has
     /// unsaved edits. Expose the operation, not private fields, to modals.rs.
-    pub(super) fn block_close_for_unsaved_rules(&mut self, cx: &gpui::App) -> bool {
-        if !self.rules_tab || !self.has_unsaved_rules(cx) {
-            return false;
-        }
-        self.error = Some(tr("rules.unsaved").to_owned());
+    pub(super) fn block_close_for_unsaved_changes(&mut self, cx: &Context<Workspace>) -> bool {
+        if !self.has_unsaved_overview(cx) && !self.has_unsaved_role(cx)
+            && !self.has_unsaved_onboarding() && !self.has_unsaved_official_invite(cx)
+            && !self.has_unsaved_rules(cx) { return false; }
+        self.error = Some(tr("settings.unsaved_changes").to_owned());
         true
+    }
+
+    fn has_unsaved_overview(&self, cx: &Context<Workspace>) -> bool {
+        self.name.read(cx).value().trim() != self.original.name
+            || self.icon != self.original.icon || self.banner != self.original.banner_url
     }
 
     pub(super) fn set_uploaded_artwork(
@@ -473,6 +480,9 @@ impl Workspace {
                         view.select_server(server, window, cx);
                         if view.can_manage_channels() { view.create_category_from_menu(window, cx); }
                     })))
+                .when(server.id != "postline", |menu| menu.separator()
+                    .item(item(tr(if own { "servers.delete_server" } else { "servers.leave_server" }),
+                        |view, server, window, cx| view.confirm_server_removal(server, window, cx)).danger(true)))
                 .separator()
                 .item(PopupMenuItem::new(tr("servers.copy_server_id")).icon(action_icon(COPY))
                     .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(target.id.clone()))))
@@ -698,7 +708,6 @@ impl Workspace {
                 .then(|| settings.banner.clone()),
         };
         if patch.name.is_none() && patch.icon.is_none() && patch.banner_url.is_none() {
-            self.close_modal(window, cx);
             return;
         }
         settings.pending = true;
@@ -732,9 +741,12 @@ impl Workspace {
                 settings.pending = false;
                 match result {
                     Ok(server) => {
+                        settings.original = server.clone();
+                        settings.name.update(cx, |input, cx| input.set_value(server.name.clone(), window, cx));
+                        settings.icon = server.icon.clone();
+                        settings.banner = server.banner_url.clone();
                         view.server_config_generation += 1;
                         view.apply_server_info(server, cx);
-                        view.close_modal(window, cx);
                     }
                     Err(error) => {
                         settings.error =
@@ -865,33 +877,6 @@ impl Workspace {
                                 )),
                         ),
                 ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .justify_end()
-                    .gap_2()
-                    .pt_1()
-                    .child(
-                        super::controls::labelled_action(
-                            "cancel-server-settings",
-                            tr("common.cancel"),
-                        )
-                        .disabled(pending)
-                        .on_click(cx.listener(|view, _, window, cx| view.close_modal(window, cx))),
-                    )
-                    .child(
-                        super::controls::labelled_action(
-                            "save-server-settings",
-                            if pending { tr("common.saving") } else { tr("common.save") },
-                        )
-                        .primary()
-                        .disabled(pending)
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.submit_server_settings(window, cx)
-                        })),
-                    ),
             );
         let tabs = div()
             .flex()
@@ -942,6 +927,10 @@ impl Workspace {
                                 else if settings.rules_tab { 3 } else { 0 };
                             if old_tab == tab {
                                 return;
+                            }
+                            if settings.has_unsaved_overview(cx) {
+                                settings.error = Some(tr("settings.unsaved_changes").into());
+                                cx.notify(); return;
                             }
                             if settings.has_unsaved_role(cx) {
                                 settings.error = Some(tr("common.save_or_reset_the_role_changes").into());
@@ -1003,7 +992,51 @@ impl Workspace {
             } else {
                 overview.into_any_element()
             });
-        super::modals::entity_settings(Some(tabs), body, super::modals::modal_inner_width(window, 1010.), window, cx)
+        let footer = self.server_settings_actions(settings, cx);
+        super::modals::entity_settings_with_footer(Some(tabs), body, footer, super::modals::modal_inner_width(window, 1010.), window, cx)
+    }
+
+    fn reset_server_settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ModalContent::ServerSettings(settings)) = self.modal.as_mut().map(|m| &mut m.content) else { return; };
+        if settings.pending || settings.official_busy || settings.rules_editor.busy { return; }
+        if settings.roles_tab { self.reset_role(window, cx); return; }
+        if settings.rules_tab { self.discard_rules_changes(window, cx); return; }
+        if settings.onboarding_tab {
+            settings.onboarding_edit = settings.onboarding_original.clone();
+            let slug = settings.official_invite.as_ref().map(|i| i.slug.clone()).unwrap_or_default();
+            settings.official_channel_id = settings.official_invite.as_ref().and_then(|i| i.channel_id.clone());
+            settings.official_slug.update(cx, |input, cx| input.set_value(slug, window, cx));
+            settings.official_error = None;
+            settings.official_confirm_delete = false;
+        } else {
+            settings.name.update(cx, |input, cx| input.set_value(settings.original.name.clone(), window, cx));
+            settings.icon = settings.original.icon.clone();
+            settings.banner = settings.original.banner_url.clone();
+            settings.preview_icon = self.server_icons.get(&settings.original.id).cloned();
+            settings.preview_banner = self.server_banner.clone();
+        }
+        settings.error = None;
+        cx.notify();
+    }
+
+    fn server_settings_actions(&self, settings: &ServerSettings, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let invite_dirty = settings.onboarding_tab && settings.has_unsaved_official_invite(cx);
+        let dirty = if settings.roles_tab { settings.has_unsaved_role(cx) }
+            else if settings.rules_tab { settings.has_unsaved_rules(cx) }
+            else if settings.onboarding_tab { settings.has_unsaved_onboarding() }
+            else { settings.has_unsaved_overview(cx) };
+        let busy = settings.pending || settings.official_busy || settings.rules_editor.busy;
+        if !dirty && !invite_dirty && !busy { return None; }
+        Some(super::modals::settings_action_dock(cx)
+            .child(Button::new("settings-reset").ghost().label(tr("common.reset")).disabled(busy)
+                .on_click(cx.listener(|view, _, window, cx| view.reset_server_settings_page(window, cx))))
+            .when(dirty || (busy && !invite_dirty), |dock| dock.child(
+                Button::new("settings-save").primary().label(if settings.rules_tab { tr("rules.save_draft") } else { tr("common.save") })
+                    .disabled(busy).on_click(cx.listener(|view, _, window, cx| view.submit_server_settings(window, cx)))))
+            .when(invite_dirty, |dock| dock.child(Button::new("settings-save-invite").primary().label(tr("settings.save_invitation"))
+                .disabled(busy || settings.official_slug.read(cx).value().trim().is_empty())
+                .on_click(cx.listener(|view, _, window, cx| view.save_official_invite(window, cx)))))
+            .into_any_element())
     }
 
     fn server_art_preview(

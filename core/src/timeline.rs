@@ -24,6 +24,12 @@ pub struct Message {
     pub reply_to_id: Option<String>,
 }
 
+impl Message {
+    pub fn is_system_membership(&self) -> bool {
+        matches!(self.kind.as_str(), "system_join" | "system_leave")
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemovedMessage {

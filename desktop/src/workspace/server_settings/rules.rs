@@ -445,7 +445,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn discard_rules_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn discard_rules_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ModalContent::ServerSettings(settings)) =
             self.modal.as_mut().map(|m| &mut m.content) else { return; };
         if !settings.rules_tab || settings.rules_editor.busy { return; }
@@ -504,15 +504,9 @@ impl Workspace {
                             cx.notify();
                         }
                     })))
-                .child(super::super::controls::labelled_action("rules-discard", tr("rules.discard"))
-                    .disabled(editor.busy || !doc_changed)
-                    .on_click(cx.listener(|view, _, window, cx| view.discard_rules_changes(window, cx))))
                 .child(super::super::controls::labelled_action("rules-reload", tr("onboarding.reload"))
                     .disabled(editor.busy || doc_changed)
                     .on_click(cx.listener(|view, _, window, cx| view.load_rules_editor(window, cx))))
-                .child(super::super::controls::labelled_action("rules-save", tr("rules.save_draft"))
-                    .disabled(editor.busy || !doc_changed)
-                    .on_click(cx.listener(|view, _, window, cx| view.save_rules_editor(window, cx))))
                 .child(super::super::controls::labelled_action("rules-publish", tr("rules.publish"))
                     .primary()
                     .disabled(editor.busy || doc_changed || !has_draft)

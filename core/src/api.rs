@@ -1387,6 +1387,23 @@ impl Api {
         Ok(data.items)
     }
 
+    /// Leave as the authenticated member. The backend decides whether leaving is allowed.
+    pub async fn leave_server(&self, session: &Session, id: &str) -> Result<()> {
+        let _: serde_json::Value = response(
+            self.client.delete(append(&self.base, &["servers", id, "membership"]))
+                .bearer_auth(self.access_token(session).await?),
+        ).await?;
+        Ok(())
+    }
+
+    pub async fn delete_server(&self, session: &Session, id: &str) -> Result<()> {
+        let _: serde_json::Value = response(
+            self.client.delete(append(&self.base, &["servers", id]))
+                .bearer_auth(self.access_token(session).await?),
+        ).await?;
+        Ok(())
+    }
+
     pub async fn server_info(&self, session: &Session, id: &str) -> Result<Server> {
         let reply: Item<Server> = response(self.get(session, &["servers", id]).await?).await?;
         Ok(reply.item)
@@ -1878,6 +1895,14 @@ impl Api {
                 .await?,
         )
         .await?;
+        Ok(reply.items)
+    }
+
+    /// Submit the access draft atomically. The server verifies each previous value.
+    pub async fn save_channel_access(&self, session: &Session, channel_id: &str, draft: serde_json::Value) -> Result<Vec<ChannelOverwrite>> {
+        let result = self.write_layout(session, reqwest::Method::PUT,
+            &["channels", channel_id, "access"], draft).await?;
+        let reply: Items<ChannelOverwrite> = serde_json::from_value(result)?;
         Ok(reply.items)
     }
 

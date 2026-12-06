@@ -1,4 +1,5 @@
 use super::{
+    attachments::{hover_timestamp, CardPresentation},
     controls,
     media_player_backend::{Command, Phase, Status, Worker},
     media_player_format::{Format, Kind},
@@ -467,7 +468,7 @@ fn inline_video_surface(aspect: f32, cx: &App) -> Div {
 // is larger than half the toolbar height.
 type VideoViewport = Rc<Cell<Option<Bounds<Pixels>>>>;
 
-fn overlay_inset(radius: Pixels) -> Pixels {
+pub(super) fn overlay_inset(radius: Pixels) -> Pixels {
     px((f32::from(radius).max(0.) * (1. - std::f32::consts::FRAC_1_SQRT_2)).ceil())
 }
 
@@ -556,6 +557,30 @@ fn title_row(name: String, kind: Kind) -> Div {
         )
 }
 
+const INLINE_CARD_HOVER_GROUP: &str = "inline-media-card";
+
+fn card_aspect(
+    media: &postline_core::Media, location: Location, workspace: &Workspace, cx: &App,
+) -> Option<f32> {
+    let source = media.source();
+    workspace.media_player.as_ref()
+        .filter(|open| open.location == location && open.source == source)
+        .map_or_else(
+            || VideoGeometry::new(metadata_aspect(media), workspace.attachments.video_previews.aspect(source)).aspect,
+            |open| open.view.read(cx).inline_aspect(),
+        )
+}
+
+pub(super) fn inline_card_width(
+    media: &postline_core::Media, location: Location, format: Format, workspace: &Workspace, cx: &App,
+) -> Pixels {
+    if format.kind == Kind::Video {
+        card_aspect(media, location, workspace, cx).map(inline_video_width).unwrap_or(px(CARD_WIDTH))
+    } else {
+        px(CARD_WIDTH)
+    }
+}
+
 pub(super) fn card(
     location: Location,
     media: &postline_core::Media,
@@ -563,25 +588,28 @@ pub(super) fn card(
     view: WeakEntity<Workspace>,
     workspace: &Workspace,
     previews: super::media_scheduler::Row,
+    presentation: CardPresentation,
     cx: &App,
 ) -> impl IntoElement {
+    let pending = presentation.pending;
+    let sending = presentation.sending;
+    let indicator = presentation.indicator.clone();
     let source = media.source().to_owned();
+    let local = super::drafts::is_local_media(&source);
     let name = media.name().to_owned();
     let active = workspace
         .media_player
         .as_ref()
-        .filter(|open| open.location == location && open.source == source);
+        .filter(|open| !pending && open.location == location && open.source == source);
     let video = format.kind == Kind::Video;
     let poster = workspace.attachments.video_previews.poster(&source);
-    let inline_aspect = active.map_or_else(
-        || {
-            VideoGeometry::new(
-                metadata_aspect(media),
-                workspace.attachments.video_previews.aspect(&source),
-            ).aspect
-        },
-        |open| open.view.read(cx).inline_aspect(),
-    );
+    let inline_aspect = video.then(|| card_aspect(media, location, workspace, cx)).flatten();
+    let width = presentation.fit_width(inline_aspect.map(inline_video_width).unwrap_or(px(CARD_WIDTH)));
+    let timestamp_clearance = if active.is_some_and(|open| !open.expanded) {
+        inline_aspect.map_or(px(0.), |aspect| (width / aspect - px(24.)).clamp(px(0.), px(42.)))
+    } else {
+        px(0.)
+    };
     let return_tracker = active.filter(|open| open.expanded && video).map(|open| {
         workspace.media_anchors.tracker(
             Key {
@@ -603,7 +631,7 @@ pub(super) fn card(
         move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
             cx.stop_propagation();
             let _ = view.update(cx, |view, cx| {
-                if view.account_revision == revision && view.channel_revision == channel_revision {
+                if !pending && view.account_revision == revision && view.channel_revision == channel_revision {
                     view.open_media_player(location, media.clone(), format, window, cx);
                 }
             });
@@ -614,28 +642,27 @@ pub(super) fn card(
     } else {
         tr("media_player.open_audio")
     };
-    let save = save_button(view.clone(), source.clone(), name.clone());
+    let save = save_button(view.clone(), source.clone(), name.clone()).disabled(pending);
     div()
         .id(gpui::SharedString::from(format!(
             "media-card-{}-{}",
             location.message, location.index
         )))
-        .w(if video {
-            inline_aspect.map(inline_video_width).unwrap_or(px(CARD_WIDTH))
-        } else {
-            px(CARD_WIDTH)
-        })
+        .relative()
+        .group(INLINE_CARD_HOVER_GROUP)
+        .w(width)
         .max_w_full()
         .min_w(px(0.))
+        .overflow_hidden()
         .map(|card| {
             let surface = if let Some(open) = active.filter(|open| !open.expanded) {
                 open.view.clone().into_any_element()
             } else {
                 let play = controls::icon_action("media-play", label, icons::PLAY)
                     .on_click(open.clone())
-                    .disabled(active.is_some());
+                    .disabled(pending || active.is_some());
                 if video {
-                    let request = (active.is_none() && poster.is_none()
+                    let request = (!local && active.is_none() && poster.is_none()
                         && workspace.attachments.video_previews.needs_preview(&source))
                     .then(|| previews.poster(source, format));
                     let Some(aspect) = inline_aspect else {
@@ -646,10 +673,11 @@ pub(super) fn card(
                             card_frame(cx)
                                 .relative()
                                 .child(title_row(name, format.kind).child(play).child(save))
-                                .children(request),
+                                .children(request)
+                                .when(sending, |card| card.child(super::attachments::sending_overlay(Theme::global(cx).radius, indicator))),
                         );
                     };
-                    inline_video_surface(aspect, cx)
+                    inline_video_surface(aspect, cx).w_full()
                         .group(VIDEO_HOVER_GROUP)
                         .when(active.is_none(), |surface| {
                             surface
@@ -659,7 +687,7 @@ pub(super) fn card(
                                         crate::appearance::themes::media_radius(cx),
                                     ))
                                 })
-                                .child(
+                                .when(!pending, |surface| surface.child(
                                     div()
                                         .id("video-poster-play")
                                         .absolute()
@@ -670,19 +698,24 @@ pub(super) fn card(
                                         .items_center()
                                         .justify_center()
                                         .child(play.primary().size(px(40.))),
-                                )
-                                .child(video_overlay(video_download(save, cx), false))
+                                ).child(video_overlay(video_download(save, cx), false)))
+                                .when(sending, |surface| surface.child(super::attachments::sending_overlay(
+                                    crate::appearance::themes::media_radius(cx), indicator.clone())))
                         })
                         .children(return_tracker)
                         .children(request)
                         .into_any_element()
                 } else {
-                    card_frame(cx)
+                    card_frame(cx).relative()
                         .child(title_row(name, format.kind).child(play).child(save))
+                        .when(sending, |card| card.child(super::attachments::sending_overlay(Theme::global(cx).radius, indicator)))
                         .into_any_element()
                 }
             };
             card.child(surface)
+                .children(presentation.timestamp.map(|time| {
+                    hover_timestamp(time, INLINE_CARD_HOVER_GROUP, timestamp_clearance, cx)
+                }))
         })
 }
 

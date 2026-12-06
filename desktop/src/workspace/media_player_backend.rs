@@ -222,6 +222,18 @@ pub(super) fn preview(
     })
 }
 
+/// Decode a local attachment without making a network request or opening an audio output.
+pub(super) fn local_video_preview(bytes: Arc<Vec<u8>>, format: Format) -> Option<VideoPreview> {
+    if format.kind != Kind::Video || !format.matches_header(&bytes) { return None; }
+    let mpv = Mpv::shared().ok()?;
+    let (_commands, receiver) = mpsc::channel();
+    let output = Mutex::new(Latest::default());
+    let input = MediaInput::LocalPreview(bytes, Instant::now() + Duration::from_secs(2));
+    play(mpv, format, input, receiver, &output, None, true, false).ok()?;
+    let latest = output.into_inner().ok()?;
+    Some(VideoPreview { poster: latest.frame?, aspect: latest.status.video_aspect? })
+}
+
 async fn preview_chunk<T>(
     cancel: &mut watch::Receiver<bool>,
     deadline: Instant,
@@ -237,13 +249,14 @@ async fn preview_chunk<T>(
 #[derive(Clone)]
 enum MediaInput {
     Memory(Arc<Vec<u8>>),
+    LocalPreview(Arc<Vec<u8>>, Instant),
     Preview(Arc<PreviewInput>),
 }
 
 impl MediaInput {
     fn len(&self) -> usize {
         match self {
-            Self::Memory(bytes) => bytes.len(),
+            Self::Memory(bytes) | Self::LocalPreview(bytes, _) => bytes.len(),
             Self::Preview(input) => input.length,
         }
     }
@@ -251,6 +264,7 @@ impl MediaInput {
     fn preview_deadline(&self) -> Option<Instant> {
         match self {
             Self::Preview(input) => Some(input.deadline),
+            Self::LocalPreview(_, deadline) => Some(*deadline),
             Self::Memory(_) => None,
         }
     }
@@ -314,8 +328,8 @@ fn play(
     let mut frame_pending = false;
     let mut status_due = Instant::now();
     loop {
-        if matches!(&*player.input, MediaInput::Preview(input)
-            if Instant::now() >= input.deadline || is_cancelled(&input.cancel))
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            || matches!(&*player.input, MediaInput::Preview(input) if is_cancelled(&input.cancel))
         {
             return Ok(());
         }
@@ -759,7 +773,7 @@ unsafe extern "C" fn read_stream(data: *mut c_void, buffer: *mut c_char, size: u
         return 0;
     }
     let remaining = match &stream.input {
-        MediaInput::Memory(bytes) => &bytes[stream.offset..],
+        MediaInput::Memory(bytes) | MediaInput::LocalPreview(bytes, _) => &bytes[stream.offset..],
         MediaInput::Preview(input) => {
             let start = stream.offset / PREVIEW_CHUNK * PREVIEW_CHUNK;
             let chunk = if start == 0 {

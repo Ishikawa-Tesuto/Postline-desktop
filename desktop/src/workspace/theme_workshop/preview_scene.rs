@@ -96,16 +96,27 @@ impl Scene<'_> {
                             .child(self.avatar(name, 22., true)).child(self.label(name, 11.)))))))
             .child(self.account(false))
     }
-    fn message(&self, name: &'static str, key: &'static str) -> Div {
-        div().flex().items_start().min_w(px(0.)).gap(self.u(6.))
-            .child(self.avatar(name, 26., false))
-            .child(div().flex_1().min_w(px(0.)).flex().flex_col().items_start().gap(self.u(1.))
-                .child(self.label(name, 12.).w_full().font_weight(FontWeight::SEMIBOLD))
-                .child(self.label(tr(key), f32::from(self.doc.geometry.font_size))
-                    .when(!self.doc.geometry.message_style.is_inline(), |bubble| {
-                        bubble.bg(self.color("panel")).rounded(self.shape(20.))
-                            .px(self.u(6.)).py(self.u(3.))
-                    })))
+    fn message(&self, name: &'static str, key: &'static str, outgoing: bool) -> Div {
+        if self.doc.geometry.message_style.is_inline() {
+            return div().flex().items_start().min_w(px(0.)).gap(self.u(6.))
+                .child(self.avatar(name, 26., false))
+                .child(div().flex_1().min_w(px(0.)).flex().flex_col().items_start().gap(self.u(1.))
+                    .child(self.label(name, 12.).w_full().font_weight(FontWeight::SEMIBOLD))
+                    .child(self.label(tr(key), f32::from(self.doc.geometry.font_size))));
+        }
+
+        div().flex().items_end().min_w(px(0.)).gap(self.u(6.))
+            .when(outgoing, |row| row.justify_end())
+            .when(!outgoing, |row| row.child(self.avatar(name, 26., false)))
+            .child(div().min_w(px(0.)).max_w_full().flex().flex_col()
+                .bg(self.color(if outgoing { "highlight" } else { "panel" }))
+                .rounded(self.shape(24.)).px(self.u(7.)).py(self.u(4.))
+                .when(!outgoing, |bubble| bubble.child(
+                    self.label(name, 11.).font_weight(FontWeight::SEMIBOLD)))
+                .child(div().text_size(self.u(f32::from(self.doc.geometry.font_size)))
+                    .child(gpui::StyledText::new(tr(key)).with_trailing_label(
+                        "12:04", self.color("muted"),
+                    ))))
     }
     fn composer(&self) -> Div {
         let controls = &self.doc.components.controls;
@@ -124,8 +135,8 @@ impl Scene<'_> {
             .child(div().flex().items_center().h(self.u(27.)).flex_shrink_0()
                 .border_b_1().border_color(self.color("border"))
                 .child(self.label(tr(if voice { "themes.ux.channel_voice" } else { "themes.ux.channel_general" }), 14.).font_weight(FontWeight::SEMIBOLD)))
-            .child(self.message("Alex", "themes.ux.sample_message_one"))
-            .child(self.message("Postline", "themes.ux.sample_message_two"))
+            .child(self.message("Alex", "themes.ux.sample_message_one", false))
+            .child(self.message("Postline", "themes.ux.sample_message_two", true))
             .when(self.scale >= 0.7 && !voice, |chat| chat.child(
                 div().flex().items_center().gap(self.u(5.)).min_w(px(0.))
                     .rounded(self.radius(self.doc.geometry.effective_media_radius(), 44.))

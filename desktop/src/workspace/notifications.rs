@@ -183,7 +183,7 @@ impl Workspace {
         let Some(session) = &self.session else {
             return;
         };
-        if event.message.author_id == session.user.id
+        if event.message.is_system_membership() || event.message.author_id == session.user.id
             || !self.notifications.seen.insert(event.message.id)
         {
             return;

@@ -44,7 +44,7 @@ impl Selection {
     }
 
     fn range(&self, message: &Message) -> Option<Range<usize>> {
-        if self.anchor == self.head {
+        if message.is_system_membership() || self.anchor == self.head {
             return None;
         }
         let start = self.anchor.min(self.head);
@@ -153,6 +153,7 @@ pub(super) fn message_text(
     view: &Entity<Workspace>,
     message: &Message,
     history_view: HistoryView,
+    trailing_label: Option<&str>,
     cx: &App,
 ) -> (impl IntoElement, TextLayout) {
     let colors = Theme::global(cx).colors;
@@ -170,6 +171,11 @@ pub(super) fn message_text(
             },
         )
     }));
+    let text = if let Some(label) = trailing_label {
+        text.with_trailing_label(label.to_owned(), colors.muted_foreground)
+    } else {
+        text
+    };
     let layout = text.layout().clone();
     let hit_layout = layout.clone();
     let id = message.id;

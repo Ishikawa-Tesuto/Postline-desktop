@@ -350,7 +350,7 @@ impl State {
         };
         let message = &notification.message;
         let user_id = &self.session.as_ref()?.user.id;
-        if message.author_id == user_id.as_str() || !self.notification_seen.insert(message.id) {
+        if message.is_system_membership() || message.author_id == user_id.as_str() || !self.notification_seen.insert(message.id) {
             return None;
         }
         self.notification_order.push_back(message.id);
@@ -670,6 +670,10 @@ impl BackgroundGateway {
 
     /// Called when the server revokes a channel subscription. Do not replay a
     /// cached forbidden or deleted channel when it is selected again.
+    pub(crate) fn forget_server(&self, server_id: &str) {
+        self.current_state().lock().unwrap().forget_server_channels(server_id);
+    }
+
     pub(crate) fn forget_channel(&self, channel_id: &str) {
         self.current_state().lock().unwrap().forget_channel(channel_id);
     }
@@ -685,6 +689,13 @@ impl BackgroundGateway {
             .collect();
         state.outgoing_ui = Some(tx);
         (rx, completed)
+    }
+
+    pub(crate) fn outgoing_in_flight(&self, session: &Session, nonce: &str) -> bool {
+        let current = self.current_state();
+        let state = current.lock().unwrap();
+        state.session.as_ref().is_some_and(|active| active.user.id == session.user.id
+            && active.details.id == session.details.id) && state.outgoing_tasks.contains_key(nonce)
     }
 
     /// Outgoing network work is launched and owned by the account service.

@@ -293,6 +293,7 @@ pub struct Workspace {
     draft: Entity<InputState>,
     drafts: HashMap<String, drafts::DraftEntry>,
     outbox: HashMap<String, Vec<drafts::Outgoing>>,
+    recent_sends: VecDeque<(String, Instant)>,
     notifications: notifications::Notifications,
     hide_muted_channels: std::collections::HashSet<(String, String)>,
     inbox: inbox::Inbox,
@@ -401,6 +402,7 @@ pub struct Workspace {
     pending_dm_restore: Option<String>,
     title_history: title_navigation::TitleHistory,
     server_revision: u64,
+    server_list_revision: u64,
     channel_revision: u64,
     presence_activity: Option<watch::Sender<bool>>,
     last_ui_activity: Instant,
@@ -580,6 +582,7 @@ impl Workspace {
             draft,
             drafts: HashMap::new(),
             outbox: HashMap::new(),
+            recent_sends: VecDeque::new(),
             notifications: notifications::Notifications::default(),
             inbox: inbox::Inbox::default(),
             chat_picker: None,
@@ -685,6 +688,7 @@ impl Workspace {
             pending_dm_restore: None,
             title_history: Default::default(),
             server_revision: 0,
+            server_list_revision: 0,
             channel_revision: 0,
             presence_activity: None,
             last_ui_activity: Instant::now(),
@@ -1000,7 +1004,12 @@ impl Workspace {
         &mut self, server_id: &str, scope: &str,
         window: &mut Window, cx: &mut Context<Self>,
     ) {
-        if matches!(scope, "removed" | "servers") {
+        if scope == "removed" {
+            self.apply_server_removal(server_id, window, cx);
+            self.refresh_server_list(window, cx);
+            return;
+        }
+        if scope == "servers" {
             self.server_cache.invalidate(server_id);
             self.refresh_server_list(window, cx);
             return;
@@ -1048,13 +1057,21 @@ impl Workspace {
     fn refresh_server_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else { return; };
         let account = self.account_revision;
+        self.server_list_revision = self.server_list_revision.wrapping_add(1);
+        let revision = self.server_list_revision;
         let api = self.api.clone();
         let request = self.runtime.spawn(async move { api.servers(&session).await });
         cx.spawn_in(window, async move |view, cx| {
             let result = request.await;
             let _ = view.update_in(cx, |view, window, cx| {
-                if view.account_revision != account { return; }
+                if view.account_revision != account || view.server_list_revision != revision { return; }
                 let Ok(Ok(servers)) = result else { return; };
+                // A missed Gateway event must not leave a removed server's
+                // channel or voice transport active on this device.
+                let removed: Vec<_> = view.servers.iter().filter(|old|
+                    !servers.iter().any(|server| server.id == old.id))
+                    .map(|server| server.id.clone()).collect();
+                for id in removed { view.apply_server_removal(&id, window, cx); }
                 let previous = std::mem::replace(&mut view.servers, servers);
                 view.server_cache.retain_servers(&view.servers);
                 for server in &view.servers {
@@ -2013,7 +2030,7 @@ impl Workspace {
                 }
                 if let Delta::Create(message) = &delta {
                     let own = self.session.as_ref().is_some_and(|session| message.author_id == session.user.id);
-                    if !own && !self.history.at_bottom {
+                    if !own && !message.is_system_membership() && !self.history.at_bottom {
                         self.new_messages_away = self.new_messages_away.saturating_add(1);
                     }
                 }
@@ -2072,6 +2089,8 @@ impl Workspace {
                 self.outbox.remove(channel_id);
             }
         }
+        self.attachments.upload_indicators.retain(|(key, _), _| key != nonce);
+        self.clear_attachment_preview("");
         self.schedule_draft_save(cx);
         cx.notify();
     }
@@ -2090,6 +2109,20 @@ impl Workspace {
         let Some(nonce) = message.client_nonce.as_deref() else {
             return;
         };
+        // The acknowledged message may arrive via Gateway before the HTTP result.
+        // Transfer the poster geometry from the local source before removing its row.
+        let local = self.outbox.get(&message.channel_id)
+            .and_then(|items| items.iter().find(|item| item.nonce == nonce))
+            .map(|item| item.media.clone()).unwrap_or_default();
+        if local.len() == message.media.len() {
+            for (before, after) in local.iter().zip(&message.media) {
+                if drafts::is_local_media(before.source()) && before.name() == after.name() {
+                    if let (Some(poster), Some(aspect)) = (self.attachments.video_previews.poster(before.source()), self.attachments.video_previews.aspect(before.source())) {
+                        self.store_video_preview(after.source().to_owned(), Some(media_player_backend::VideoPreview { poster, aspect }), cx);
+                    }
+                }
+            }
+        }
         if let Some(items) = self.outbox.get_mut(&message.channel_id) {
             let previous = items.len();
             items.retain(|item| item.nonce != nonce);
@@ -2097,6 +2130,8 @@ impl Workspace {
                 if items.is_empty() {
                     self.outbox.remove(&message.channel_id);
                 }
+                self.attachments.upload_indicators.retain(|(key, _), _| key != nonce);
+                self.clear_attachment_preview("");
                 self.schedule_draft_save(cx);
             }
         }
@@ -2139,11 +2174,22 @@ impl Workspace {
         let nonce = event.nonce().to_owned();
         match event {
             OutgoingResult::Sent { channel_id, message, .. } => {
+                let still_pending = self.outbox.get(&channel_id)
+                    .is_some_and(|items| items.iter().any(|entry| entry.nonce == nonce));
                 self.reconcile_outbox_message(&message, cx);
-                if self.channel.as_ref().is_some_and(|ch| ch.id == channel_id)
-                    && !self.history.browsing_history()
-                {
-                    self.receive(GatewayEvent::Delta(Delta::Create(message)), cx);
+                // A late HTTP reply must not resurrect a message that Gateway
+                // already acknowledged and subsequently deleted or edited.
+                if still_pending {
+                    if self.voice_chat.channel_id.as_deref() == Some(channel_id.as_str())
+                        && !self.voice_chat.history.browsing_history()
+                    {
+                        self.voice_chat.history.apply_delta(Delta::Create(message.clone()));
+                    }
+                    if self.channel.as_ref().is_some_and(|ch| ch.id == channel_id)
+                        && !self.history.browsing_history()
+                    {
+                        self.receive(GatewayEvent::Delta(Delta::Create(message)), cx);
+                    }
                 }
             }
             OutgoingResult::Failed { channel_id, error, .. } => {
@@ -2156,6 +2202,8 @@ impl Workspace {
                 }
             }
         }
+        self.attachments.upload_indicators.retain(|(key, _), _| key != &nonce);
+        people::trim_images(&self.image_cache, cx);
         self.background.acknowledge_outgoing(&nonce);
     }
 
@@ -2166,8 +2214,26 @@ impl Workspace {
         outgoing: drafts::Outgoing,
         cx: &mut Context<Self>,
     ) {
+        let now = Instant::now();
+        self.recent_sends.retain(|(nonce, started)| {
+            nonce != &outgoing.nonce && now.duration_since(*started) < Duration::from_secs(1)
+        });
+        if self.recent_sends.len() == 32 {
+            self.recent_sends.pop_front();
+        }
+        self.recent_sends.push_back((outgoing.nonce.clone(), now));
+        // Each rotating indicator is an independent GPUI entity, not a
+        // repeating animation on the whole Workspace.
+        for index in 0..outgoing.media.len() {
+            self.attachments.upload_indicators.entry((outgoing.nonce.clone(), index))
+                .or_insert_with(|| cx.new(|_| attachments::UploadIndicator::new()));
+        }
         let api = self.api.clone();
         let writer = self.draft_writer.clone();
+        let runtime = self.runtime.clone();
+        let downloads = self.attachments.downloads.clone();
+        let image_cache = self.image_cache.clone();
+        let previews = outgoing.media.iter().map(|media| self.outgoing_attachment_previews(media)).collect::<Vec<_>>();
         let snapshot = writer.snapshot(
             &session.user.id,
             self.drafts.clone(),
@@ -2185,6 +2251,37 @@ impl Workspace {
             let result: anyhow::Result<postline_core::Message> = async {
                 let snapshot = snapshot?;
                 tokio::task::spawn_blocking(move || writer.commit(snapshot)).await??;
+                // Resolve only local sources here. Old drafts with already-uploaded
+                // media remain compatible; the server never receives a local ID.
+                let mut media = Vec::with_capacity(outgoing.media.len());
+                for (staged, (preview, blurred)) in outgoing.media.iter().zip(previews) {
+                    if !drafts::is_local_media(staged.source()) {
+                        media.push(staged.clone());
+                        continue;
+                    }
+                    let owner = request_session.user.id.clone();
+                    let file = staged.clone();
+                    let bytes = runtime.spawn_blocking(move || drafts::read_local_media(&owner, &file)).await??;
+                    let bytes = std::sync::Arc::new(bytes);
+                    let mut uploaded = api.upload_attachment(&request_session, &request_channel,
+                        staged.name().to_owned(), &staged.mime, bytes.as_ref().clone()).await?;
+                    uploaded.spoiler = staged.spoiler;
+                    if uploaded.width.is_none() || uploaded.height.is_none() {
+                        uploaded.width = staged.width;
+                        uploaded.height = staged.height;
+                    }
+                    downloads.seed(uploaded.source(), bytes);
+                    if let Ok(mut cache) = image_cache.lock() {
+                        let dimensions = uploaded.width.zip(uploaded.height);
+                        if let Some(image) = preview {
+                            cache.seed(uploaded.source(), crate::server_icons::decode_attachment, image, dimensions);
+                        }
+                        if let Some(image) = blurred {
+                            cache.seed(uploaded.source(), crate::server_icons::decode_spoiler, image, dimensions);
+                        }
+                    }
+                    media.push(uploaded);
+                }
                 api.send(
                     &request_session,
                     &request_channel,
@@ -2192,7 +2289,7 @@ impl Workspace {
                     &outgoing.embeds,
                     outgoing.reply_to,
                     &outgoing.nonce,
-                    &outgoing.media,
+                    &media,
                     outgoing.sticker_id.as_deref(),
                 ).await
             }.await;
@@ -2204,6 +2301,7 @@ impl Workspace {
             {
                 item.sending = false;
                 item.error = Some(tr("security.your_session_has_ended_sign_in_again").into());
+                self.attachments.upload_indicators.retain(|(key, _), _| key != &fallback_nonce);
                 self.schedule_draft_save(cx);
             }
         }

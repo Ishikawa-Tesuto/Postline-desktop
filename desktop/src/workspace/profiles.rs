@@ -82,6 +82,8 @@ struct ProfileFields {
     name: Entity<InputState>,
     bio: Entity<InputState>,
     ready: bool,
+    original_name: String,
+    original_bio: String,
 }
 
 impl ProfileFields {
@@ -107,6 +109,8 @@ impl ProfileFields {
             name,
             bio,
             ready: false,
+            original_name: String::new(),
+            original_bio: String::new(),
         }
     }
     fn set(&mut self, name: &str, bio: &str, window: &mut Window, cx: &mut Context<Workspace>) {
@@ -115,6 +119,8 @@ impl ProfileFields {
         self.bio
             .update(cx, |input, cx| input.set_value(bio.to_owned(), window, cx));
         self.ready = true;
+        self.original_name = name.to_owned();
+        self.original_bio = bio.to_owned();
     }
 }
 
@@ -286,7 +292,7 @@ impl Workspace {
                 editor.saved = save && result.is_ok();
                 match result {
                     Ok(EditResult::Global(data)) => {
-                        if !save {
+                        {
                             editor.fields[0].set(
                                 data.global_name.as_deref().unwrap_or(""),
                                 data.bio.as_deref().unwrap_or(""),
@@ -311,7 +317,7 @@ impl Workspace {
                             });
                             scope.member = Some(data.clone());
                         }
-                        if !save {
+                        {
                             editor.fields[1].set(
                                 data.nickname.as_deref().unwrap_or(""),
                                 data.bio.as_deref().unwrap_or(""),
@@ -406,40 +412,6 @@ impl Workspace {
                         .label(tr("profiles.about_me"))
                         .disabled(editor.saving),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            super::controls::labelled_action("save-profile", tr("common.save"))
-                                .primary()
-                                .disabled(editor.saving)
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    let selected = view
-                                        .profile_editor
-                                        .as_ref()
-                                        .is_some_and(|editor| editor.selected);
-                                    view.edit_profile(selected, true, window, cx);
-                                })),
-                        )
-                        .child(
-                            super::controls::labelled_action(
-                                "cancel-profile-edit",
-                                if editor.saved {
-                                    tr("profiles.done")
-                                } else {
-                                    tr("common.cancel")
-                                },
-                            )
-                            .ghost()
-                            .disabled(editor.saving)
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.profile_editor = None;
-                                cx.notify();
-                            })),
-                        ),
-                )
             })
             .when(editor.saved, |body| {
                 body.child(
@@ -455,6 +427,48 @@ impl Workspace {
                     .text_color(colors.danger)
                     .child(error.clone())
             }))
+    }
+
+    pub(super) fn profile_editor_dirty(&self, cx: &Context<Self>) -> bool {
+        self.profile_editor.as_ref().is_some_and(|editor| editor.fields.iter().any(|f| f.ready &&
+            (f.name.read(cx).value().trim() != f.original_name || f.bio.read(cx).value().trim() != f.original_bio)))
+    }
+
+    pub(super) fn block_close_for_profile_draft(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.profile_editor_dirty(cx) { return false; }
+        if let Some(editor) = &mut self.profile_editor {
+            editor.error = Some(tr("settings.unsaved_changes").into()); cx.notify();
+        }
+        true
+    }
+
+    pub(super) fn profile_editor_actions(&self, cx: &mut Context<Self>) -> Div {
+        let Some(editor) = &self.profile_editor else { return div(); };
+        let dirty = self.profile_editor_dirty(cx);
+        let busy = editor.loading || editor.saving;
+        super::modals::settings_action_dock(cx)
+            .child(super::controls::labelled_action("reset-profile", tr("common.reset")).ghost()
+                .disabled(busy || !dirty).on_click(cx.listener(|view, _, window, cx| {
+                    if let Some(editor) = view.profile_editor.as_mut().filter(|e| !e.saving && !e.loading) {
+                        for f in &mut editor.fields {
+                            if f.ready {
+                                let name = f.original_name.clone(); let bio = f.original_bio.clone();
+                                f.set(&name, &bio, window, cx);
+                            }
+                        }
+                        editor.saved = false; editor.error = None; cx.notify();
+                    }
+                })))
+            .child(super::controls::labelled_action("save-profile", tr("common.save")).primary()
+                .disabled(busy || !dirty || !editor.fields[usize::from(editor.selected)].ready)
+                .on_click(cx.listener(|view, _, window, cx| {
+                    let selected = view.profile_editor.as_ref().is_some_and(|e| e.selected);
+                    view.edit_profile(selected, true, window, cx);
+                })))
+            .child(super::controls::labelled_action("done-profile", tr("profiles.done")).ghost()
+                .disabled(busy || dirty).on_click(cx.listener(|view, _, _, cx| {
+                    view.profile_editor = None; cx.notify();
+                })))
     }
 
     pub(super) fn record_profile_artwork(

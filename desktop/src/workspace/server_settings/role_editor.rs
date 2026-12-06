@@ -312,7 +312,7 @@ impl Workspace {
         self.apply_role_change(RoleChange::Save(patch), window, cx);
     }
 
-    fn reset_role(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn reset_role(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(settings) = self.role_settings_mut() else {
             return;
         };
@@ -863,7 +863,6 @@ impl Workspace {
                 .into_any_element(),
             Tab::Members => self.role_members(settings, editor, cx).into_any_element(),
         };
-        let dirty = settings.has_unsaved_role(cx);
         div().w(px(width)).flex().items_start().gap_3()
             .when(!wide, |shell| shell.flex_col()).child(nav).child(
             div().w(px(content_width)).flex_shrink_0()
@@ -890,33 +889,7 @@ impl Workspace {
                     },
                 )
                 .child(body)
-                .when(dirty, |body| {
-                    body.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                Button::new("reset-role")
-                                    .ghost()
-                                    .label(tr("common.reset"))
-                                    .disabled(settings.pending)
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.reset_role(window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("save-role")
-                                    .primary()
-                                    .label(tr("common.save"))
-                                    .disabled(settings.pending)
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.save_role(window, cx)
-                                    })),
-                            ),
-                    )
-                }),
+
         )
     }
 

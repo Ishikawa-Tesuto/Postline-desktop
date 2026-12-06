@@ -1,4 +1,4 @@
-//! Per-channel attachment batches; completed uploads persist with the draft and send nonce.
+//! Local attachment preparation; network uploads belong to the outgoing account service.
 use super::{
     controls,
     media_player::{self, Location, CARD_WIDTH},
@@ -82,6 +82,7 @@ pub(super) struct State {
     pub busy: HashSet<String>,
     pub downloads: super::media_cache::Cache,
     pub video_previews: super::media_previews::Cache,
+    pub(super) upload_indicators: HashMap<(String, usize), gpui::Entity<UploadIndicator>>,
     generations: HashMap<String, u64>,
     next: u64,
     pending: HashMap<String, Vec<Pending>>,
@@ -151,7 +152,7 @@ impl Workspace {
                         &channel, crate::locale::tf!("attachments.failed", error = e),
                     ),
                 }
-                view.upload_attachment_batch(channel, cx);
+                view.prepare_attachment_batch(channel, cx);
                 cx.notify();
             });
         })
@@ -246,10 +247,10 @@ impl Workspace {
                     error: None,
                 });
         }
-        self.upload_attachment_batch(channel, cx);
+        self.prepare_attachment_batch(channel, cx);
     }
-    fn upload_attachment_batch(&mut self, channel: String, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+    fn prepare_attachment_batch(&mut self, channel: String, cx: &mut Context<Self>) {
+        let Some(user_id) = self.session.as_ref().map(|session| session.user.id.clone()) else {
             return;
         };
         if self.attachments.busy.contains(&channel) {
@@ -274,7 +275,6 @@ impl Workspace {
             .insert(channel.clone(), generation);
         self.attachments.busy.insert(channel.clone());
         let revision = self.account_revision;
-        let api = self.api.clone();
         let runtime = self.runtime.clone();
         cx.spawn(async move |view, cx| {
             for item in pending {
@@ -302,112 +302,76 @@ impl Workspace {
                 if !current {
                     continue;
                 }
-                let result = async {
-                    let input = item.input;
-                    let (name, mime, bytes, preview, blurred_preview) = runtime
-                        .spawn_blocking(move || {
-                            let (name, mime, bytes) = input.read()?;
-                            let preview = if mime.starts_with("image/") {
-                                crate::server_icons::decode_attachment_ref(&bytes)
-                            } else {
-                                None
-                            };
-                            let blurred_preview = preview.as_deref()
-                                .and_then(crate::server_icons::blur_attachment_preview);
-                            Ok::<_, anyhow::Error>((name, mime, bytes, preview, blurred_preview))
-                        })
-                        .await??;
-                    let current = view
-                        .update(cx, |view, cx| {
-                            if view.account_revision != revision
-                                || view.attachments.generations.get(&channel) != Some(&generation)
-                            {
-                                return false;
+                let owner = user_id.clone();
+                let result = runtime.spawn_blocking(move || {
+                    let (name, mime, bytes) = item.input.read()?;
+                    let size = bytes.len() as u64;
+                    let (mut width, mut height) = (None, None);
+                    let mut preview = None;
+                    let mut blurred_preview = None;
+                    let mut poster = None;
+                    if mime.starts_with("image/") {
+                        if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format() {
+                            if let Ok((w, h)) = reader.into_dimensions() {
+                                if w > 0 && h > 0 { width = Some(w); height = Some(h); }
                             }
-                            if let Some(p) = view
-                                .attachments
-                                .pending
-                                .get_mut(&channel)
-                                .and_then(|p| p.iter_mut().find(|p| p.id == item.id))
-                            {
-                                p.preview = preview;
-                                p.blurred_preview = blurred_preview;
-                                cx.notify();
-                                true
-                            } else {
-                                false
-                            }
-                        })
-                        .unwrap_or(false);
-                    if !current {
-                        return Ok(None);
+                        }
+                        preview = crate::server_icons::decode_attachment_ref(&bytes);
+                        blurred_preview = preview.as_deref().and_then(crate::server_icons::blur_attachment_preview);
                     }
-                    let api = api.clone();
-                    let session = session.clone();
-                    let channel = channel.clone();
+                    let mut media = Media { original_name: name, mime: mime.into(), size, width, height, ..Default::default() };
                     let bytes = Arc::new(bytes);
-                    let upload = bytes.as_ref().clone();
-                    let media = runtime
-                        .spawn(async move {
-                            api.upload_attachment(&session, &channel, name, mime, upload).await
-                        })
-                        .await??;
-                    Ok::<_, anyhow::Error>(Some((media, bytes)))
-                }
-                .await;
+                    if let Some(format) = Format::for_media(&media).filter(|format| format.kind == super::media_player_format::Kind::Video) {
+                        poster = super::media_player_backend::local_video_preview(bytes.clone(), format);
+                        if let Some(poster) = &poster {
+                            let dims = poster.poster.size(0);
+                            media.width = Some(u32::from(dims.width));
+                            media.height = Some(u32::from(dims.height));
+                        }
+                    }
+                    media.url = super::drafts::stage_local_media(&owner, &bytes)?;
+                    Ok::<_, anyhow::Error>((media, preview, blurred_preview, poster))
+                }).await.map_err(anyhow::Error::from).and_then(|result| result);
+                let mut unclaimed = result.as_ref().ok().map(|(media, ..)| media.source().to_owned());
                 let _ = view.update(cx, |view, cx| {
                     if view.account_revision != revision
                         || view.attachments.generations.get(&channel) != Some(&generation)
-                    {
-                        return;
-                    }
-                    let Some(pending) = view.attachments.pending.get_mut(&channel) else {
-                        return;
-                    };
-                    let Some(index) = pending.iter().position(|p| p.id == item.id) else {
-                        return;
-                    };
+                    { return; }
+                    let Some(pending) = view.attachments.pending.get_mut(&channel) else { return; };
+                    let Some(index) = pending.iter().position(|p| p.id == item.id) else { return; };
                     match result {
-                        Ok(Some((mut media, bytes))) => {
+                        Ok((mut media, preview, blurred_preview, poster)) => {
                             let p = pending.remove(index);
-                            view.attachments.downloads.seed(media.source(), bytes);
                             media.spoiler = p.spoiler;
-                            if let Some(image) = p.preview {
-                                if let Ok(mut cache) = view.image_cache.lock() {
-                                    cache.seed(media.source(), crate::server_icons::decode_attachment, image.clone(), media.width.zip(media.height));
-                                }
-                                view.attachments
-                                    .previews
-                                    .insert(media.source().into(), image);
+                            if let Some(image) = preview {
+                                view.attachments.previews.insert(media.source().into(), image);
                             }
-                            if let Some(image) = p.blurred_preview {
-                                if let Ok(mut cache) = view.image_cache.lock() {
-                                    cache.seed(media.source(), crate::server_icons::decode_spoiler, image.clone(), media.width.zip(media.height));
-                                }
-                                view.attachments
-                                    .blurred_previews
-                                    .insert(media.source().into(), image);
+                            if let Some(image) = blurred_preview {
+                                view.attachments.blurred_previews.insert(media.source().into(), image);
                             }
-                            view.drafts
-                                .entry(channel.clone())
-                                .or_default()
-                                .media
-                                .push(media);
+                            if let Some(poster) = poster {
+                                view.store_video_preview(media.source().to_owned(), Some(poster), cx);
+                            }
+                            view.drafts.entry(channel.clone()).or_default().media.push(media);
+                            unclaimed = None;
                             view.schedule_draft_save(cx);
                         }
-                        Ok(None) => {}
                         Err(e) => pending[index].error = Some(e.to_string()),
                     }
                     super::people::trim_images(&view.image_cache, cx);
                     cx.notify();
                 });
+                if let Some(source) = unclaimed {
+                    let owner = user_id.clone();
+                    let _ = runtime.spawn_blocking(move || super::drafts::remove_local_media(&owner, &source)).await;
+                }
             }
             let _ = view.update(cx, |view, cx| {
                 if view.account_revision == revision
                     && view.attachments.generations.get(&channel) == Some(&generation)
                 {
                     view.attachments.busy.remove(&channel);
-                    view.upload_attachment_batch(channel, cx);
+                    view.prepare_attachment_batch(channel, cx);
                     cx.notify();
                 }
             });
@@ -529,6 +493,10 @@ impl Workspace {
         });
         self.show_context_menu(kind, menu, position, window, cx);
     }
+    pub(super) fn outgoing_attachment_previews(&self, media: &Media) -> (Option<Arc<gpui::RenderImage>>, Option<Arc<gpui::RenderImage>>) {
+        (self.attachments.previews.get(media.source()).cloned(), self.attachments.blurred_previews.get(media.source()).cloned())
+    }
+
     pub(super) fn clear_attachment_preview(&mut self, channel: &str) {
         // Keep previews for other channel drafts; release completed uploads after sending.
         let retained: HashSet<String> = self
@@ -536,6 +504,7 @@ impl Workspace {
             .iter()
             .filter(|(id, _)| id.as_str() != channel)
             .flat_map(|(_, d)| d.media.iter().map(|m| m.source().to_owned()))
+            .chain(self.outbox.values().flatten().flat_map(|entry| entry.media.iter().map(|m| m.source().to_owned())))
             .collect();
         self.attachments
             .previews
@@ -544,6 +513,52 @@ impl Workspace {
             .blurred_previews
             .retain(|source, _| retained.contains(source));
     }
+    pub(super) fn restore_local_attachment_previews(&mut self, cx: &mut Context<Self>) {
+        let Some(owner) = self.session.as_ref().map(|session| session.user.id.clone()) else { return; };
+        let revision = self.account_revision;
+        for entry in self.outbox.values().flatten().filter(|entry| entry.sending) {
+            for index in 0..entry.media.len() {
+                self.attachments.upload_indicators.entry((entry.nonce.clone(), index))
+                    .or_insert_with(|| cx.new(|_| UploadIndicator::new()));
+            }
+        }
+        let mut seen = HashSet::new();
+        let media: Vec<_> = self.drafts.values().flat_map(|draft| draft.media.iter())
+            .chain(self.outbox.values().flatten().flat_map(|entry| entry.media.iter()))
+            .filter(|media| super::drafts::is_local_media(media.source()) && seen.insert(media.source().to_owned()))
+            .cloned().collect();
+        if media.is_empty() { return; }
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |view, cx| {
+            for media in media {
+                let owner = owner.clone();
+                let source = media.source().to_owned();
+                let result = runtime.spawn_blocking(move || {
+                    let bytes = super::drafts::read_local_media(&owner, &media).ok()?;
+                    let preview = if media.is_image() { crate::server_icons::decode_attachment_ref(&bytes) } else { None };
+                    let blurred = preview.as_deref().and_then(crate::server_icons::blur_attachment_preview);
+                    let poster = Format::for_media(&media).filter(|f| f.kind == super::media_player_format::Kind::Video)
+                        .and_then(|f| super::media_player_backend::local_video_preview(Arc::new(bytes), f));
+                    Some((preview, blurred, poster))
+                }).await.ok().flatten();
+                let current = view.update(cx, |view, cx| {
+                    if view.account_revision != revision { return false; }
+                    let retained = view.drafts.values().any(|draft| draft.media.iter().any(|media| media.source() == source))
+                        || view.outbox.values().flatten().any(|entry| entry.media.iter().any(|media| media.source() == source));
+                    if !retained { return true; }
+                    if let Some((preview, blurred, poster)) = result {
+                        if let Some(image) = preview { view.attachments.previews.insert(source.clone(), image); }
+                        if let Some(image) = blurred { view.attachments.blurred_previews.insert(source.clone(), image); }
+                        if let Some(poster) = poster { view.store_video_preview(source.clone(), Some(poster), cx); }
+                        cx.notify();
+                    }
+                    true
+                }).unwrap_or(false);
+                if !current { break; }
+            }
+        }).detach();
+    }
+
     pub(super) fn attachment_strip(&self, channel: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let channel = channel.to_owned();
         let colors = Theme::global(cx).colors;
@@ -562,7 +577,7 @@ impl Workspace {
                     Key::Uploaded(m.source().into()),
                     m.name().into(),
                     m.spoiler,
-                    self.attachments.previews.get(m.source()).cloned(),
+                    self.attachments.previews.get(m.source()).cloned().or_else(|| (!m.spoiler).then(|| self.attachments.video_previews.poster(m.source())).flatten()),
                     self.attachments.blurred_previews.get(m.source()).cloned(),
                     Some(m.clone()),
                     None,
@@ -649,7 +664,7 @@ impl Workspace {
                                                 )
                                             })
                                             .when(!has_preview, |body| {
-                                                if let Some(m) = media.as_ref().filter(|m| m.is_image()) {
+                                                if let Some(m) = media.as_ref().filter(|m| m.is_image() && !super::drafts::is_local_media(m.source())) {
                                                     body.child(super::embeds::EmbedImage {
                                                         source: m.source().into(),
                                                         view: cx.weak_entity(),
@@ -672,11 +687,7 @@ impl Workspace {
                                             }),
                                     )
                                     .child(div().w_full().truncate().text_xs().child(name))
-                                    .when(media.is_none() && error.is_none(), |card| {
-                                        card.child(
-                                            div().text_xs().child(tr("attachments.uploading")),
-                                        )
-                                    })
+
                                     .when_some(error, |card, error| {
                                         card.child(
                                             div()
@@ -700,7 +711,7 @@ impl Workspace {
                                                             item.error = None;
                                                         }
                                                     }
-                                                    view.upload_attachment_batch(retry_channel.clone(), cx)
+                                                    view.prepare_attachment_batch(retry_channel.clone(), cx)
                                                 }),
                                             ),
                                         )
@@ -794,7 +805,7 @@ fn read_attachment(path: &std::path::Path) -> anyhow::Result<(String, &'static s
     };
     Ok((name, mime, bytes))
 }
-fn attachment_image_size(media: &Media) -> (f32, f32) {
+pub(super) fn attachment_image_size(media: &Media) -> (f32, f32) {
     let (width, height) = match (media.width, media.height) {
         (Some(w), Some(h)) if w > 0 && h > 0 => (w as f32, h as f32),
         _ => (440., 320.),
@@ -822,12 +833,105 @@ fn reveal_media_spoiler(
     });
 }
 
+const ATTACHMENT_HOVER_GROUP: &str = "attachment-preview";
+
+#[derive(Default)]
+pub(super) struct CardPresentation {
+    pub max_width: Option<gpui::Pixels>,
+    pub timestamp: Option<gpui::SharedString>,
+    /// A preview for an outbox entry must not expose server-message actions.
+    pub pending: bool,
+    pub sending: bool,
+    pub indicator: Option<gpui::Entity<UploadIndicator>>,
+}
+
+/// An independent view: only this small indicator is invalidated per animation frame.
+pub(super) struct UploadIndicator { started: std::time::Instant }
+impl UploadIndicator {
+    pub(super) fn new() -> Self { Self { started: std::time::Instant::now() } }
+}
+impl gpui::Render for UploadIndicator {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let elapsed = self.started;
+        let animate = cx.global::<crate::appearance::AppearancePreferences>().options.animate_modals;
+        gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+            let phase = if animate { elapsed.elapsed().as_secs_f32() * std::f32::consts::TAU / 0.9 } else { 0. };
+            paint_upload_arc(bounds, phase, window);
+            if animate && bounds.intersects(&window.content_mask().bounds) { window.request_animation_frame(); }
+        }).size(px(26.))
+    }
+}
+fn paint_upload_arc(bounds: gpui::Bounds<gpui::Pixels>, phase: f32, window: &mut Window) {
+    let center = bounds.center();
+    let radius = (bounds.size.width.min(bounds.size.height) / 2. - px(2.)).max(px(1.));
+    for (length, color) in [(std::f32::consts::TAU, gpui::rgba(0xffffff55)), (std::f32::consts::PI * 1.4, gpui::rgba(0xffffffff))] {
+        let mut path = gpui::PathBuilder::stroke(px(2.));
+        for step in 0..=32 {
+            let angle = phase + length * step as f32 / 32.;
+            let point = gpui::point(center.x + radius * angle.cos(), center.y + radius * angle.sin());
+            if step == 0 { path.move_to(point); } else { path.line_to(point); }
+        }
+        if let Ok(path) = path.build() { window.paint_path(path, color); }
+    }
+}
+pub(super) fn sending_overlay(radius: gpui::Pixels, indicator: Option<gpui::Entity<UploadIndicator>>) -> impl IntoElement {
+    div().absolute().inset_0().rounded(radius).bg(gpui::rgba(0x00000066))
+        .overflow_hidden().flex().items_center().justify_center()
+        .child(if let Some(indicator) = indicator { indicator.into_any_element() } else {
+            gpui::canvas(|_, _, _| (), |bounds, _, window, _| paint_upload_arc(bounds, 0., window))
+                .size(px(26.)).into_any_element()
+        })
+}
+
+impl CardPresentation {
+    pub(super) fn fit_width(&self, desired: gpui::Pixels) -> gpui::Pixels {
+        self.max_width.map_or(desired, |limit| desired.min(limit))
+    }
+}
+
+fn playable_format(media: &Media, workspace: &Workspace, pending: bool) -> Option<Format> {
+    Format::for_media(media).filter(|_| (pending && super::drafts::is_local_media(media.source()))
+        || workspace.api.can_play_attachment(media.source()))
+}
+
+pub(super) fn has_visual_preview(media: &Media, workspace: &Workspace, pending: bool) -> bool {
+    media.is_image() || playable_format(media, workspace, pending)
+        .is_some_and(|format| format.kind == super::media_player_format::Kind::Video)
+}
+
+pub(super) fn preferred_card_width(
+    media: &Media, location: Location, workspace: &Workspace, pending: bool, cx: &App,
+) -> gpui::Pixels {
+    let hidden = media.spoiler && !workspace.attachments.revealed
+        .contains(&(location.message, media.source().to_owned()));
+    if hidden && !media.is_image() {
+        return px(320.);
+    }
+    if let Some(format) = playable_format(media, workspace, pending) {
+        return media_player::inline_card_width(media, location, format, workspace, cx);
+    }
+    px(if media.is_image() { attachment_image_size(media).0 } else { CARD_WIDTH })
+}
+
+pub(super) fn hover_timestamp(
+    time: gpui::SharedString, group: &'static str, clearance: gpui::Pixels, cx: &App,
+) -> impl IntoElement {
+    let theme = Theme::global(cx);
+    let radius = crate::appearance::themes::media_radius(cx);
+    let inset = px(5.).max(media_player::overlay_inset(radius));
+    div().id("attachment-timestamp").absolute().right(inset).bottom(inset + clearance)
+        .max_w_full().invisible().group_hover(group, |style| style.visible())
+        .rounded(theme.radius).bg(theme.colors.background.opacity(0.86))
+        .text_color(theme.colors.foreground).text_xs().px_1().truncate().child(time)
+}
+
 pub(super) fn media_card(
     media: &Media,
     location: Location,
     view: WeakEntity<Workspace>,
     workspace: &Workspace,
     previews: super::media_scheduler::Row,
+    presentation: CardPresentation,
     cx: &App,
 ) -> gpui::AnyElement {
     let message = Some(location.message);
@@ -839,20 +943,42 @@ pub(super) fn media_card(
     let save_name = media.name().to_owned();
     let colors = Theme::global(cx).colors;
     let reveal_key = (message.unwrap_or(0), source.clone());
-    let hidden = media.spoiler && !workspace.attachments.revealed.contains(&reveal_key);
+    let pending = presentation.pending;
+    let hidden = media.spoiler && (pending || !workspace.attachments.revealed.contains(&reveal_key));
     if !hidden {
-        if let Some(format) = Format::for_media(media)
-            .filter(|_| workspace.api.can_play_attachment(&source))
-        {
+        if let Some(format) = playable_format(media, workspace, pending) {
             return media_player::card(
-                location, media, format, view, workspace, previews, cx,
+                location, media, format, view, workspace, previews, presentation, cx,
             )
             .into_any_element();
         }
     }
 
-    let browser_open = !workspace.api.is_local_attachment(&source);
-    let (image_width, image_height) = attachment_image_size(media);
+    let local = pending && super::drafts::is_local_media(&source);
+    let browser_open = !local && !workspace.api.is_local_attachment(&source);
+    let (native_width, native_height) = attachment_image_size(media);
+    let image_width = f32::from(presentation.fit_width(px(native_width)));
+    let image_height = native_height * image_width / native_width;
+    let card_width = presentation.fit_width(px(if hidden { 320. } else { CARD_WIDTH }));
+    let timestamp = presentation.timestamp;
+    let sending = presentation.sending;
+    let indicator = presentation.indicator;
+    if local && media.is_image() {
+        let radius = crate::appearance::themes::media_radius(cx);
+        let image = if hidden { workspace.attachments.blurred_previews.get(&source) }
+            else { workspace.attachments.previews.get(&source) }.cloned();
+        return div().id(("local-image", location.index)).relative().group(ATTACHMENT_HOVER_GROUP)
+            .w(px(image_width)).max_w_full().flex_none()
+            .map(|mut card| { card.style().aspect_ratio = Some(image_width / image_height); card })
+            .rounded(radius).bg(colors.sidebar).overflow_hidden()
+            .when_some(image, |card, image| card.child(gpui::img(image).id("local-image-frame")
+                .absolute().inset_0().size_full().object_fit(gpui::ObjectFit::Contain).rounded(radius)))
+            .when(hidden && !sending, |card| card.child(div().absolute().inset_0().flex().items_center().justify_center()
+                .rounded(radius).bg(gpui::rgba(0x00000055)).child(crate::server_icons::action_icon(crate::server_icons::EYE).size(px(30.)))))
+            .when(sending, |card| card.child(sending_overlay(radius, indicator)))
+            .children(timestamp.map(|time| hover_timestamp(time, ATTACHMENT_HOVER_GROUP, px(0.), cx)))
+            .into_any_element();
+    }
     let reveal_view = view.clone();
     let reveal_file_view = view.clone();
     let reveal_file_key = reveal_key.clone();
@@ -860,13 +986,16 @@ pub(super) fn media_card(
         .id(gpui::SharedString::from(format!(
             "attachment-{}-{}", location.message, location.index,
         )))
-        .w_full()
+        // An attachment is an intrinsic-height card, not a growing panel.
+        .w(if media.is_image() { px(image_width) } else { card_width })
+        .h_auto()
+        .relative()
+        .flex_none()
         .items_start()
         .min_w(px(0.))
         .max_w_full()
         .flex()
         .flex_col()
-        .gap_2()
         .when(hidden && media.is_image(), |card| {
             card.child(
                 div()
@@ -876,6 +1005,7 @@ pub(super) fn media_card(
                     )))
                     .debug_selector(|| "chat-spoiler".into())
                     .relative()
+                    .group(ATTACHMENT_HOVER_GROUP)
                     .w(px(image_width))
                     .max_w_full()
                     .map(|mut slot| {
@@ -911,9 +1041,10 @@ pub(super) fn media_card(
                                     .size(px(30.)),
                             ),
                     )
-                    .on_click(move |_, _, cx| {
+                    .children(timestamp.clone().map(|time| hover_timestamp(time, ATTACHMENT_HOVER_GROUP, px(0.), cx)))
+                    .when(!pending, |slot| slot.on_click(move |_, _, cx| {
                         reveal_media_spoiler(&reveal_view, reveal_key.clone(), message, cx);
-                    }),
+                    })),
             )
         })
         .when(hidden && !media.is_image(), |card| {
@@ -923,7 +1054,10 @@ pub(super) fn media_card(
                         "spoiler-file-{}-{}",
                         reveal_file_key.0, reveal_file_key.1
                     )))
-                    .w(px(320.))
+                    .w(card_width)
+                    .relative()
+                    .group(ATTACHMENT_HOVER_GROUP)
+                    .children(timestamp.clone().map(|time| hover_timestamp(time, ATTACHMENT_HOVER_GROUP, px(0.), cx)))
                     .max_w_full()
                     .h(px(120.))
                     .flex()
@@ -937,34 +1071,40 @@ pub(super) fn media_card(
                         crate::server_icons::action_icon(crate::server_icons::EYE)
                             .size(px(30.)),
                     )
-                    .on_click(move |_, _, cx| {
+                    .when(!pending, |slot| slot.on_click(move |_, _, cx| {
                         reveal_media_spoiler(
                             &reveal_file_view,
                             reveal_file_key.clone(),
                             message,
                             cx,
                         );
-                    }),
+                    })),
             )
         })
         .when(!hidden && media.is_image(), |card| {
-            card.child(super::embeds::EmbedImage {
+            card.child(div().relative().group(ATTACHMENT_HOVER_GROUP).w(px(image_width))
+                .max_w_full().overflow_hidden().rounded(crate::appearance::themes::media_radius(cx))
+                .child(super::embeds::EmbedImage {
                 source,
                 view,
                 width: image_width,
                 height: image_height,
                 blurred: false,
                 frame: Some((image_width, image_height)),
-                inspect: Some(super::image_viewer::Source::from_media(
+                inspect: (!pending).then(|| super::image_viewer::Source::from_media(
                     media, location.surface, location.message, location.index,
                 )),
                 preview: Some(previews.clone()),
-            })
+                })
+                .children(timestamp.map(|time| hover_timestamp(time, ATTACHMENT_HOVER_GROUP, px(0.), cx))))
         })
         .when(!hidden && !media.is_image(), |card| {
             card.child(
                 div()
-                    .w(px(CARD_WIDTH))
+                    .w(card_width)
+                    .h_auto()
+                    .flex_none()
+                    .overflow_hidden()
                     .max_w_full()
                     .flex()
                     .items_center()
@@ -985,7 +1125,7 @@ pub(super) fn media_card(
                             .flex()
                             .flex_col()
                             .child(div().truncate().text_sm().child(media.name().to_owned()))
-                            .child(div().text_xs().text_color(colors.muted_foreground).child(
+                            .child(div().text_xs().truncate().text_color(colors.muted_foreground).child(
                                 crate::locale::tf!(
                                     "attachments.size_bytes",
                                     size = crate::locale::number(media.size)
@@ -999,6 +1139,7 @@ pub(super) fn media_card(
                                 tr("attachments.open"),
                                 crate::server_icons::JOIN,
                             )
+                            .disabled(pending)
                             .on_click(move |_, _, cx| {
                                 let url = open_view
                                     .update(cx, |view, _| view.api.media_url(&source_for_open))
@@ -1016,6 +1157,7 @@ pub(super) fn media_card(
                             tr("attachments.save"),
                             DOWNLOAD,
                         )
+                        .disabled(pending)
                         .on_click(move |_, window, cx| {
                             let _ = save_view.update(cx, |view, cx| {
                                 view.save_source_file(
@@ -1029,6 +1171,8 @@ pub(super) fn media_card(
                     ),
             )
         })
+        .when(sending, |card| card.child(sending_overlay(
+            if media.is_image() { crate::appearance::themes::media_radius(cx) } else { Theme::global(cx).radius }, indicator)))
         .into_any_element()
 }
 #[cfg(test)]

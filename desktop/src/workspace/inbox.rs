@@ -894,6 +894,7 @@ impl Workspace {
                         cx.weak_entity(),
                         self,
                         previews.clone(),
+                        super::attachments::CardPresentation::default(),
                         cx,
                     )
                 }),

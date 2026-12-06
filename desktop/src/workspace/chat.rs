@@ -7,7 +7,7 @@ use crate::locale::tr;
 use chrono::{DateTime, Local};
 use gpui::prelude::*;
 use gpui::{
-    actions, canvas, div, list, point, px, size, Bounds, Animation, AnimationExt, AnyElement, AnyView, App, ClipboardItem,
+    actions, canvas, div, list_with_width, point, px, size, Bounds, Animation, AnimationExt, AnyElement, AnyView, App, ClipboardItem,
     Context, Entity, Focusable, KeyBinding, MouseButton, Pixels, Point, Window,
 };
 use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarShow};
@@ -32,6 +32,56 @@ use crate::{appearance::AppearancePreferences, server_icons::HISTORY};
 
 const COMPOSER_CONTEXT: &str = "PostlineComposer";
 const GROUP_INTERVAL_MS: u64 = 5 * 60 * 1000;
+const COMPACT_BUBBLE_WIDTH: f32 = 620.;
+
+fn right_align_outgoing(width: Option<Pixels>) -> bool {
+    width.is_some_and(|width| width <= px(COMPACT_BUBBLE_WIDTH))
+}
+
+const BUBBLE_EDGE: f32 = 16.;
+const BUBBLE_AVATAR_COLUMN: f32 = 32.;
+const BUBBLE_AVATAR_GAP: f32 = 8.;
+const BUBBLE_MEDIA_PADDING: f32 = 12.;
+
+fn bubble_width_limit(chat_width: Pixels, on_right: bool, fraction: f32) -> Pixels {
+    let avatar_gutter = if on_right { 0. } else { BUBBLE_AVATAR_COLUMN + BUBBLE_AVATAR_GAP };
+    let gutter = px(BUBBLE_EDGE * 2. + avatar_gutter);
+    ((chat_width - gutter) * fraction).max(px(1.))
+}
+
+fn fit_media_bubble(preferred: Pixels, chat_width: Option<Pixels>, on_right: bool) -> Pixels {
+    chat_width.map_or(preferred, |chat| preferred.min(bubble_width_limit(chat, on_right, 0.96)))
+}
+
+fn animate_send(
+    row: impl IntoElement + Styled + 'static,
+    nonce: Option<&str>,
+    workspace: &Workspace,
+    cx: &App,
+) -> AnyElement {
+    let Some((nonce, started)) = nonce.and_then(|nonce| {
+        workspace.recent_sends.iter().find(|(recent, _)| recent == nonce)
+    }).filter(|_| cx.global::<AppearancePreferences>().options.animate_modals) else {
+        return row.into_any_element();
+    };
+    let duration = Duration::from_millis(crate::ui::motion::duration_ms(
+        cx, crate::appearance::themes::MotionKind::Panels, 190,
+    ));
+    let started = *started;
+    if started.elapsed() >= duration {
+        return row.into_any_element();
+    }
+    row.with_animation(
+        gpui::SharedString::from(format!("send-entrance-{nonce}")),
+        Animation::new(duration),
+        move |row, _| {
+            let time = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.);
+            let remaining = (1. - time).powi(3);
+            // A relative offset moves the row without changing its measured height.
+            row.relative().top(px(22. * remaining)).opacity(1. - 0.65 * remaining)
+        },
+    ).into_any_element()
+}
 
 actions!(postline_chat, [SubmitChat, CancelEdit, PasteChatAttachment]);
 
@@ -309,7 +359,8 @@ impl Workspace {
         area.on_drop(cx.listener(move |view, paths: &gpui::ExternalPaths, _, cx| {
             view.drop_attachment_paths(Surface::History, drop_channel.clone(), paths, cx);
         }))
-            .when(self.live && self.history.timeline.items().is_empty() && !self.history.has_older() && !self.history.browsing_history(), |area| {
+            .when(self.live && self.history.timeline.items().is_empty() && !self.history.has_older() && !self.history.browsing_history()
+                && self.history_outgoing(HistoryView::Main, cx).is_empty(), |area| {
                 area.child(
                     div()
                         .p_4()
@@ -340,8 +391,17 @@ impl Workspace {
                     .cloned()
                     .map(|text| notice(text, colors.danger)),
             )
-            .child(self.outgoing_panel(&channel.id, self.live, cx))
+            .child(self.outgoing_panel(&channel.id, HistoryView::Main, self.live, cx))
             .child(self.composer(Surface::History, &channel.id, cx))
+    }
+
+    /// Local outgoing messages are virtual history rows, not server messages.
+    pub(super) fn history_outgoing(&self, history_view: HistoryView, _cx: &App) -> &[super::drafts::Outgoing] {
+        if self.history(history_view).browsing_history() {
+            return &[];
+        }
+        self.history_channel_id(history_view).and_then(|id| self.outbox.get(id))
+            .map(Vec::as_slice).unwrap_or_default()
     }
 
     /// Show unacknowledged messages above the composer. The outbox is sized
@@ -350,140 +410,33 @@ impl Workspace {
     pub(super) fn outgoing_panel(
         &self,
         channel_id: &str,
-        live: bool,
+        history_view: HistoryView,
+        _live: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let colors = Theme::global(cx).colors;
-        let entries = self.outbox.get(channel_id).cloned().unwrap_or_default();
-        let count = entries.len();
-        if count == 0 {
+        if !self.history_outgoing(history_view, cx).is_empty() {
             return div().into_any_element();
         }
-
-        let panel =
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .children(entries.into_iter().map(|entry| {
-                    let retry_channel = channel_id.to_owned();
-                    let drop_channel = retry_channel.clone();
-                    let retry_nonce = entry.nonce.clone();
-                    let drop_nonce = entry.nonce.clone();
-                    let is_sending = entry.sending;
-                    let status = if is_sending {
-                        tr("messages.sending").to_string()
-                    } else {
-                        entry
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| tr("messages.could_not_send").to_string())
-                    };
-                    let description = if entry.sticker_id.is_some() {
-                        tr("picker.sticker").to_string()
-                    } else if let Some(media) = entry.media.first() {
-                        format!("{} · {}", media.name(), entry.content)
-                    } else if entry.content.is_empty() {
-                        tr("messages.message_with_embeds").to_string()
-                    } else {
-                        entry.content.clone()
-                    };
-                    let row =
-                        div()
-                            .id(gpui::SharedString::from(format!(
-                                "outgoing-{}",
-                                entry.nonce
-                            )))
-                            .w_full()
-                            .flex_shrink_0()
-                            // Match the text column of an ordinary chat message.
-                            .pl(px(56.0))
-                            .pr_4()
-                            .py_2()
-                            // Sending messages are borderless; keep the error indicator for failures.
-                            .when(!is_sending, |row| {
-                                row.border_t_1()
-                                    .border_color(colors.border)
-                                    .border_l_2()
-                                    .border_color(colors.danger)
-                            })
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(div().text_sm().truncate().child(description))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .truncate()
-                                            .text_color(if is_sending {
-                                                colors.muted_foreground
-                                            } else {
-                                                colors.danger
-                                            })
-                                            .child(status),
-                                    ),
-                            )
-                            .when(!is_sending, |row| {
-                                row.child(
-                                    Button::new(gpui::SharedString::from(format!(
-                                        "retry-{}",
-                                        retry_nonce
-                                    )))
-                                    .ghost()
-                                    .compact()
-                                    .label(tr("common.retry"))
-                                    .disabled(!live)
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.retry_outgoing(&retry_channel, &retry_nonce, cx);
-                                    })),
-                                )
-                                .child(
-                                    Button::new(gpui::SharedString::from(format!(
-                                        "discard-{}",
-                                        drop_nonce
-                                    )))
-                                    .ghost()
-                                    .compact()
-                                    .label(tr("messages.discard"))
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.discard_outgoing(&drop_channel, &drop_nonce, cx);
-                                    })),
-                                )
-                            });
-
-                    if is_sending {
-                        // A smooth 2.6-second breathe cycle (1.0 -> 0.48 -> 1.0).
-                        // The stable nonce keeps the animation phase across renders,
-                        // and the animation disappears as soon as sending ends.
-                        row.with_animation(
-                            gpui::SharedString::from(format!("sending-pulse-{}", entry.nonce)),
-                            Animation::new(Duration::from_millis(2600)).repeat(),
-                            |row, progress| {
-                                let wave = (std::f32::consts::TAU * progress).cos();
-                                row.opacity(0.74 + 0.26 * wave)
-                            },
-                        )
-                        .into_any_element()
-                    } else {
-                        row.into_any_element()
-                    }
-                }));
-
-        // A normal one-to-three-message outbox takes only its natural height.
-        // Allow scrolling only once there are enough entries to justify a cap.
-        if count > 3 {
-            panel.h(px(168.0)).overflow_y_scrollbar().into_any_element()
-        } else {
-            panel.into_any_element()
-        }
+        let entries = self.outbox.get(channel_id).cloned().unwrap_or_default();
+        if entries.is_empty() { return div().into_any_element(); }
+        let surface = match history_view { HistoryView::Main => Surface::History, HistoryView::VoiceChat => Surface::VoiceChat };
+        let history = self.history(history_view);
+        let width = history.list.viewport_bounds().size.width;
+        let media = self.media_scheduler.batch(surface);
+        let view = cx.entity();
+        let visible = Rc::new(Cell::new(None));
+        let count = entries.len();
+        let panel = div().id("outgoing-history-panel").w_full().flex_shrink_0().flex().flex_col()
+            .overflow_hidden().children(entries.iter().enumerate().filter_map(|(index, entry)| {
+                let message = outgoing_message(self, history_view, entry)?;
+                Some(message_row(&view, self, &message, history.timeline.items().len() + index, surface,
+                    (width > px(0.)).then_some(width), false, visible.clone(), media.row(), Some(entry), cx))
+            }));
+        // Do not move the reader to the latest history on send. Keep the
+        // optimistic rows in a bounded panel until the newest page is reached.
+        if count > 3 || entries.iter().any(|entry| !entry.media.is_empty()) {
+            panel.max_h(px(240.)).overflow_y_scrollbar().into_any_element()
+        } else { panel.into_any_element() }
     }
 
     pub(super) fn chat_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -509,6 +462,7 @@ impl Workspace {
 
     pub(super) fn history_list(&self, history_view: HistoryView, cx: &mut Context<Self>) -> impl IntoElement {
         let history = self.history(history_view);
+        history.sync_outgoing_rows(self.history_outgoing(history_view, cx));
         let live = match history_view {
             HistoryView::Main => self.live,
             HistoryView::VoiceChat => self.voice_chat.live,
@@ -531,14 +485,20 @@ impl Workspace {
         let state = history.list.clone();
         let bottom_state = state.clone();
         let scrollbar = Scrollbar::vertical(&state).scrollbar_show(ScrollbarShow::Always);
-        let timeline = list(state, move |index, _, cx| {
+        let timeline = list_with_width(state, move |index, width, _, cx| {
             row_view.upgrade().and_then(|handle| {
                 let workspace = handle.read(cx);
                 let history = workspace.history(history_view);
                 match history.row(index)? {
                     HistoryRow::Message(message_index) => {
                         let message = history.timeline.items().get(message_index)?;
-                        Some(message_row(&handle, message, message_index, surface, unread == Some(message.id), row_sample.clone(), row_media.row(), cx))
+                        Some(message_row(&handle, workspace, message, message_index, surface, width, unread == Some(message.id), row_sample.clone(), row_media.row(), None, cx))
+                    }
+                    HistoryRow::Outgoing(outgoing_index) => {
+                        let entry = workspace.history_outgoing(history_view, cx).get(outgoing_index)?;
+                        let message = outgoing_message(workspace, history_view, entry)?;
+                        Some(message_row(&handle, workspace, &message, history.timeline.items().len() + outgoing_index,
+                            surface, width, false, row_sample.clone(), row_media.row(), Some(entry), cx))
                     }
                     edge => {
                         let older = edge == HistoryRow::OlderGap;
@@ -1560,7 +1520,7 @@ impl Workspace {
 }
 
 fn invitation_card(identifier: String, id: u64, surface: Surface, workspace: &Workspace,
-    view: gpui::WeakEntity<Workspace>, cx: &App) -> impl IntoElement {
+    view: gpui::WeakEntity<Workspace>, pending: bool, cx: &App) -> impl IntoElement {
     let colors = Theme::global(cx).colors;
     let account = workspace.account_revision;
     let entry = workspace.invite_cards.entries.get(&identifier);
@@ -1579,6 +1539,7 @@ fn invitation_card(identifier: String, id: u64, surface: Surface, workspace: &Wo
             .child(div().flex_1().min_w(px(0.)).truncate().child(name)))
         .child(Button::new(("message-invite", id)).primary().w_full()
             .label(tr("invitations.card_open"))
+            .disabled(pending)
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
                 let _ = view.update(cx, |workspace, cx| {
@@ -1591,65 +1552,207 @@ fn invitation_card(identifier: String, id: u64, surface: Surface, workspace: &Wo
 }
 
 
+fn grouped_messages(earlier: &Message, later: &Message) -> bool {
+    !earlier.is_system_membership() && !later.is_system_membership()
+        && earlier.author_id == later.author_id
+        && earlier.ts.zip(later.ts).is_some_and(|(earlier, later)| {
+            later.checked_sub(earlier).is_some_and(|gap| gap < GROUP_INTERVAL_MS)
+        })
+        && message_time(earlier).zip(message_time(later)).is_some_and(|(earlier, later)| {
+            earlier.date_naive() == later.date_naive()
+        })
+}
+
+// Nonces already contain the creation time in nanoseconds. Retrying the
+// same nonce preserves the optimistic timestamp and grouping.
+fn outgoing_timestamp(nonce: &str) -> Option<u64> {
+    let nanos = u128::from_str_radix(nonce.strip_prefix('p')?.split('_').next()?, 16).ok()?;
+    u64::try_from(nanos / 1_000_000).ok()
+}
+
+fn outgoing_message(workspace: &Workspace, history_view: HistoryView, entry: &super::drafts::Outgoing) -> Option<Message> {
+    let user = &workspace.session.as_ref()?.user;
+    Some(Message {
+        // Local display model only. The row is keyed by nonce, and server
+        // actions, read receipts and selection are disabled until confirmed.
+        id: 0,
+        channel_id: workspace.history_channel_id(history_view)?.to_owned(),
+        author_id: user.id.clone(),
+        author_avatar_url: user.avatar_url.clone(),
+        client_nonce: Some(entry.nonce.clone()),
+        content: entry.content.clone(),
+        embeds: entry.embeds.clone(),
+        kind: "text".into(),
+        sticker_id: entry.sticker_id.clone(),
+        media: entry.media.clone(),
+        ts: outgoing_timestamp(&entry.nonce),
+        edited_at: None,
+        reply_to_id: entry.reply_to.map(|id| id.to_string()),
+    })
+}
+
+fn outgoing_failure(
+    view: &Entity<Workspace>, channel: &str, entry: &super::drafts::Outgoing,
+    live: bool, cx: &App,
+) -> impl IntoElement {
+    let colors = Theme::global(cx).colors;
+    let retry_view = view.downgrade();
+    let discard_view = retry_view.clone();
+    let retry_channel = channel.to_owned();
+    let discard_channel = retry_channel.clone();
+    let retry_nonce = entry.nonce.clone();
+    let discard_nonce = retry_nonce.clone();
+    div().flex().flex_col().min_w(px(0.)).max_w_full().gap_1()
+        .child(div().text_xs().text_color(colors.danger)
+            .child(entry.error.clone().unwrap_or_else(|| tr("messages.could_not_send").to_string())))
+        .child(div().flex().flex_wrap().gap_1()
+            .child(Button::new("retry-bubble").ghost().compact().label(tr("common.retry"))
+                .disabled(!live).on_click(move |_, _, cx| {
+                    let _ = retry_view.update(cx, |view, cx| view.retry_outgoing(&retry_channel, &retry_nonce, cx));
+                }))
+            .child(Button::new("discard-bubble").ghost().compact().label(tr("messages.discard"))
+                .on_click(move |_, _, cx| {
+                    let _ = discard_view.update(cx, |view, cx| view.discard_outgoing(&discard_channel, &discard_nonce, cx));
+                })))
+}
+
 fn message_row(
     view: &Entity<Workspace>,
+    workspace: &Workspace,
     message: &Message,
     index: usize,
     surface: Surface,
+    chat_width: Option<Pixels>,
     is_first_unread: bool,
     visible: Rc<Cell<Option<u64>>>,
     previews: super::media_scheduler::Row,
+    outgoing: Option<&super::drafts::Outgoing>,
     cx: &App,
 ) -> AnyElement {
     let theme = Theme::global(cx);
     let colors = theme.colors;
-    let bubbles = message.sticker_id.is_none() && !cx.global::<crate::appearance::themes::ThemeLibrary>().effective_ref().geometry.message_style.is_inline();
-    let workspace = view.read(cx);
+    let bubbles = !cx.global::<crate::appearance::themes::ThemeLibrary>()
+        .effective_ref().geometry.message_style.is_inline();
+    let bubble_surface = bubbles && message.sticker_id.is_none();
     let main = surface == Surface::History;
     let history_view = if main { HistoryView::Main } else { HistoryView::VoiceChat };
     let history = workspace.history(history_view);
     let items = history.timeline.items();
-    let previous = index.checked_sub(1).and_then(|index| items.get(index));
+    let local = outgoing.is_some();
+    let sending = outgoing.is_some_and(|entry| entry.sending);
+    let entries = if local && history.browsing_history() {
+        workspace.outbox.get(&message.channel_id).map(Vec::as_slice).unwrap_or_default()
+    } else { workspace.history_outgoing(history_view, cx) };
+    let local_neighbor = |index: usize| index.checked_sub(items.len())
+        .and_then(|index| entries.get(index))
+        .and_then(|entry| outgoing_message(workspace, history_view, entry));
+    let previous_local = index.checked_sub(1).and_then(&local_neighbor);
+    let next_local = local_neighbor(index + 1);
+    let previous = if local && history.browsing_history() { previous_local.as_ref() } else {
+        index.checked_sub(1).and_then(|index| items.get(index)).or(previous_local.as_ref())
+    };
+    let next = items.get(index + 1).or(next_local.as_ref());
     let time = message_time(message);
-    let grouped = previous.is_some_and(|previous| {
-        previous.author_id == message.author_id
-            && previous
-                .ts
-                .zip(message.ts)
-                .is_some_and(|(previous, current)| {
-                    current
-                        .checked_sub(previous)
-                        .is_some_and(|gap| gap < GROUP_INTERVAL_MS)
-                })
-            && message_time(previous)
-                .zip(time)
-                .is_some_and(|(previous, current)| previous.date_naive() == current.date_naive())
+    let grouped = previous.is_some_and(|previous| grouped_messages(previous, message));
+    let group_continues = next.is_some_and(|next| grouped_messages(message, next));
+    let own_bubble = bubbles && workspace.session.as_ref()
+        .is_some_and(|session| session.user.id == message.author_id);
+    let bubble_on_right = own_bubble && right_align_outgoing(chat_width);
+    let show_avatar = if bubbles { !bubble_on_right && !group_continues } else { !grouped };
+    let new_day = time.is_some_and(|time| {
+        previous.and_then(message_time).is_none_or(|previous| previous.date_naive() != time.date_naive())
     });
+    let day_label = time.filter(|_| new_day)
+        .map(|time| crate::locale::date(&time, crate::locale::DateStyle::Date));
+    if message.is_system_membership() {
+        let actor = if message.content.trim().is_empty() {
+            author_name(workspace, message, surface, cx).to_owned()
+        } else { message.content.clone() };
+        let label = postline_core::locale::message(
+            if message.kind == "system_join" { "messages.system_join" } else { "messages.system_leave" },
+            &[("name", actor)],
+        );
+        return div().w_full().min_w(px(0.)).flex().flex_col()
+            .when_some(day_label, |wrapper, label| {
+                wrapper.child(div().w_full().flex().justify_center().py_2().child(
+                    div().px_2().py_1().text_xs().rounded(theme.radius)
+                        .bg(colors.muted).text_color(colors.muted_foreground).child(label)))
+            })
+            .child(div().w_full().min_w(px(0.)).flex().items_center().justify_center()
+                .gap_2().px_4().py_2().text_sm().text_color(colors.muted_foreground)
+                .child(div().flex_shrink_0().child(crate::server_icons::action_icon(
+                    if message.kind == "system_join" { crate::server_icons::JOIN } else { crate::server_icons::BACK }
+                ).size(px(14.))))
+                .child(div().min_w(px(0.)).child(label))
+                .when_some(time, |row, time| row.child(div().flex_shrink_0().text_xs()
+                    .child(crate::locale::date(&time, crate::locale::DateStyle::Time)))))
+            .into_any_element();
+    }
     let name = author_name(workspace, message, surface, cx);
     let invitation = native_invitation(&message.content);
-    let selectable = !message.content.is_empty() && invitation.is_none();
-    let invite_fetch = invitation.clone();
+    let has_text = invitation.is_none() && if bubbles {
+        !message.content.trim().is_empty()
+    } else {
+        !message.content.is_empty()
+    };
+    let selectable = has_text && !local;
+    let invite_fetch = (!local).then(|| invitation.clone()).flatten();
     let invite_account = workspace.account_revision;
     let replied_to = message
         .reply_to_id
         .as_deref()
         .and_then(|value| value.parse::<u64>().ok());
     let reply_preview = replied_to.map(|target_id| {
-        workspace
-            .message_on_surface(target_id, surface)
-            .map(|target| {
-                let author = author_name(workspace, target, surface, cx);
-                let snippet: String = target.content.chars().take(100).collect();
-                if target.sticker_id.is_some() {
-                    format!("{author}: {}", tr("picker.sticker"))
-                } else {
-                    format!("{author}: {snippet}")
-                }
-            })
-            .unwrap_or_else(|| format!("#{}", target_id))
+        let target = workspace.message_on_surface(target_id, surface);
+        let author = target.map(|target| author_name(workspace, target, surface, cx).to_owned());
+        let snippet = target.map_or_else(|| format!("#{target_id}"), |target| {
+            if target.sticker_id.is_some() {
+                tr("picker.sticker").to_string()
+            } else if bubbles && target.content.trim().is_empty() {
+                target.media.first().map_or_else(
+                    || tr("messages.message_with_embeds").to_string(),
+                    |media| if media.is_image() { tr("viewer.image").to_string() } else { media.name().to_owned() },
+                )
+            } else if bubbles {
+                target.content.lines().find(|line| !line.trim().is_empty()).unwrap_or_default()
+                    .chars().take(100).collect()
+            } else {
+                target.content.chars().take(100).collect()
+            }
+        });
+        let thumbnail = target.and_then(|target| target.media.first())
+            .filter(|media| bubbles && media.is_image() && !media.spoiler
+                && workspace.api.is_local_attachment(media.source()))
+            .map(|media| media.source().to_owned());
+        (target_id, author, snippet, thumbnail)
     });
+    let attachment_time = time.map(|time| {
+        gpui::SharedString::from(crate::locale::date(&time, crate::locale::DateStyle::Time))
+    });
+    let visual_media_only = !message.media.is_empty()
+        && message.media.iter().all(|media| super::attachments::has_visual_preview(media, workspace, local))
+        && message.content.trim().is_empty() && message.embeds.is_empty() && message.sticker_id.is_none();
+    let bubble_metadata = attachment_time.as_ref().map(gpui::SharedString::as_str).filter(|_| bubbles).map(|time| {
+        if message.edited_at.is_some() {
+            format!("{} · {time}", tr("messages.edited"))
+        } else {
+            time.to_owned()
+        }
+    });
+    let metadata_in_text = has_text && message.embeds.is_empty();
     let revision = history.viewport_revision;
-    let (text, text_layout) = selection::message_text(view, message, history_view, cx);
+    let (text, text_layout) = if local {
+        let text = gpui::StyledText::new(message.content.clone());
+        let text = if let Some(label) = bubble_metadata.as_deref().filter(|_| metadata_in_text) {
+            text.with_trailing_label(label.to_owned(), colors.muted_foreground)
+        } else { text };
+        let layout = text.layout().clone();
+        (div().when(sending, |text| text.opacity(0.65)).child(text).into_any_element(), layout)
+    } else {
+        let (text, layout) = selection::message_text(view, message, history_view,
+            bubble_metadata.as_deref().filter(|_| metadata_in_text), cx);
+        (text.into_any_element(), layout)
+    };
     let drag_view = view.downgrade();
     let id = message.id;
     let visibility_view = view.downgrade();
@@ -1671,19 +1774,63 @@ fn message_row(
             workspace.server_cache.entries.get(id)?.author_colors.get(&message.author_id)
         }
     }).copied();
-    let active = workspace.editing_on(surface).is_some_and(|edit| edit.id == id);
+    let active = !local && workspace.editing_on(surface).is_some_and(|edit| edit.id == id);
     let grouped_time = grouped.then(|| time.as_ref().map(|time| crate::locale::date(time, crate::locale::DateStyle::Time))).flatten();
-    let timestamp = time.map(|time| {
-        let format = if time.date_naive() == Local::now().date_naive() {
-            crate::locale::DateStyle::Time
-        } else {
-            crate::locale::DateStyle::MessageDateTime
-        };
-        crate::locale::date(&time, format)
-    });
+    let timestamp = attachment_time.clone().filter(|_| !visual_media_only);
 
+    let author_button = || {
+        Button::new(("message-author", id)).link().compact().p_0().min_w(px(0.)).h_auto()
+            .child(div().min_w(px(0.)).truncate()
+                .when_some(author_color, |name, color| name.text_color(color))
+                .child(name.to_owned()))
+            .tooltip(tr("common.profile"))
+            .disabled(local)
+            .on_click(open_author.clone())
+    };
+    let location = |index| super::media_player::Location { surface, message: id, index };
+    // Keep room for the contents even when the chat is squeezed by side panels.
+    let bubble_padding = chat_width.filter(|_| bubbles).map_or(px(BUBBLE_MEDIA_PADDING), |width| {
+        px(BUBBLE_MEDIA_PADDING).min(bubble_width_limit(width, bubble_on_right, 0.88) * 0.25)
+    });
+    let bubble_media_width = if !bubbles {
+        None
+    } else {
+        let reserved = bubble_padding * 2.;
+        let preferred = message.media.iter().enumerate().map(|(index, media)| {
+            super::attachments::preferred_card_width(media, location(index), workspace, local, cx) + reserved
+        }).chain(invitation.is_some().then_some(px(300.) + reserved))
+            .chain((!message.embeds.is_empty()).then_some(px(416.)))
+            .max();
+        preferred.map(|width| fit_media_bubble(width, chat_width, bubble_on_right))
+    };
+    let media_timestamp = if bubbles && visual_media_only {
+        bubble_metadata.as_ref().map(|value| gpui::SharedString::from(value.clone()))
+    } else {
+        attachment_time.clone()
+    };
+    let mut media = message.media.iter().enumerate().map(|(index, media)| {
+        let presentation = super::attachments::CardPresentation {
+            max_width: bubble_media_width.map(|width| (width - bubble_padding * 2.).max(px(1.))),
+            timestamp: media_timestamp.clone()
+                .filter(|_| super::attachments::has_visual_preview(media, workspace, local)),
+            pending: local,
+            sending,
+            indicator: outgoing.filter(|entry| entry.sending).and_then(|entry|
+                workspace.attachments.upload_indicators.get(&(entry.nonce.clone(), index)).cloned()),
+        };
+        super::attachments::media_card(
+            media, location(index), view.downgrade(), workspace, previews.clone(), presentation, cx,
+        )
+    }).collect::<Vec<_>>();
+    let inline_media = if bubbles { Vec::new() } else { std::mem::take(&mut media) };
+
+    let row_key: gpui::ElementId = if workspace.session.as_ref().is_some_and(|session| session.user.id == message.author_id) {
+        message.client_nonce.as_ref().filter(|nonce| !nonce.is_empty())
+            .map(|nonce| gpui::SharedString::from(format!("message-nonce-{nonce}")).into())
+            .unwrap_or_else(|| ("message", id).into())
+    } else { ("message", id).into() };
     let row = div()
-        .id(("message", id))
+        .id(row_key)
         .group("message-row")
         .relative()
         .flex()
@@ -1691,17 +1838,18 @@ fn message_row(
         .gap_2()
         .w_full()
         .pl_4()
-        .pr(px(54.0))
+        .pr(px(if bubbles { BUBBLE_EDGE } else { 54. }))
+        .when(bubbles, |row| row.pl(px(BUBBLE_EDGE)).gap(px(BUBBLE_AVATAR_GAP)).items_end())
         .pt(px(if grouped { 2.0 } else { 10.0 }))
         .pb(px(3.0))
         .when(active, |row| row.bg(colors.accent))
-        .hover(|row| row.bg(colors.list_hover))
-        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+        .when(!bubbles, |row| row.hover(|row| row.bg(colors.list_hover)))
+        .when(!local, |row| row.on_mouse_down(MouseButton::Right, move |event, window, cx| {
             cx.stop_propagation();
             let _ = row_view.update(cx, |view, cx| {
                 view.open_message_menu(id, surface, None, event.position, window, cx);
             });
-        })
+        }))
         .when(selectable, |row| {
             row.on_mouse_move(move |event, _, cx| {
                 let _ = drag_view.update(cx, |view, cx| {
@@ -1711,134 +1859,138 @@ fn message_row(
                 });
             })
         })
-        .child(
+        .when(!bubble_on_right, |row| row.child(
             div()
                 .id("message-avatar-profile")
                 .w(px(32.))
                 .flex_shrink_0()
                 .relative()
-                .when_some(grouped_time, |avatar, time| {
+                .when_some(grouped_time.filter(|_| !bubbles && !visual_media_only), |avatar, time| {
                     avatar.child(div().absolute().right_0().top_0().w(px(46.))
                         .text_right().text_size(px(10.))
                         .text_color(colors.muted_foreground).whitespace_nowrap()
                         .invisible().group_hover("message-row", |style| style.visible())
                         .child(time))
                 })
-                .when(!grouped, |avatar| {
+                .when(show_avatar, |avatar| {
                     avatar
-                        .cursor_pointer()
-                        .on_click(open_author.clone())
-                        .child(workspace.person_avatar(
-                            name,
-                            workspace.author_avatar_source(
-                                &message.author_id,
-                                message.author_avatar_url.as_deref(),
-                            ),
-                            px(32.),
-                            view.downgrade(),
-                        ))
+                        // A normal flex child aligned to the bottom of the
+                        // row reserves exactly its natural height.
+                        .when(!local, |avatar| avatar.cursor_pointer().on_click(open_author.clone()))
+                        .child(div()
+                            .child(workspace.person_avatar(
+                                name,
+                                workspace.author_avatar_source(
+                                    &message.author_id,
+                                    message.author_avatar_url.as_deref(),
+                                ),
+                                px(32.),
+                                view.downgrade(),
+                            )))
                 }),
-        )
+        ))
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.0))
-                .when(!grouped, |body| {
-                    body.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new(("message-author", id))
-                                    .link()
-                                    .compact()
-                                    .p_0()
-                                    .min_w(px(0.0))
-                                    .h_auto()
-                                    .child(
-                                        div()
-                                            .min_w(px(0.0))
-                                            .truncate()
-                                            .when_some(author_color, |name, color| name.text_color(color))
-                                            .child(name.to_owned()),
-                                    )
-                                    .tooltip(tr("common.profile"))
-                                    .on_click(open_author),
-                            )
-                            .children(timestamp.map(|time| {
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(colors.muted_foreground)
-                                    .child(time)
-                            })),
-                    )
+                .when(!bubbles && !grouped, |body| {
+                    body.child(div().flex().items_center().gap_2().child(author_button())
+                        .children(timestamp.map(|time| {
+                            div().flex_shrink_0().text_xs().text_color(colors.muted_foreground).child(time)
+                        })))
                 })
                 .child(
                     div()
-                        .when(bubbles, |wrapper| wrapper.flex().items_start())
+                        .when(bubbles, |wrapper| wrapper.w_full().min_w(px(0.)).flex().items_start()
+                            .when(bubble_on_right, |wrapper| wrapper.justify_end()))
                     .child(div()
                         .min_w(px(0.)).max_w_full()
                         .when(bubbles, |body| {
-                            body.bg(colors.muted).rounded(theme.radius).px_3().py_2()
+                            let fraction = if bubble_media_width.is_some() { 0.96 } else { 0.88 };
+                            body.max_w(gpui::relative(fraction))
+                                .when_some(chat_width, |body, width| {
+                                    body.max_w(bubble_width_limit(width, bubble_on_right, fraction))
+                                })
+                                .flex().flex_col().gap_1().h_auto().flex_none()
+                                .when_some(bubble_media_width, |body, width| body.w(width))
                         })
-                        .when_some(
-                            replied_to.zip(reply_preview),
-                            |body, (target_id, description)| {
-                                body.child(
-                                    Button::new(("message-reply", id))
-                                        .ghost()
-                                        .compact()
-                                        .justify_start()
-                                        .tooltip(tr("messages.jump_to_original_message"))
-                                        .child(
-                                            div()
-                                                .min_w(px(0.0))
-                                                .truncate()
-                                                .text_xs()
-                                                .text_color(colors.muted_foreground)
-                                                .child(format!("↪ {description}")),
-                                        )
-                                        .on_click(move |_, _, cx| {
-                                            let _ = jump_view.update(cx, |view, cx| {
-                                                view.jump_in_history(history_view, target_id, cx);
-                                            });
-                                        }),
-                                )
-                            },
-                        )
-                        .when(selectable, |body| body.child(text))
-                        .when_some(invitation, |body, identifier| {
-                            body.child(invitation_card(identifier, id, surface, workspace, view.downgrade(), cx))
+                        .when(bubble_surface, |body| {
+                            body.bg(if own_bubble { colors.list_active } else { colors.muted })
+                                .rounded(theme.radius).overflow_hidden().px(bubble_padding).py_2()
+                                .when(grouped, |body| {
+                                    if bubble_on_right { body.rounded_tr(theme.radius * 0.4) }
+                                    else { body.rounded_tl(theme.radius * 0.4) }
+                                })
+                                .when(group_continues, |body| {
+                                    if bubble_on_right { body.rounded_br(theme.radius * 0.4) }
+                                    else { body.rounded_bl(theme.radius * 0.4) }
+                                })
                         })
-                        .children(message.media.iter().enumerate().map(|(index, media)| {
-                            super::attachments::media_card(
-                                media,
-                                super::media_player::Location {
-                                    surface,
-                                    message: id,
-                                    index,
-                                },
-                                view.downgrade(),
-                                workspace,
-                                previews.clone(),
-                                cx,
+                        .when(bubble_surface && !own_bubble && !grouped
+                            && (workspace.server_id_on_surface(surface).is_some()
+                                || workspace.home.is_group_dm(&message.channel_id)), |body| {
+                            body.child(div().flex().child(author_button()))
+                        })
+                        .when_some(reply_preview, |body, (target_id, author, snippet, thumbnail)| {
+                            let name = author.clone().unwrap_or_default();
+                            let inline_preview = author.map_or_else(|| snippet.clone(), |name| format!("{name}: {snippet}"));
+                            let thumbnail = thumbnail.map(|source| super::embeds::EmbedImage {
+                                source, view: view.downgrade(), width: 30., height: 30., blurred: false,
+                                frame: Some((30., 30.)), inspect: None, preview: Some(previews.clone()),
+                            });
+                            body.child(
+                                Button::new(("message-reply", id))
+                                    .ghost().compact().justify_start()
+                                    .tooltip(tr("messages.jump_to_original_message"))
+                                    .when(bubbles, |button| button.w_full().min_w(px(0.)).max_w_full().h_auto().p_0().overflow_hidden())
+                                    .child(if bubbles {
+                                        div().min_w(px(0.)).w_full().max_w_full().overflow_hidden().flex().items_center().gap_2()
+                                            .bg(colors.list_hover).rounded(theme.radius)
+                                            .border_l_2().border_color(colors.primary).px_2().py_1()
+                                            .children(thumbnail)
+                                            .child(div().flex_1().min_w(px(0.)).flex().flex_col()
+                                                .when(!name.is_empty(), |quote| quote.child(
+                                                    div().truncate().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).child(name)))
+                                                .child(div().truncate().text_xs().text_color(colors.muted_foreground).child(snippet)))
+                                            .into_any_element()
+                                    } else {
+                                        div().min_w(px(0.)).truncate().text_xs()
+                                            .text_color(colors.muted_foreground)
+                                            .child(format!("↪ {inline_preview}")).into_any_element()
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        let _ = jump_view.update(cx, |view, cx| {
+                                            view.jump_in_history(history_view, target_id, cx);
+                                        });
+                                    }),
                             )
-                        }))
+                        })
+                        .children(media)
+                        .when(has_text, |body| body.child(text))
+                        .when_some(invitation, |body, identifier| {
+                            body.child(invitation_card(identifier, id, surface, workspace, view.downgrade(), local, cx))
+                        })
+                        .children(inline_media)
                         .children(message.sticker_id.as_deref().map(|id| {
-                            super::chat_picker::render_sticker(id)
+                            div().when(sending, |body| body.opacity(0.65)).child(super::chat_picker::render_sticker(id))
                         }))
                         .children(message.embeds.iter().enumerate().map(|(index, embed)| {
-                            super::embeds::render_embed(
+                            div().when(sending, |body| body.opacity(0.65)).child(super::embeds::render_embed(
                                 embed,
                                 &format!("message-{id}-{index}"),
                                 view.downgrade(),
-                                Some((surface, id)),
+                                (!local).then_some((surface, id)),
                                 Some(previews.clone()),
-                            )
+                            ))
                         }))
-                        .when(message.edited_at.is_some(), |body| {
+                        .when_some(bubble_metadata.filter(|_| !metadata_in_text && !visual_media_only), |body, metadata| {
+                            body.child(div().min_w(px(0.)).max_w_full().h_auto().flex_none().text_right().text_xs().truncate()
+                                .text_color(colors.muted_foreground).child(metadata))
+                        })
+                        .when_some(outgoing.filter(|entry| !entry.sending), |body, entry| {
+                            body.child(outgoing_failure(view, &message.channel_id, entry, workspace.chat_live(surface), cx))
+                        })
+                        .when(!bubbles && message.edited_at.is_some(), |body| {
                             body.child(
                                 div()
                                     .text_xs()
@@ -1848,10 +2000,10 @@ fn message_row(
                         })),
             ),
         )
-        .child(message_toolbar(workspace, message, surface, menu_view, cx))
+        .when(!local, |row| row.child(message_toolbar(workspace, message, surface, menu_view, cx)))
         .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| {
             let viewport = window.content_mask().bounds;
-            previews.observe_position(index, bounds, viewport);
+            if !local { previews.observe_position(index, bounds, viewport); }
             if let Some(identifier) = invite_fetch.as_ref().filter(|_| bounds.intersects(&viewport)) {
                 if let Some(handle) = visibility_view.upgrade() {
                     let workspace = handle.read(cx);
@@ -1864,7 +2016,7 @@ fn message_row(
                     }
                 }
             }
-            if !super::read_state::row_is_readable(bounds, viewport) {
+            if local || !super::read_state::row_is_readable(bounds, viewport) {
                 return;
             }
             if main {
@@ -1885,6 +2037,11 @@ fn message_row(
             }
             visible.set(Some(visible.get().map_or(id, |previous| previous.max(id))));
         }).absolute().inset_0());
+    let send_nonce = message.client_nonce.as_deref().filter(|_| {
+        history.at_bottom && !history.browsing_history()
+            && workspace.session.as_ref().is_some_and(|session| session.user.id == message.author_id)
+    });
+    let row = animate_send(row, send_nonce, workspace, cx);
     // GPUI ListState sizes each item from its root element. Ensure the root
     // takes the whole chat width, not the intrinsic width of the message text.
     div()
@@ -1892,6 +2049,11 @@ fn message_row(
         .flex_col()
         .w_full()
         .min_w(px(0.0))
+        .when_some(day_label, |wrapper, label| {
+            wrapper.child(div().w_full().flex().justify_center().py_2().child(
+                div().px_2().py_1().text_xs().rounded(theme.radius)
+                    .bg(colors.muted).text_color(colors.muted_foreground).child(label)))
+        })
         .when(is_first_unread, |wrapper| {
             wrapper.child(
                 div()
@@ -2060,6 +2222,72 @@ pub(super) fn message_time(message: &Message) -> Option<DateTime<Local>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn outgoing_timestamp_is_stable_across_retries() {
+        let millis = 1_800_000_000_123u64;
+        let nonce = format!("p{:x}_abc_1", u128::from(millis) * 1_000_000 + 999);
+        assert_eq!(super::outgoing_timestamp(&nonce), Some(millis));
+        assert_eq!(super::outgoing_timestamp("legacy_nonce"), None);
+        assert_eq!(super::outgoing_timestamp("pnot_hex_1_2"), None);
+    }
+
+    #[test]
+    fn media_bubble_accounts_for_padding_and_the_avatar_column() {
+        let padding = gpui::px(super::BUBBLE_MEDIA_PADDING * 2.);
+        let preferred = gpui::px(super::super::media_player::CARD_WIDTH) + padding;
+        let wide = super::fit_media_bubble(preferred, Some(gpui::px(900.)), false);
+        assert_eq!(wide - padding, gpui::px(super::super::media_player::CARD_WIDTH));
+
+        let narrow = super::fit_media_bubble(preferred, Some(gpui::px(320.)), false);
+        let outgoing = super::fit_media_bubble(preferred, Some(gpui::px(320.)), true);
+        assert!(narrow <= gpui::px(320. - 72.));
+        assert!(outgoing <= gpui::px(320. - 32.));
+        assert!(narrow < outgoing);
+    }
+
+    #[test]
+    fn grouping_requires_a_matching_author_and_a_forward_gap_under_five_minutes() {
+        let first: postline_core::Message = serde_json::from_value(serde_json::json!({
+            "id": "1", "channelId": "chat", "authorId": "user",
+            "content": "message", "kind": "text", "ts": 1_800_000_000_000u64
+        })).unwrap();
+        let mut next = first.clone();
+        next.id = 2;
+        assert!(super::grouped_messages(&first, &next));
+        next.kind = "system_join".into();
+        assert!(!super::grouped_messages(&first, &next));
+        assert!(!super::grouped_messages(&next, &first));
+        next.kind = "text".into();
+        next.author_id = "other".into();
+        assert!(!super::grouped_messages(&first, &next));
+        next.author_id = first.author_id.clone();
+        next.ts = first.ts.map(|ts| ts + super::GROUP_INTERVAL_MS);
+        assert!(!super::grouped_messages(&first, &next));
+        next.ts = first.ts.map(|ts| ts - 1);
+        assert!(!super::grouped_messages(&first, &next));
+    }
+
+    #[test]
+    fn bubble_width_limits_reserve_the_avatar_and_edges() {
+        for width in [96., 160., 320., 620., 900.] {
+            let chat = gpui::px(width);
+            let left = super::bubble_width_limit(chat, false, 0.88);
+            let right = super::bubble_width_limit(chat, true, 0.88);
+            assert!(left > gpui::px(0.));
+            assert!(left < right);
+            assert!(left + gpui::px(72.) <= chat);
+            assert!(right + gpui::px(32.) <= chat);
+        }
+    }
+
+    #[test]
+    fn bubble_alignment_uses_the_chat_width() {
+        assert!(super::right_align_outgoing(Some(gpui::px(390.))));
+        assert!(super::right_align_outgoing(Some(gpui::px(620.))));
+        assert!(!super::right_align_outgoing(Some(gpui::px(621.))));
+        assert!(!super::right_align_outgoing(None));
+    }
+
     use super::valid_edit_content;
     use crate::workspace::MESSAGE_LIMIT;
 

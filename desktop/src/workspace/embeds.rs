@@ -598,10 +598,7 @@ impl Workspace {
                     .child(error.clone())
             }))
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
+                super::modals::settings_action_dock(cx)
                     .child(
                         Button::new("embed-cancel")
                             .ghost()

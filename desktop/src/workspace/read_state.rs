@@ -98,7 +98,7 @@ fn locate_unread(items: &[Message], has_older: bool, after: u64, me: &str) -> Un
     let start = items.partition_point(|message| message.id <= after);
     items[start..]
         .iter()
-        .position(|message| message.author_id != me)
+        .position(|message| !message.is_system_membership() && message.author_id != me)
         .map_or(UnreadLocation::None, |offset| UnreadLocation::Row(start + offset))
 }
 
@@ -208,7 +208,7 @@ impl Workspace {
         let after = self.known_read_id(view);
         let recent_unread = self.history(view).timeline.items().iter().rev()
             .take_while(|message| message.id > after)
-            .any(|message| message.author_id != me);
+            .any(|message| !message.is_system_membership() && message.author_id != me);
         let has_unread = recent_unread || self.read_channel_config(view)
             .is_some_and(|channel| channel.unread_count > 0);
         if has_unread {
@@ -335,7 +335,7 @@ impl Workspace {
                 return None;
             }
             Some(items.iter().rev().take_while(|message| message.id > after)
-                .filter(|message| message.author_id != *me).count() as u64)
+                .filter(|message| !message.is_system_membership() && message.author_id != *me).count() as u64)
         })
     }
 }
@@ -359,6 +359,16 @@ mod tests {
         let expanded = [message(3, "other"), message(6, "me"), message(7, "other"), message(8, "me")];
         assert_eq!(locate_unread(&expanded, true, 5, "me"), UnreadLocation::Row(2));
         assert_eq!(locate_unread(&expanded, false, 7, "me"), UnreadLocation::None);
+    }
+
+    #[test]
+    fn membership_events_never_become_the_unread_boundary() {
+        let mut joined = message(6, "other");
+        joined.kind = "system_join".into();
+        let mut left = message(7, "other");
+        left.kind = "system_leave".into();
+        assert_eq!(locate_unread(&[joined.clone(), left.clone()], false, 5, "me"), UnreadLocation::None);
+        assert_eq!(locate_unread(&[joined, left, message(8, "other")], false, 5, "me"), UnreadLocation::Row(2));
     }
 
     #[test]

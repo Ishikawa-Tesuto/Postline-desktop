@@ -1,4 +1,5 @@
 //! Paginated message history shared by the main chat and the voice popout.
+use std::cell::RefCell;
 use gpui::{px, Context, ListAlignment, ListOffset, ListState, Pixels};
 use postline_core::{Api, Delta, History, Session, Timeline, TimelineChange};
 
@@ -17,6 +18,7 @@ pub(super) enum HistoryRow {
     OlderGap,
     Message(usize),
     NewerGap,
+    Outgoing(usize),
 }
 
 // Stable, cheap geometry shared by the skeleton renderer and the approximate
@@ -104,6 +106,8 @@ pub(super) struct ChatHistory {
     through: Option<u64>,
     next_request: u64,
     pending: Option<Pending>,
+    // Presentation rows only, never part of Timeline or read receipts.
+    outgoing_rows: RefCell<Vec<(String, bool)>>,
 }
 
 impl ChatHistory {
@@ -123,6 +127,7 @@ impl ChatHistory {
             through: None,
             next_request: 0,
             pending: None,
+            outgoing_rows: RefCell::new(Vec::new()),
         }
     }
 
@@ -187,7 +192,22 @@ impl ChatHistory {
     fn messages_end(&self) -> usize { self.leading_rows() + self.timeline.items().len() }
 
     pub(super) fn list_len(&self) -> usize {
-        self.messages_end() + usize::from(self.browsing_history())
+        self.messages_end() + usize::from(self.browsing_history()) + self.outgoing_rows.borrow().len()
+    }
+
+    /// Sync the optimistic tail before constructing the List element. Gateway
+    /// and HTTP creates still splice only the confirmed message portion.
+    pub(super) fn sync_outgoing_rows(&self, entries: &[super::drafts::Outgoing]) {
+        let next: Vec<_> = entries.iter().map(|entry| (entry.nonce.clone(), entry.sending)).collect();
+        let mut current = self.outgoing_rows.borrow_mut();
+        if *current == next { return; }
+        let start = self.messages_end() + usize::from(self.browsing_history());
+        self.list.splice(start..start + current.len(), next.len());
+        *current = next;
+        // The last confirmed bubble may now be in the middle of a group.
+        if let Some(last) = self.timeline.items().len().checked_sub(1) {
+            self.refresh_row(last);
+        }
     }
 
     fn message_list_index(&self, index: usize) -> usize { self.leading_rows() + index }
@@ -199,6 +219,8 @@ impl ChatHistory {
             Some(HistoryRow::Message(index - self.leading_rows()))
         } else if index == self.messages_end() && self.browsing_history() {
             Some(HistoryRow::NewerGap)
+        } else if index < self.list_len() && !self.browsing_history() {
+            Some(HistoryRow::Outgoing(index - self.messages_end()))
         } else {
             None
         }
@@ -296,22 +318,27 @@ impl ChatHistory {
             }
         }
         if let Some(change) = self.timeline.apply(delta) {
-            let next = match change {
+            let (index, next) = match change {
                 TimelineChange::Insert(index) => {
                     let physical = self.message_list_index(index);
                     self.list.splice(physical..physical, 1);
-                    index + 1
+                    (index, index + 1)
                 }
                 TimelineChange::Update(index) => {
                     self.refresh_row(index);
-                    index + 1
+                    (index, index + 1)
                 }
                 TimelineChange::Remove(index) => {
                     let physical = self.message_list_index(index);
                     self.list.splice(physical..physical + 1, 0);
-                    index
+                    (index, index)
                 }
             };
+            // Bubbles place the avatar on the LAST row of a group. The
+            // previous row depends on its successor, not just its predecessor.
+            if let Some(previous) = index.checked_sub(1) {
+                self.refresh_row(previous);
+            }
             self.refresh_row(next);
         }
     }
@@ -363,6 +390,15 @@ impl ChatHistory {
                 if let Some(next) = next {
                     self.refresh_row(next);
                 }
+                // An inserted page can also change the previous group's end.
+                // The new indices are valid after all list splices have finished.
+                for &index in &inserted {
+                    if let Some(previous) = index.checked_sub(1) {
+                        if inserted.binary_search(&previous).is_err() {
+                            self.refresh_row(previous);
+                        }
+                    }
+                }
                 self.before = before.filter(|before| *before < cursor);
                 if had_gap && !self.has_older() {
                     self.list.splice(0..1, 0);
@@ -403,6 +439,9 @@ impl ChatHistory {
                     if let Some(TimelineChange::Insert(index)) = self.timeline.apply(Delta::Create(message)) {
                         let physical = self.message_list_index(index);
                         self.list.splice(physical..physical, 1);
+                        if let Some(previous) = index.checked_sub(1) {
+                            self.refresh_row(previous);
+                        }
                         self.refresh_row(index + 1);
                         inserted.push(index);
                     }
@@ -454,6 +493,7 @@ impl ChatHistory {
         self.through = through;
         self.failed_before = None;
         self.failed_after = None;
+        self.outgoing_rows.get_mut().clear();
         self.list.reset(self.list_len());
     }
 }
@@ -561,7 +601,10 @@ impl Workspace {
                 let Some(pending) = workspace.history_mut(view).take(id) else { return; };
                 let _perf = gpui::postline_perf::span("history.page_apply");
                 let result = match result {
-                    Ok(Ok(history)) => Ok(workspace.history_mut(view).apply_page(history, pending)),
+                    Ok(Ok(history)) => {
+                        workspace.reconcile_outbox_history(&history.items, cx);
+                        Ok(workspace.history_mut(view).apply_page(history, pending))
+                    },
                     Ok(Err(error)) if matches!(request, Request::Before(_) | Request::After(_)) => {
                         Err(crate::locale::tf!("app.history", error = error))
                     }
@@ -640,6 +683,50 @@ mod tests {
     fn complete(history: &mut ChatHistory, request: u64, page: History) -> Applied {
         let pending = history.take(request).unwrap();
         history.apply_page(page, pending)
+    }
+
+    #[test]
+    fn optimistic_tail_is_replaced_by_confirmed_rows_without_duplicate_timeline_entries() {
+        let mut history = ChatHistory::new(px(240.));
+        history.reset(page([10, 11]));
+        let entry = super::super::drafts::Outgoing { nonce: "local".into(), sending: true, ..Default::default() };
+        history.sync_outgoing_rows(std::slice::from_ref(&entry));
+        assert_eq!(history.row(2), Some(HistoryRow::Outgoing(0)));
+        assert_eq!(history.list.item_count(), 3);
+        assert_eq!(ids(&history), vec![10, 11]);
+        history.scroll_to_message(0, px(7.));
+        let mut confirmed = message(12);
+        confirmed.client_nonce = Some(entry.nonce.clone());
+        history.apply_delta(Delta::Create(confirmed.clone()));
+        history.sync_outgoing_rows(&[]);
+        assert_eq!(history.row(2), Some(HistoryRow::Message(2)));
+        assert_eq!(history.list.item_count(), 3);
+        assert_eq!(ids(&history), vec![10, 11, 12]);
+        assert_eq!(history.bookmark_offset().item_ix, 0);
+        assert_eq!(history.bookmark_offset().offset_in_item, px(7.));
+        history.apply_delta(Delta::Create(confirmed));
+        assert_eq!(history.list.item_count(), 3);
+        assert_eq!(ids(&history), vec![10, 11, 12]);
+    }
+
+    #[test]
+    fn optimistic_tail_can_be_removed_or_reset_without_altering_history() {
+        let mut history = ChatHistory::new(px(240.));
+        history.reset(page([1]));
+        let mut entry = super::super::drafts::Outgoing { nonce: "retry".into(), sending: true, ..Default::default() };
+        history.sync_outgoing_rows(std::slice::from_ref(&entry));
+        entry.sending = false;
+        history.sync_outgoing_rows(std::slice::from_ref(&entry));
+        assert_eq!(history.list.item_count(), 2);
+        entry.sending = true;
+        history.sync_outgoing_rows(std::slice::from_ref(&entry));
+        assert_eq!(history.row(1), Some(HistoryRow::Outgoing(0)));
+        history.sync_outgoing_rows(&[]);
+        assert_eq!(history.list.item_count(), 1);
+        history.sync_outgoing_rows(&[entry]);
+        history.clear();
+        assert_eq!(history.list_len(), 0);
+        assert_eq!(history.list.item_count(), 0);
     }
 
     #[test]

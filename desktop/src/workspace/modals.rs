@@ -71,6 +71,7 @@ pub(super) enum ModalContent {
     ServerSettings(ServerSettings),
     Layout(LayoutDialog),
     DeleteMessage(u64),
+    ServerRemoval(super::server_settings::ServerRemoval),
     Settings(SettingsTab),
     Proxy,
     ManageAccounts,
@@ -330,19 +331,38 @@ pub(super) fn entity_settings(
     window: &Window,
     cx: &Context<Workspace>,
 ) -> impl IntoElement {
+    entity_settings_with_footer(tabs, body, None, width, window, cx)
+}
+
+/// The action dock is a sibling of the scroll viewport, not a child of it.
+pub(super) fn settings_action_dock(cx: &Context<Workspace>) -> gpui::Div {
     let theme = Theme::global(cx);
-    let framed = tabs.is_some();
+    // Keep the border inside its parent's paint bounds even when scaled or
+    // when the dock wraps. The bottom clearance also separates it from the
+    // rounded modal frame. Only the scrolling pane owns a content mask.
+    div().w_full().min_w(px(0.)).flex().flex_wrap().justify_end().items_center().gap_2()
+        .mb_1().p_2().rounded(theme.radius).border_1().border_color(theme.colors.border)
+        .bg(theme.colors.sidebar).flex_shrink_0()
+}
+
+pub(super) fn entity_settings_with_footer(
+    tabs: Option<impl IntoElement>, body: impl IntoElement, footer: Option<AnyElement>,
+    width: f32, window: &Window, cx: &Context<Workspace>,
+) -> impl IntoElement {
+    let theme = Theme::global(cx);
+    let has_tabs = tabs.is_some();
+    let framed = has_tabs || footer.is_some();
     let rem = f32::from(window.rem_size());
     let gap = rem * 0.75;
     // Reserve room for actual form controls before keeping a sidebar.
-    let wide = framed && settings_wide(width, rem);
+    let wide = has_tabs && settings_wide(width, rem);
     let nav_width = if wide { 205. } else { width };
     let pane_width = if wide { width - nav_width - gap } else { width };
-    let content_width = if framed { settings_content_width(width, rem) } else { width };
+    let content_width = if has_tabs { settings_content_width(width, rem) } else if framed { (width - rem * 0.5).max(0.) } else { width };
     let compact_tabs_height = (f32::from(window.viewport_size().height) * 0.23).min(160.);
     div()
         .w(px(width)).min_w(px(0.)).flex().gap_3()
-        .when(framed, |shell| shell.h_full().min_h(px(0.)).overflow_hidden())
+        .when(framed, |shell| shell.h_full().min_h(px(0.)))
         .when(!wide, |shell| shell.flex_col())
         .when_some(tabs, |shell, tabs| {
             shell.child(
@@ -358,13 +378,16 @@ pub(super) fn entity_settings(
             )
         })
         .child(
-            div().id("entity-settings-body").w(px(pane_width)).min_w(px(0.))
+            div().w(px(pane_width)).min_w(px(0.)).min_h(px(0.))
                 .when(wide, |pane| pane.h_full().flex_shrink_0())
                 .when(framed && !wide, |pane| pane.flex_1())
-                .when(framed, |pane| pane.min_h(px(0.)).overflow_y_scroll().overflow_x_hidden().pr_2().pb_6())
-                .flex().flex_col()
-                .child(div().w(px(content_width)).min_w(px(content_width))
-                    .flex().flex_col().flex_shrink_0().child(body)),
+                .flex().flex_col().gap_2()
+                .child(div().id("entity-settings-body").w_full().min_w(px(0.))
+                    .when(framed, |pane| pane.flex_1().min_h(px(0.)).overflow_y_scroll().overflow_x_hidden().pr_2().pb_3())
+                    .flex().flex_col()
+                    .child(div().w(px(content_width)).min_w(px(content_width))
+                        .flex().flex_col().flex_shrink_0().child(body)))
+                .children(footer),
         )
 }
 
@@ -441,12 +464,14 @@ impl Workspace {
             return;
         }
         if self.profile_editor.is_some() && !self.profile_busy() && self.artwork.is_none() {
+            if self.block_close_for_profile_draft(cx) { return; }
             self.profile_editor = None;
             cx.notify();
             return;
         }
         if self.server_action_pending
             || self.delete_pending
+            || self.server_removal_pending()
             || self.server_settings_pending()
             || self.layout_dialog_pending()
             || self.profile_busy()
@@ -462,11 +487,12 @@ impl Workspace {
         }
         if let Some(ModalContent::ServerSettings(settings)) =
             self.modal.as_mut().map(|modal| &mut modal.content) {
-            if settings.block_close_for_unsaved_rules(cx) {
+            if settings.block_close_for_unsaved_changes(cx) {
                 cx.notify();
                 return;
             }
         }
+        if self.block_close_for_unsaved_layout(cx) { return; }
         let Some(modal) = &mut self.modal else { return };
         if modal.motion.closing() {
             return;
@@ -542,6 +568,7 @@ impl Workspace {
         };
         if self.server_action_pending
             || self.delete_pending
+            || self.server_removal_pending()
             || self.server_settings_pending()
             || self.layout_dialog_pending()
             || self.profile_busy()
@@ -592,17 +619,24 @@ impl Workspace {
                 .server_settings_body(settings, window, cx)
                 .into_any_element(),
             ModalContent::Settings(tab) => self.settings_body(*tab, window, cx).into_any_element(),
-            ModalContent::Proxy => self.proxy_body(cx).into_any_element(),
+            ModalContent::Proxy => self.proxy_dialog_body(window, cx).into_any_element(),
             ModalContent::ManageAccounts => self.manage_accounts_body(cx).into_any_element(),
             ModalContent::DeleteMessage(_) => self.delete_message_body(cx).into_any_element(),
+            ModalContent::ServerRemoval(removal) => self.server_removal_body(removal, cx).into_any_element(),
             ModalContent::Profile {
                 card,
                 own,
                 user_id,
                 scope,
-            } => self
-                .profile_body(card, *own, user_id, scope, window, cx)
-                .into_any_element(),
+            } => {
+                let body = self.profile_body(card, *own, user_id, scope, window, cx);
+                if self.profile_editor.is_some() {
+                    div().h_full().min_h(px(0.)).flex().flex_col().gap_2()
+                        .child(div().id("profile-editor-scroll").flex_1().min_h(px(0.))
+                            .overflow_y_scroll().overflow_x_hidden().child(body))
+                        .child(self.profile_editor_actions(cx)).into_any_element()
+                } else { body.into_any_element() }
+            },
         };
         Some(body)
     }
@@ -616,7 +650,8 @@ impl Workspace {
         let modal = self.modal.as_ref()?;
         let framed = self.artwork.is_none()
             && match &modal.content {
-                ModalContent::Layout(dialog) => dialog.channel_settings(),
+                ModalContent::Layout(dialog) => dialog.editing_existing(),
+                ModalContent::Profile { .. } => self.profile_editor.is_some(),
                 ModalContent::ServerSettings(_)
                 | ModalContent::Search
                 | ModalContent::Settings(_)
@@ -630,7 +665,7 @@ impl Workspace {
         // previews. Measure their natural height instead of reserving space
         // for the largest state. The animation still only changes paint.
         let fit_server_content = self.artwork.is_none()
-            && matches!(&modal.content, ModalContent::ServerAction);
+            && matches!(&modal.content, ModalContent::ServerAction | ModalContent::ServerRemoval(_));
         let available_height = (f32::from(window.viewport_size().height)
             - 2. * f32::from(window.rem_size())).max(0.);
         // Other modal dimensions stay constant throughout the animation.
@@ -662,6 +697,7 @@ impl Workspace {
                 ModalContent::Proxy => (tr("proxy.network"), 560.0, 560.0),
                 ModalContent::ManageAccounts => (tr("accounts.manage"), 610.0, 510.0),
                 ModalContent::DeleteMessage(_) => (tr("settings.delete_message"), 420.0, 145.0),
+                ModalContent::ServerRemoval(removal) => (tr(removal.title()), 460.0, 180.0),
                 ModalContent::Profile { own, .. } => (
                     if *own {
                         tr("settings.my_profile")
@@ -690,6 +726,7 @@ impl Workspace {
         };
         let can_dismiss = !self.server_action_pending
             && !self.delete_pending
+            && !self.server_removal_pending()
             && !self.server_settings_pending()
             && !self.layout_dialog_pending()
             && !self.profile_busy()
@@ -737,6 +774,9 @@ impl Workspace {
                     }
                     // The chooser has no default action. Do not send a message
                     // or submit a stale server form behind the modal.
+                    cx.stop_propagation();
+                } else if matches!(view.modal.as_ref().map(|modal| &modal.content), Some(ModalContent::ServerRemoval(_))) {
+                    // Destructive operations require an explicit button activation.
                     cx.stop_propagation();
                 } else if matches!(
                     view.modal.as_ref().map(|modal| &modal.content),
@@ -1170,7 +1210,8 @@ impl Workspace {
             SettingsTab::About => content.child(self.about_body(cx)),
         };
 
-        let result = entity_settings(
+        let footer = (selected == SettingsTab::Network).then(|| self.proxy_action_dock(cx).into_any_element());
+        let result = entity_settings_with_footer(
             Some(tabs),
             motion::reveal(
                 content.when(save_error, |body| {
@@ -1185,6 +1226,7 @@ impl Workspace {
                 options.animate_modals,
                 cx,
             ),
+            footer,
             modal_inner_width(window, 870.),
             window,
             cx,
@@ -1397,6 +1439,7 @@ impl Workspace {
     ) {
         if self.server_action_pending
             || self.delete_pending
+            || self.server_removal_pending()
             || self.server_settings_pending()
             || self.layout_dialog_pending()
             || self.profile_busy()

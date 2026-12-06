@@ -1123,37 +1123,6 @@ impl Workspace {
                                 cx.notify();
                             }))
                     })))
-                    .child(div().flex_1())
-                    .child(
-                        controls::icon_action(
-                            "theme-reset",
-                            tr("themes.reset_changes"),
-                            ROTATE_LEFT,
-                        )
-                        .disabled(busy || !dirty)
-                        .on_click(
-                            cx.listener(|view, _, window, cx| {
-                                view.reset_workshop_draft(window, cx)
-                            }),
-                        ),
-                    )
-                    .child(
-                        controls::labelled_action(
-                            "theme-apply",
-                            if busy {
-                                tr("themes.saving")
-                            } else {
-                                tr("themes.save_and_apply")
-                            },
-                        )
-                        .primary()
-                        .disabled(busy || validation.is_some())
-                        .on_click(
-                            cx.listener(|view, _, window, cx| {
-                                view.apply_workshop_theme(window, cx)
-                            }),
-                        ),
-                    )
             )
             .when(
                 state.delete_target.as_deref() == Some(state.selected.as_str()),
@@ -1218,6 +1187,11 @@ impl Workspace {
                     .text_color(colors.muted_foreground)
                     .child(message.clone())
             }))
+            .child(super::modals::settings_action_dock(cx)
+                .child(controls::labelled_action("theme-reset", tr("common.reset")).ghost()
+                    .disabled(busy || !dirty).on_click(cx.listener(|view, _, window, cx| view.reset_workshop_draft(window, cx))))
+                .child(controls::labelled_action("theme-apply", if busy { tr("themes.saving") } else { tr("themes.save_and_apply") })
+                    .primary().disabled(busy || validation.is_some()).on_click(cx.listener(|view, _, window, cx| view.apply_workshop_theme(window, cx)))))
             .into_any_element()
     }
     fn frame_preview(&self, document: &Document, dark: bool) -> impl IntoElement {

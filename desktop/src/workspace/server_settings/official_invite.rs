@@ -192,11 +192,6 @@ impl Workspace {
         .when(settings.official_confirm_delete, |section| section.child(
             div().text_sm().child(tr("invitations.delete_confirmation"))))
         .child(div().flex().flex_wrap().gap_2()
-            .child(super::super::controls::labelled_action("official-invite-save", tr("common.save"))
-                .primary().disabled(busy || slug.is_empty() || !settings.official_loaded ||
-                    !settings.has_unsaved_official_invite(cx))
-                .on_click(cx.listener(|view, _, window, cx|
-                    view.save_official_invite(window, cx))))
             .when(saved.is_some(), |actions| actions.child(
                 super::super::controls::labelled_action("official-invite-copy", tr("invitations.copy_link"))
                     .disabled(busy)

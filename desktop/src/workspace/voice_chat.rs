@@ -499,7 +499,8 @@ impl Workspace {
                     .on_click(cx.listener(|view, _, _, cx| view.close_floating_voice_chat(cx)))))
             .child(div().id("floating-voice-history").relative().flex_1().min_h(px(0.0)).flex().flex_col()
                 .when(self.voice_chat.live && self.voice_chat.history.timeline.items().is_empty()
-                    && !self.voice_chat.history.has_older() && !self.voice_chat.history.browsing_history(), |list| list.child(div().p_4().text_sm()
+                    && !self.voice_chat.history.has_older() && !self.voice_chat.history.browsing_history()
+                    && self.history_outgoing(HistoryView::VoiceChat, cx).is_empty(), |list| list.child(div().p_4().text_sm()
                     .text_color(colors.muted_foreground).child(tr("messages.no_messages_yet"))))
                 .child(self.history_list(HistoryView::VoiceChat, cx))
                 .when(self.voice_chat.history.browsing_history(), |area| {
@@ -509,7 +510,7 @@ impl Workspace {
                 panel.child(render::notice(error.clone(), colors.danger))
             })
             .when_some(self.voice_chat.channel_id.as_deref(), |panel, id| {
-                panel.child(self.outgoing_panel(id, self.voice_chat.live, cx))
+                panel.child(self.outgoing_panel(id, HistoryView::VoiceChat, self.voice_chat.live, cx))
                     .child(self.composer(Surface::VoiceChat, id, cx))
             })
             .children(RESIZE_HANDLES.into_iter().enumerate().map(|(index, edges)| {

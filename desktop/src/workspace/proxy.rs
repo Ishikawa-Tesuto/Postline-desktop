@@ -143,6 +143,33 @@ impl Workspace {
         cx.notify();
     }
 
+    fn reset_proxy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = self.proxy.saved.clone();
+        self.proxy.mode = saved.mode;
+        self.proxy.host.update(cx, |i,cx| i.set_value(saved.host, window, cx));
+        self.proxy.port.update(cx, |i,cx| i.set_value(if saved.port == 0 { String::new() } else { saved.port.to_string() }, window, cx));
+        self.proxy.username.update(cx, |i,cx| i.set_value(saved.username, window, cx));
+        self.proxy.password.update(cx, |i,cx| i.set_value(saved.password, window, cx));
+        self.proxy.error = None; self.proxy.status = None; cx.notify();
+    }
+
+    pub(super) fn proxy_action_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        super::modals::settings_action_dock(cx)
+            .child(Button::new("proxy-reset").ghost().label(tr("common.reset"))
+                .on_click(cx.listener(|view, _, window, cx| view.reset_proxy(window, cx))))
+            .child(Button::new("proxy-apply").primary().label(tr("proxy.apply"))
+                .on_click(cx.listener(|view, _, window, cx| view.apply_proxy(window, cx))))
+    }
+
+    pub(super) fn proxy_dialog_body(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui::prelude::*;
+        let width = super::modals::modal_inner_width(window, 560.);
+        div().flex().flex_col().gap_2().h_full().min_h(px(0.))
+            .child(div().id("proxy-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().overflow_x_hidden()
+                .child(div().w(px(width)).child(self.proxy_body(cx))))
+            .child(self.proxy_action_dock(cx))
+    }
+
     pub(super) fn proxy_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let custom = matches!(self.proxy.mode, ProxyMode::Http | ProxyMode::Socks5);
@@ -182,8 +209,6 @@ impl Workspace {
                 .text_color(colors.muted_foreground).child(tr("proxy.system_hint"))))
             .children(self.proxy.error.iter().map(|error| div().text_sm().text_color(colors.danger).child(error.clone())))
             .children(self.proxy.status.iter().map(|text| div().text_sm().text_color(colors.success).child(text.clone())))
-            .child(div().flex().justify_end().gap_2()
-                .child(Button::new("proxy-apply").primary().label(tr("proxy.apply"))
-                    .on_click(cx.listener(|view, _, window, cx| view.apply_proxy(window, cx)))))
+
     }
 }

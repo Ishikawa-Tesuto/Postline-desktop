@@ -27,6 +27,14 @@ pub(super) enum ArtworkTarget {
     ProfileBanner,
 }
 
+/// Keep the entire toolbar and footer visible before allocating crop space.
+fn artwork_preview_height(viewport: f32, width: f32, rem: f32, has_error: bool) -> f32 {
+    let panel_height = (viewport - 2. * rem).min(510. * rem / 16.);
+    // The width breakpoint scales with text and controls, not physical pixels.
+    let reserved = (if width >= 22. * rem { 14. } else { 18. } + if has_error { 3. } else { 0. }) * rem;
+    (panel_height - reserved).clamp(1., (310. * rem / 16.).max(1.))
+}
+
 impl ArtworkTarget {
     fn dimensions(self) -> (u32, u32) {
         match self {
@@ -546,7 +554,8 @@ impl Workspace {
         let (out_w, out_h) = editor.target.dimensions();
         let viewport = window.viewport_size();
         let width = super::modals::modal_inner_width(window, 500.).clamp(1., 430.);
-        let height = (f32::from(viewport.height) - 250.).clamp(120., 310.);
+        let rem = f32::from(window.rem_size());
+        let height = artwork_preview_height(f32::from(viewport.height), width, rem, self.artwork_error.is_some());
         let square = out_w == out_h;
         let round = square && super::people::rounded_portraits(cx);
         let ratio = out_w as f32 / out_h as f32;
@@ -562,10 +571,11 @@ impl Workspace {
         div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             .child(
                 div()
                     .id("artwork-preview")
+                    .flex_shrink_0()
                     .mx_auto()
                     .relative()
                     .overflow_hidden()
@@ -730,6 +740,14 @@ impl Workspace {
 mod tests {
     use super::*;
     use image::{GenericImageView, RgbImage};
+
+    #[test]
+    fn preview_leaves_room_for_both_toolbars() {
+        assert_eq!(artwork_preview_height(519., 408., 16., false), 263.);
+        assert!(artwork_preview_height(519., 250., 16., false) < 263.);
+        assert!(artwork_preview_height(519., 408., 16., true) < 263.);
+        assert_eq!(artwork_preview_height(100., 100., 16., false), 1.);
+    }
 
     #[test]
     fn crop_pan_rotation_and_flip_preserve_the_target_ratio() {

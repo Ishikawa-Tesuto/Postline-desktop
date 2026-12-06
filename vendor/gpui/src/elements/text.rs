@@ -1,9 +1,9 @@
 use crate::{
     ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
-    HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
+    HighlightStyle, Hsla, ShapedLine, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
     TextRun, TextStyle, TooltipId, WhiteSpace, Window, WrappedLine, WrappedLineLayout,
-    register_tooltip_mouse_handlers, set_tooltip_on_window,
+    point, px, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
 use smallvec::SmallVec;
@@ -36,7 +36,7 @@ impl Element for &'static str {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut state = TextLayout::default();
-        let layout_id = state.layout(SharedString::from(*self), None, window, cx);
+        let layout_id = state.layout(SharedString::from(*self), None, None, window, cx);
         (layout_id, state)
     }
 
@@ -102,7 +102,7 @@ impl Element for SharedString {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut state = TextLayout::default();
-        let layout_id = state.layout(self.clone(), None, window, cx);
+        let layout_id = state.layout(self.clone(), None, None, window, cx);
         (layout_id, state)
     }
 
@@ -149,6 +149,7 @@ pub struct StyledText {
     text: SharedString,
     runs: Option<Vec<TextRun>>,
     delayed_highlights: Option<Vec<(Range<usize>, HighlightStyle)>>,
+    trailing_label: Option<(SharedString, Hsla)>,
     layout: TextLayout,
 }
 
@@ -159,8 +160,17 @@ impl StyledText {
             text: text.into(),
             runs: None,
             delayed_highlights: None,
+            trailing_label: None,
             layout: TextLayout::default(),
         }
+    }
+
+    /// Place a small, single-line annotation at the end of the last visual
+    /// line or below it if it would overlap. The annotation is excluded from
+    /// text selection and indexing.
+    pub fn with_trailing_label(mut self, text: impl Into<SharedString>, color: Hsla) -> Self {
+        self.trailing_label = Some((text.into(), color));
+        self
     }
 
     /// Get the layout for this element. This can be used to map indices to pixels and vice versa.
@@ -269,7 +279,7 @@ impl Element for StyledText {
             })
         });
 
-        let layout_id = self.layout.layout(self.text.clone(), runs, window, cx);
+        let layout_id = self.layout.layout(self.text.clone(), runs, self.trailing_label.take(), window, cx);
         (layout_id, ())
     }
 
@@ -319,6 +329,22 @@ struct TextLayoutInner {
     truncate_width: Option<Pixels>,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
+    trailing_label: Option<ShapedLine>,
+}
+
+fn trailing_label_geometry(
+    widest_line: Pixels,
+    last_line: Pixels,
+    label_width: Pixels,
+    available: Option<Pixels>,
+) -> (Pixels, bool) {
+    let line_with_label = (last_line + px(8.) + label_width).ceil();
+    let expanded = widest_line.max(line_with_label);
+    if let Some(limit) = available {
+        (expanded.min(limit), line_with_label > limit)
+    } else {
+        (expanded, false)
+    }
 }
 
 impl TextLayout {
@@ -326,6 +352,7 @@ impl TextLayout {
         &self,
         text: SharedString,
         runs: Option<Vec<TextRun>>,
+        trailing_label: Option<(SharedString, Hsla)>,
         window: &mut Window,
         _: &mut App,
     ) -> LayoutId {
@@ -417,6 +444,7 @@ impl TextLayout {
                         truncate_width,
                         size: Some(Size::default()),
                         bounds: None,
+                        trailing_label: None,
                     });
                     return Size::default();
                 };
@@ -428,6 +456,23 @@ impl TextLayout {
                     size.width = size.width.max(line_size.width).ceil();
                 }
 
+                let trailing_label = trailing_label.as_ref().map(|(text, color)| {
+                    let mut run = text_style.to_run(text.len());
+                    run.color = *color;
+                    window.text_system().shape_line(text.clone(), font_size * 0.75, &[run], None)
+                });
+                if let Some(label) = trailing_label.as_ref() {
+                    let last_width = lines.last().and_then(|line| {
+                        line.position_for_index(line.len(), line_height)
+                    }).map_or(px(0.), |end| end.x.max(px(0.)));
+                    let (width, on_new_line) =
+                        trailing_label_geometry(size.width, last_width, label.width, wrap_width);
+                    size.width = width;
+                    if on_new_line {
+                        size.height += line_height;
+                    }
+                }
+
                 element_state.0.borrow_mut().replace(TextLayoutInner {
                     lines,
                     len,
@@ -436,6 +481,7 @@ impl TextLayout {
                     truncate_width,
                     size: Some(size),
                     bounds: None,
+                    trailing_label,
                 });
 
                 size
@@ -486,6 +532,15 @@ impl TextLayout {
             )
             .log_err();
             line_origin.y += line.size(line_height).height;
+        }
+        if let Some(label) = element_state.trailing_label.as_ref() {
+            let origin = point(
+                (bounds.right() - label.width).max(bounds.left()),
+                bounds.bottom() - line_height,
+            );
+            window.with_content_mask(Some(crate::ContentMask { bounds }), |window| {
+                label.paint(origin, line_height, window, cx).log_err();
+            });
         }
     }
 
@@ -920,5 +975,34 @@ impl IntoElement for InteractiveText {
 
     fn into_element(self) -> Self::Element {
         self
+    }
+}
+
+#[cfg(test)]
+mod trailing_label_tests {
+    use super::*;
+
+    #[test]
+    fn label_expands_short_text_without_adding_a_line() {
+        assert_eq!(
+            trailing_label_geometry(px(60.), px(60.), px(40.), Some(px(200.))),
+            (px(108.), false),
+        );
+    }
+
+    #[test]
+    fn label_wraps_only_if_the_last_line_has_no_room() {
+        assert_eq!(
+            trailing_label_geometry(px(160.), px(70.), px(40.), Some(px(160.))),
+            (px(160.), false),
+        );
+        assert_eq!(
+            trailing_label_geometry(px(160.), px(125.), px(40.), Some(px(160.))),
+            (px(160.), true),
+        );
+        assert_eq!(
+            trailing_label_geometry(px(80.), px(80.), px(40.), Some(px(110.))),
+            (px(110.), true),
+        );
     }
 }

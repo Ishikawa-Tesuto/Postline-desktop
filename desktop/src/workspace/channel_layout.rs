@@ -50,6 +50,23 @@ pub(super) struct LayoutDialog {
     error: Option<String>,
     roles: Vec<Role>,
     overwrites: Vec<ChannelOverwrite>,
+    access_loaded: bool,
+    access_changes: Vec<PermissionDraft>,
+}
+
+#[derive(Clone)]
+struct PermissionDraft {
+    role: String,
+    key: &'static str,
+    expected: &'static str,
+    state: &'static str,
+}
+
+fn permission_state(overwrites: &[ChannelOverwrite], role: &str, key: &str) -> &'static str {
+    let entry = overwrites.iter().find(|entry| entry.target_type == "role" && entry.target_id == role);
+    if entry.is_some_and(|e| e.allow.get(key).and_then(|v| v.as_bool()) == Some(true)) { "allow" }
+    else if entry.is_some_and(|e| e.deny.get(key).and_then(|v| v.as_bool()) == Some(true)) { "deny" }
+    else { "default" }
 }
 
 enum AccessChange {
@@ -74,6 +91,20 @@ impl LayoutDialog {
             LayoutAction::DeleteChannel(_) | LayoutAction::DeleteCategory(_) => 190.0,
             LayoutAction::Access(_) => 700.0,
         }
+    }
+
+    fn dirty(&self, cx: &Context<Workspace>) -> bool {
+        if let LayoutAction::Category(Some(category)) = &self.action { return self.name.read(cx).value().trim() != category.name; }
+        let LayoutAction::Channel(Some(channel)) = &self.action else { return false; };
+        self.name.read(cx).value().trim() != channel.name
+            || self.icon.read(cx).value().trim() != channel.icon.as_deref().unwrap_or("")
+            || self.topic.read(cx).value().trim() != channel.topic.as_deref().unwrap_or("")
+            || self.category != channel.category_id || self.private != channel.is_private
+            || !self.access_changes.is_empty()
+    }
+
+    pub(super) fn editing_existing(&self) -> bool {
+        matches!(self.action, LayoutAction::Channel(Some(_)) | LayoutAction::Category(Some(_)))
     }
 
     pub(super) fn channel_settings(&self) -> bool {
@@ -290,6 +321,11 @@ impl Workspace {
                 .auto_grow(3, 6)
                 .default_value(topic)
         });
+        for input in [&name, &icon, &topic] {
+            cx.subscribe(input, |_, _, event: &gpui_component::input::InputEvent, cx| {
+                if matches!(event, gpui_component::input::InputEvent::Change) { cx.notify(); }
+            }).detach();
+        }
         self.open_modal(
             ModalContent::Layout(LayoutDialog {
                 action: match action {
@@ -309,6 +345,8 @@ impl Workspace {
                 error: None,
                 roles: Vec::new(),
                 overwrites: Vec::new(),
+                access_loaded: false,
+                access_changes: Vec::new(),
             }),
             window,
             cx,
@@ -330,6 +368,10 @@ impl Workspace {
     }
 
     pub(super) fn submit_layout_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.modal.as_ref().map(|modal| &modal.content), Some(ModalContent::Layout(d)) if d.access_tab) {
+            self.save_access_draft(window, cx);
+            return;
+        }
         if !self.can_manage_channels() {
             return;
         }
@@ -344,7 +386,7 @@ impl Workspace {
         let Some(dialog) = self.layout_dialog_mut().filter(|dialog| !dialog.pending) else {
             return;
         };
-        if dialog.access_tab {
+        if dialog.access_tab || (dialog.editing_existing() && !dialog.dirty(cx)) {
             return;
         }
         let name = dialog.name.read(cx).value().trim().to_owned();
@@ -454,6 +496,18 @@ impl Workspace {
                 dialog.pending = false;
                 match result {
                     Ok(preferred) => {
+                        if let LayoutAction::Channel(Some(channel)) = &mut dialog.action {
+                            channel.name = dialog.name.read(cx).value().trim().to_owned();
+                            let icon = dialog.icon.read(cx).value().trim().to_owned();
+                            let topic = dialog.topic.read(cx).value().trim().to_owned();
+                            channel.icon = (!icon.is_empty()).then_some(icon);
+                            channel.topic = (!topic.is_empty()).then_some(topic);
+                            channel.category_id = dialog.category.clone();
+                            channel.is_private = dialog.private;
+                        }
+                        if let LayoutAction::Category(Some(category)) = &mut dialog.action {
+                            category.name = dialog.name.read(cx).value().trim().to_owned();
+                        }
                         view.close_modal(window, cx);
                         view.reload_layout(preferred, window, cx);
                     }
@@ -470,112 +524,113 @@ impl Workspace {
         self.update_role_access(None, window, cx);
     }
 
-    fn update_role_access(
-        &mut self,
-        change: Option<AccessChange>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.can_change_channel_access()
-            || (matches!(change, Some(AccessChange::Private(_))) && !self.can_manage_channels())
-        {
-            return;
+    pub(super) fn block_close_for_unsaved_layout(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(dialog) = self.layout_dialog_mut() else { return false; };
+        if !dialog.dirty(cx) { return false; }
+        dialog.error = Some(tr("settings.unsaved_changes").into()); cx.notify(); true
+    }
+
+    fn reset_layout_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.layout_dialog_mut().filter(|d| !d.pending) else { return; };
+        if let LayoutAction::Category(Some(category)) = &dialog.action {
+            dialog.name.update(cx, |i,cx| i.set_value(category.name.clone(), window,cx));
+            dialog.error = None; cx.notify(); return;
         }
-        let (Some(session), Some(server)) = (self.session.clone(), self.server.as_ref()) else {
-            return;
-        };
+        let LayoutAction::Channel(Some(channel)) = &dialog.action else { return; };
+        dialog.name.update(cx, |i,cx| i.set_value(channel.name.clone(), window,cx));
+        dialog.icon.update(cx, |i,cx| i.set_value(channel.icon.clone().unwrap_or_default(), window,cx));
+        dialog.topic.update(cx, |i,cx| i.set_value(channel.topic.clone().unwrap_or_default(), window,cx));
+        dialog.category = channel.category_id.clone();
+        dialog.private = channel.is_private;
+        dialog.access_changes.clear(); dialog.error = None; cx.notify();
+    }
+
+    fn update_role_access(&mut self, change: Option<AccessChange>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_change_channel_access()
+            || (matches!(change, Some(AccessChange::Private(_))) && !self.can_manage_channels()) { return; }
+        if let Some(change) = change {
+            let Some(dialog) = self.layout_dialog_mut().filter(|d| !d.pending && d.access_loaded) else { return; };
+            match change {
+                AccessChange::Private(value) => dialog.private = value,
+                AccessChange::Permission(role, key, state) => {
+                    let expected = permission_state(&dialog.overwrites, &role, key);
+                    dialog.access_changes.retain(|d| d.role != role || d.key != key);
+                    if expected != state { dialog.access_changes.push(PermissionDraft { role, key, expected, state }); }
+                }
+            }
+            dialog.error = None; cx.notify(); return;
+        }
+        let (Some(session), Some(server)) = (self.session.clone(), self.server.as_ref()) else { return; };
         let server_id = server.id.clone();
         let revision = self.server_revision;
-        let Some(sequence) = self.modal.as_ref().map(|modal| modal.sequence) else {
-            return;
-        };
-        let Some(dialog) = self.layout_dialog_mut().filter(|dialog| !dialog.pending) else {
-            return;
-        };
-        let channel_id = match &dialog.action {
-            LayoutAction::Channel(channel) => channel.as_ref().map(|channel| channel.id.clone()),
-            _ => return,
-        };
-        dialog.pending = true;
-        dialog.error = None;
+        let Some(sequence) = self.modal.as_ref().map(|m| m.sequence) else { return; };
+        let Some(dialog) = self.layout_dialog_mut().filter(|d| !d.pending) else { return; };
+        let channel_id = match &dialog.action { LayoutAction::Channel(c) => c.as_ref().map(|c| c.id.clone()), _ => return };
+        dialog.pending = true; dialog.access_loaded = false; dialog.error = None;
         let api = self.api.clone();
-        let privacy = match change {
-            Some(AccessChange::Private(private)) => Some(private),
-            _ => None,
-        };
         let request = self.runtime.spawn(async move {
-            if let Some(channel_id) = channel_id {
-                if let Some(private) = privacy {
-                    api.set_channel_private(&session, &channel_id, private)
-                        .await?;
-                    return Ok(None);
-                }
-                if let Some(AccessChange::Permission(role, permission, state)) = change {
-                    api.change_channel_role_permission(
-                        &session,
-                        &channel_id,
-                        &role,
-                        permission,
-                        state,
-                    )
-                    .await?;
-                }
-                tokio::try_join!(
-                    api.server_roles(&session, &server_id),
-                    api.channel_overwrites(&session, &channel_id)
-                )
-                .map(Some)
-            } else {
-                Ok(Some((
-                    api.server_roles(&session, &server_id).await?,
-                    Vec::new(),
-                )))
-            }
+            if let Some(id) = channel_id { tokio::try_join!(api.server_roles(&session, &server_id), api.channel_overwrites(&session, &id)) }
+            else { Ok((api.server_roles(&session, &server_id).await?, Vec::new())) }
         });
         cx.spawn_in(window, async move |view, cx| {
-            let result = request
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|result| result);
-            let _ = view.update_in(cx, |view, window, cx| {
-                if revision != view.server_revision
-                    || view.modal.as_ref().map(|modal| modal.sequence) != Some(sequence)
-                {
-                    return;
-                }
-                let Some(dialog) = view.layout_dialog_mut() else {
-                    return;
-                };
+            let result = request.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = view.update_in(cx, |view, _, cx| {
+                if revision != view.server_revision || view.modal.as_ref().map(|m| m.sequence) != Some(sequence) { return; }
+                let Some(dialog) = view.layout_dialog_mut() else { return; };
                 dialog.pending = false;
                 match result {
-                    Ok(Some((roles, overwrites))) => {
-                        dialog.roles = roles;
-                        dialog.overwrites = overwrites;
-                    }
-                    Ok(None) => {
-                        if let Some(private) = privacy {
-                            dialog.private = private;
-                            if let LayoutAction::Channel(Some(channel)) = &mut dialog.action {
-                                channel.is_private = private;
-                            }
-                        }
-                        view.reload_layout(None, window, cx);
-                    }
-                    Err(error) => dialog.error = Some(error.to_string()),
+                    Ok((roles, overwrites)) => { dialog.roles = roles; dialog.overwrites = overwrites; dialog.access_loaded = true; }
+                    Err(error) => { dialog.access_loaded = false; dialog.error = Some(error.to_string()); }
                 }
                 cx.notify();
             });
-        })
-        .detach();
-        cx.notify();
+        }).detach(); cx.notify();
+    }
+
+    fn save_access_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_change_channel_access() { return; }
+        let Some(session) = self.session.clone() else { return; };
+        let revision = self.server_revision;
+        let Some(sequence) = self.modal.as_ref().map(|m| m.sequence) else { return; };
+        let Some(dialog) = self.layout_dialog_mut().filter(|d| !d.pending && d.access_loaded) else { return; };
+        let LayoutAction::Channel(Some(channel)) = &dialog.action else { return; };
+        let id = channel.id.clone();
+        let privacy = (dialog.private != channel.is_private).then(|| serde_json::json!({"expected":channel.is_private,"value":dialog.private}));
+        let changes: Vec<_> = dialog.access_changes.iter().map(|d| serde_json::json!({"roleId":d.role,"permission":d.key,"expected":d.expected,"state":d.state})).collect();
+        if privacy.is_none() && changes.is_empty() { return; }
+        dialog.pending = true; dialog.error = None;
+        let api = self.api.clone();
+        let request = self.runtime.spawn(async move { api.save_channel_access(&session, &id, serde_json::json!({"privacy":privacy,"changes":changes})).await });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = request.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = view.update_in(cx, |view, window, cx| {
+                if revision != view.server_revision || view.modal.as_ref().map(|m| m.sequence) != Some(sequence) { return; }
+                let Some(dialog) = view.layout_dialog_mut() else { return; };
+                dialog.pending = false;
+                match result {
+                    Ok(overwrites) => {
+                        dialog.overwrites = overwrites; dialog.access_changes.clear();
+                        if let LayoutAction::Channel(Some(channel)) = &mut dialog.action { channel.is_private = dialog.private; }
+                        view.reload_layout(None, window, cx);
+                    }
+                    Err(error) => dialog.error = Some(if postline_core::auth_error_code(&error) == Some("CHANNEL_ACCESS_CHANGED") {
+                        tr("channels.access_conflict").into()
+                    } else { error.to_string() }),
+                }
+                cx.notify();
+            });
+        }).detach(); cx.notify();
     }
 
     fn channel_access_body(
         &self,
         dialog: &LayoutDialog,
+        width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
+        let wide = width >= 480.;
+        let rights_width = if wide { (width - 130. - 32.).max(0.) } else { width };
         let selected = dialog.selected_role.as_deref();
         let everyone = self
             .server
@@ -593,6 +648,7 @@ impl Workspace {
             })
             .or_else(|| dialog.roles.first());
         let panel = div()
+            .w_full().min_w(gpui::px(0.))
             .flex()
             .flex_col()
             .gap_3()
@@ -601,10 +657,11 @@ impl Workspace {
                     .flex()
                     .justify_between()
                     .items_center()
-                    .gap_3()
+                    .gap_3().p_3().border_1().border_color(colors.border)
+                    .rounded(Theme::global(cx).radius).bg(colors.sidebar)
                     .child(
                         div()
-                            .flex()
+                            .flex().flex_1().min_w(gpui::px(0.))
                             .flex_col()
                             .gap_1()
                             .child(tr("channels.private_channel"))
@@ -619,7 +676,7 @@ impl Workspace {
                     .child(
                         Switch::new("edit-channel-privacy")
                             .checked(dialog.private)
-                            .disabled(dialog.pending || !self.can_manage_channels())
+                            .disabled(dialog.pending || !dialog.access_loaded || !self.can_manage_channels())
                             .on_click(cx.listener(|view, value, window, cx| {
                                 view.update_role_access(
                                     Some(AccessChange::Private(*value)),
@@ -635,6 +692,11 @@ impl Workspace {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(tr("channels.role_permissions")),
             );
+        if !dialog.access_loaded {
+            return panel.child(Button::new("reload-channel-access").label(tr("common.refresh"))
+                .disabled(dialog.pending).on_click(cx.listener(|view, _, window, cx| view.load_role_access(window, cx))))
+                .into_any_element();
+        }
         let Some(role) = role else {
             return panel
                 .child(if dialog.pending {
@@ -644,20 +706,16 @@ impl Workspace {
                 })
                 .into_any_element();
         };
-        let override_for_role = dialog
-            .overwrites
-            .iter()
-            .find(|entry| entry.target_type == "role" && entry.target_id == role.id);
         let selected_id = role.id.clone();
         let nav = div()
             .id("channel-role-list")
             .flex()
             .flex_col()
             .gap_1()
-            .w(gpui::px(130.))
-            .max_w(gpui::relative(0.36))
+            .when(wide, |nav| nav.w(gpui::px(130.)))
+            .when(!wide, |nav| nav.w_full())
             .flex_shrink_0()
-            .max_h(gpui::px(320.))
+            .max_h(gpui::px(if wide { 320. } else { 110. }))
             .overflow_y_scroll()
             .children(dialog.roles.iter().map(|role| {
                 let id = role.id.clone();
@@ -681,7 +739,7 @@ impl Workspace {
                     }))
             }));
         let rights = div()
-            .flex_1()
+            .w(gpui::px(rights_width)).flex_shrink_0()
             .min_w(gpui::px(0.))
             .flex()
             .flex_col()
@@ -711,44 +769,40 @@ impl Workspace {
                 ]
                 .into_iter()
                 .map(|(key, label, details)| {
-                    let enabled = |allow: bool| {
-                        override_for_role.is_some_and(|entry| {
-                            (if allow { &entry.allow } else { &entry.deny })
-                                .get(key)
-                                .and_then(|value| value.as_bool())
-                                == Some(true)
-                        })
-                    };
-                    let (allow, deny) = (enabled(true), enabled(false));
+                    let state = dialog.access_changes.iter().find(|d| d.role == selected_id && d.key == key)
+                        .map(|d| d.state).unwrap_or_else(|| permission_state(&dialog.overwrites, &selected_id, key));
+                    let (allow, deny) = (state == "allow", state == "deny");
                     div()
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .pb_2()
+                        .pb_3()
                         .border_b_1()
                         .border_color(colors.border)
-                        .child(div().text_sm().child(label))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(colors.muted_foreground)
-                                .child(details),
-                        )
-                        .child(
-                            div().flex().flex_wrap().gap_1().children(
+                        .when(key == "viewChannel" || key == "sendMessages", |group| group.child(
+                            div().font_weight(gpui::FontWeight::SEMIBOLD).child(tr(if key == "viewChannel" { "channels.general_permissions" } else { "channels.message_permissions" }))))
+                        .child(div().flex().gap_2().items_center().when(!wide, |row| row.flex_col().items_start())
+                            .child(div().flex().flex_col().flex_1().min_w(gpui::px(0.)).gap_1()
+                                .child(div().text_sm().child(label))
+                                .child(div().text_xs().text_color(colors.muted_foreground).child(details)))
+                            .child(div().flex().flex_shrink_0().gap_1().children(
                                 [
-                                    ("deny", tr("channels.deny"), deny),
-                                    ("default", tr("common.default"), !allow && !deny),
-                                    ("allow", tr("channels.allow"), allow),
+                                    ("deny", tr("channels.deny"), "×", deny),
+                                    ("default", tr("common.default"), "/", !allow && !deny),
+                                    ("allow", tr("channels.allow"), "✓", allow),
                                 ]
                                 .into_iter()
-                                .map(|(state, label, active)| {
+                                .map(|(state, label, symbol, active)| {
                                     let id = selected_id.clone();
                                     Button::new(SharedString::from(format!("{key}-{state}")))
                                         .ghost()
-                                        .label(label)
+                                        .label(symbol)
+                                        .icon_only()
+                                        .tooltip(label)
                                         .selected(active)
-                                        .disabled(dialog.pending || active)
+                                        .disabled(dialog.pending)
+                                        .when(active && state == "deny", |b| b.danger())
+                                        .when(active && state == "allow", |b| b.primary())
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             view.update_role_access(
                                                 Some(AccessChange::Permission(
@@ -761,12 +815,12 @@ impl Workspace {
                                             );
                                         }))
                                 }),
-                            ),
+                            )),
                         )
                 }),
             );
         panel
-            .child(div().flex().items_start().gap_3().child(nav).child(rights))
+            .child(div().flex().items_start().gap_3().when(!wide, |row| row.flex_col()).child(nav).child(rights))
             .into_any_element()
     }
 
@@ -960,7 +1014,7 @@ impl Workspace {
                             .label(tr("common.delete"))
                             .disabled(pending)
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.open_layout_editor(delete.clone(), window, cx)
+                                if !view.block_close_for_unsaved_layout(cx) { view.open_layout_editor(delete.clone(), window, cx); }
                             })),
                     );
                 }
@@ -978,7 +1032,8 @@ impl Workspace {
                 ))
             }
             LayoutAction::Access(_) => {
-                body = body.child(self.channel_access_body(dialog, cx));
+                let width = super::modals::settings_content_width(super::modals::modal_inner_width(window, 880.), f32::from(window.rem_size()));
+                body = body.child(self.channel_access_body(dialog, width, cx));
             }
         }
         let deleting = matches!(
@@ -986,14 +1041,15 @@ impl Workspace {
             LayoutAction::DeleteChannel(_) | LayoutAction::DeleteCategory(_)
         );
         let access = dialog.access_tab;
-        let form = body
+        let form = div().w_full().min_w(gpui::px(0.)).flex().flex_col().gap_3()
             .children(dialog.error.as_ref().map(|error| {
                 div()
                     .text_sm()
                     .text_color(colors.danger)
                     .child(error.clone())
             }))
-            .child(
+            .child(body)
+            .when(!dialog.editing_existing(), |body| body.child(
                 div()
                     .flex()
                     .justify_end()
@@ -1036,7 +1092,7 @@ impl Workspace {
                                 })),
                         )
                     }),
-            );
+            ));
         let tabs = if let LayoutAction::Channel(Some(channel)) = &dialog.action {
             let delete = channel.clone();
             Some(
@@ -1061,6 +1117,10 @@ impl Workspace {
                                 .disabled(pending)
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     if let Some(dialog) = view.layout_dialog_mut() {
+                                        if dialog.access_tab == access { return; }
+                                        if dialog.dirty(cx) {
+                                            dialog.error = Some(tr("settings.unsaved_changes").into()); cx.notify(); return;
+                                        }
                                         dialog.access_tab = access;
                                         dialog.error = None;
                                         if access {
@@ -1087,6 +1147,7 @@ impl Workspace {
                                         .label(tr("channels.delete_channel_2"))
                                         .disabled(pending)
                                         .on_click(cx.listener(move |view, _, window, cx| {
+                                            if view.block_close_for_unsaved_layout(cx) { return; }
                                             view.open_layout_editor(
                                                 LayoutAction::DeleteChannel(delete.clone()),
                                                 window,
@@ -1100,7 +1161,14 @@ impl Workspace {
         } else {
             None
         };
-        super::modals::entity_settings(tabs, form, super::modals::modal_inner_width(window, if dialog.channel_settings() { 880. } else { 520. }), window, cx)
+        let footer = dialog.editing_existing().then(||
+            super::modals::settings_action_dock(cx)
+                .child(Button::new("reset-channel").ghost().label(tr("common.reset")).disabled(pending || !dialog.dirty(cx))
+                    .on_click(cx.listener(|view, _, window, cx| view.reset_layout_draft(window, cx))))
+                .child(Button::new("save-channel").primary().label(tr("common.save")).disabled(pending || !dialog.dirty(cx))
+                    .on_click(cx.listener(|view, _, window, cx| view.submit_layout_editor(window, cx))))
+                .into_any_element());
+        super::modals::entity_settings_with_footer(tabs, form, footer, super::modals::modal_inner_width(window, if dialog.channel_settings() { 880. } else { 520. }), window, cx)
     }
 
     pub(super) fn create_channel_in(

@@ -660,6 +660,7 @@ impl Workspace {
         self.own_effective_presence = None;
         self.server_cache = Default::default();
         self.load_account_drafts();
+        self.restore_local_attachment_previews(cx);
         self.start_global_presence(window, cx);
         self.restore_inactive_accounts(cx);
         for server in &servers {
@@ -967,6 +968,7 @@ impl Workspace {
         self.notifications = super::notifications::Notifications::default();
         self.drafts.clear();
         self.outbox.clear();
+        self.recent_sends.clear();
         self.draft_revision = 0;
         self.search.generation += 1;
         self.search.loading = false;

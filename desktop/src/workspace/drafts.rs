@@ -93,6 +93,70 @@ fn draft_path(user_id: &str) -> Option<PathBuf> {
     )
 }
 
+// A local attachment is represented in the existing persisted draft/outbox Media
+// list by an opaque, client-only source. It must be resolved before Api::send.
+const LOCAL_PREFIX: &str = "postline-local:";
+
+pub(super) fn is_local_media(source: &str) -> bool { source.starts_with(LOCAL_PREFIX) }
+
+fn local_id(source: &str) -> Option<&str> {
+    let id = source.strip_prefix(LOCAL_PREFIX)?;
+    (!id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).then_some(id)
+}
+
+fn local_path(draft: &std::path::Path, source: &str) -> Option<PathBuf> {
+    Some(draft.with_extension("attachments").join(format!("{}.bin", local_id(source)?)))
+}
+
+pub(super) fn stage_local_media(user_id: &str, bytes: &[u8]) -> anyhow::Result<String> {
+    let draft = draft_path(user_id).ok_or_else(|| anyhow::anyhow!("{}", tr("messages.could_not_send")))?;
+    stage_local_media_at(&draft, bytes)
+}
+
+fn stage_local_media_at(draft: &std::path::Path, bytes: &[u8]) -> anyhow::Result<String> {
+    anyhow::ensure!(!bytes.is_empty() && bytes.len() as u64 <= postline_core::ATTACHMENT_LIMIT,
+        tr("attachments.file_size_limit"));
+    let source = format!("{LOCAL_PREFIX}{}", next_nonce());
+    let path = local_path(draft, &source).ok_or_else(|| anyhow::anyhow!("{}", tr("messages.could_not_send")))?;
+    let folder = path.parent().expect("local attachment folder");
+    fs::create_dir_all(folder)?;
+    let mut temp = tempfile::NamedTempFile::new_in(folder)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(&path).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    fs::File::open(folder)?.sync_all()?;
+    Ok(source)
+}
+
+pub(super) fn read_local_media(user_id: &str, media: &postline_core::Media) -> anyhow::Result<Vec<u8>> {
+    let draft = draft_path(user_id).ok_or_else(|| anyhow::anyhow!("{}", tr("messages.could_not_send")))?;
+    read_local_media_at(&draft, media)
+}
+
+fn read_local_media_at(draft: &std::path::Path, media: &postline_core::Media) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+    let path = local_path(draft, media.source()).ok_or_else(|| anyhow::anyhow!("{}", tr("messages.could_not_send")))?;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(postline_core::ATTACHMENT_LIMIT + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(!bytes.is_empty() && bytes.len() as u64 == media.size
+        && media.size <= postline_core::ATTACHMENT_LIMIT, tr("attachments.file_size_limit"));
+    Ok(bytes)
+}
+
+pub(super) fn remove_local_media(user_id: &str, source: &str) {
+    if let Some(path) = draft_path(user_id).and_then(|draft| local_path(&draft, source)) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn local_sources(file: &DraftFile) -> std::collections::HashSet<String> {
+    file.drafts.values().flat_map(|draft| draft.media.iter())
+        .chain(file.outbox.values().flatten().flat_map(|entry| entry.media.iter()))
+        .filter(|media| local_id(media.source()).is_some())
+        .map(|media| media.source().to_owned()).collect()
+}
+
 fn read_file(user_id: &str) -> DraftFile {
     let Some(path) = draft_path(user_id) else {
         return DraftFile::default();
@@ -162,6 +226,8 @@ impl DraftWriter {
             .parent()
             .ok_or_else(|| std::io::Error::other("invalid draft folder"))?;
         fs::create_dir_all(folder)?;
+        let previous = fs::read(&request.path).ok()
+            .and_then(|bytes| serde_json::from_slice::<DraftFile>(&bytes).ok());
         let mut temp = tempfile::NamedTempFile::new_in(folder)?;
         serde_json::to_writer(&mut temp, &request.file).map_err(std::io::Error::other)?;
         temp.flush()?;
@@ -170,6 +236,14 @@ impl DraftWriter {
         committed.insert(request.path.clone(), request.revision);
         #[cfg(unix)]
         fs::File::open(folder)?.sync_all()?;
+        if let Some(previous) = previous {
+            let retained = local_sources(&request.file);
+            for source in local_sources(&previous).difference(&retained) {
+                if let Some(path) = local_path(&request.path, source) {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -187,11 +261,15 @@ impl Workspace {
         self.drafts = file.drafts;
         self.embed_drafts = file.embeds;
         self.outbox = file.outbox;
-        // A crash or shutdown leaves an uncertain delivery, not a new message.
+        // A process restart leaves an uncertain delivery. Reopening a window
+        // in the same process, however, may have a live background request.
+        let session = self.session.as_ref();
+        let background = &self.background;
         for items in self.outbox.values_mut() {
             for item in items.iter_mut() {
-                item.sending = false;
-                item.error = Some(tr("app.delivery_is_unknown_you_can_retry_safely").into());
+                item.sending = session.is_some_and(|session|
+                    background.outgoing_in_flight(session, &item.nonce));
+                item.error = if item.sending { None } else { Some(tr("app.delivery_is_unknown_you_can_retry_safely").into()) };
             }
         }
         self.draft_revision = 0;
@@ -342,6 +420,37 @@ mod tests {
                 HashMap::new()
             },
         }
+    }
+
+    #[test]
+    fn staged_bytes_survive_draft_to_outbox_and_are_removed_after_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("account.json");
+        let data = b"original attachment bytes";
+        let source = stage_local_media_at(&path, data).unwrap();
+        let media = postline_core::Media { url: source.clone(), size: data.len() as u64,
+            original_name: "写真.png".into(), spoiler: true, ..Default::default() };
+        assert_eq!(read_local_media_at(&path, &media).unwrap(), data);
+        let writer = DraftWriter::default();
+        let mut file = DraftFile::default();
+        file.drafts.insert("channel".into(), DraftEntry { media: vec![media.clone()], ..Default::default() });
+        writer.commit(writer.ticket(path.clone(), file)).unwrap();
+        let mut file = DraftFile::default();
+        file.outbox.insert("channel".into(), vec![Outgoing { nonce: "send".into(), media: vec![media.clone()], ..Default::default() }]);
+        writer.commit(writer.ticket(path.clone(), file)).unwrap();
+        assert_eq!(read_local_media_at(&path, &media).unwrap(), data);
+        writer.commit(writer.ticket(path.clone(), DraftFile::default())).unwrap();
+        assert!(!local_path(&path, &source).unwrap().exists());
+    }
+
+    #[test]
+    fn local_media_ids_cannot_escape_account_folder() {
+        let path = std::path::Path::new("account.json");
+        for source in ["postline-local:../secret", "postline-local:/etc/passwd", "postline-local:", "postline-local:..\\secret", "/uploads/media/file"] {
+            assert!(local_path(path, source).is_none(), "{source}");
+        }
+        assert_eq!(local_path(path, "postline-local:p12_34").unwrap(),
+            PathBuf::from("account.attachments").join("p12_34.bin"));
     }
 
     #[test]

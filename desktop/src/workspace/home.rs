@@ -193,6 +193,10 @@ impl Home {
         self.folder_busy = false;
     }
 
+    pub(super) fn is_group_dm(&self, channel_id: &str) -> bool {
+        self.dms.iter().any(|dm| dm.id == channel_id && dm.is_group)
+    }
+
     pub(super) fn find_dm(&self, channel_id: &str) -> Option<DirectMessage> {
         self.dms.iter().find(|dm| dm.id == channel_id).cloned()
     }

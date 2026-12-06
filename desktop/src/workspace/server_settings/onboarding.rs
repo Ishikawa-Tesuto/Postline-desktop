@@ -213,7 +213,7 @@ impl Workspace {
                     .child(tr("onboarding.loading")))
                 .child(super::super::controls::labelled_action(
                     "reload-server-onboarding", tr("onboarding.reload")
-                ).disabled(pending).on_click(cx.listener(|view, _, window, cx| {
+                ).disabled(pending || settings.has_unsaved_onboarding() || settings.has_unsaved_official_invite(cx)).on_click(cx.listener(|view, _, window, cx| {
                     view.load_onboarding_settings(window, cx)
                 })))
                 .into_any_element();
@@ -289,7 +289,6 @@ impl Workspace {
         );
 
         let known_delay = [0, DAY, 7 * DAY, 30 * DAY].contains(&edited.reapply_delay_ms);
-        let changed = settings.has_unsaved_onboarding();
         div()
             .w_full().min_w(px(0.)).flex().flex_col().gap_4()
             .child(super::super::modals::settings_page_intro(
@@ -336,13 +335,7 @@ impl Workspace {
                     "reload-onboarding", tr("onboarding.reload")
                 ).disabled(pending).on_click(cx.listener(|view, _, window, cx| {
                     view.load_onboarding_settings(window, cx)
-                })))
-                .child(super::super::controls::labelled_action(
-                    "save-onboarding", if pending { tr("common.saving") } else { tr("common.save") }
-                ).primary().disabled(pending || !changed)
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.save_onboarding_settings(window, cx)
-                    }))))
+                }))))
             .into_any_element()
     }
 }
