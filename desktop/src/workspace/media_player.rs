@@ -10,7 +10,7 @@ use super::{
 use crate::{appearance::AppearancePreferences, locale::tr, server_icons as icons};
 use gpui::{
     canvas, div, point, prelude::*, px, App, Bounds, Context, Corners, Div, Entity, FocusHandle,
-    ObjectFit, Pixels, Render, RenderImage, Subscription, Task, Visibility, WeakEntity, Window,
+    MouseButton, ObjectFit, Pixels, Render, RenderImage, Subscription, Task, Visibility, WeakEntity, Window,
 };
 use gpui_component::{
     button::ButtonVariants,
@@ -96,6 +96,8 @@ pub(super) struct Player {
     geometry: VideoGeometry,
     video_controls: Option<VideoControls>,
     keyboard_controls: bool,
+    controls_held: bool,
+    seek_held: bool,
 }
 
 impl gpui::EventEmitter<Action> for Player {}
@@ -493,15 +495,18 @@ fn video_control_background(
 fn video_download(button: crate::ui::controls::Button, cx: &App) -> gpui::Stateful<Div> {
     let theme = Theme::global(cx);
     let inset = px(4.).max(overlay_inset(crate::appearance::themes::media_radius(cx)));
-    div()
+    let mut overlay = div()
         .id("media-download-overlay")
+        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation())
         .absolute()
         .top(inset)
         .right(inset)
         .bg(theme.colors.sidebar.opacity(0.88))
         .rounded(theme.radius)
-        .child(button.size(px(26.)).min_w(px(26.)))
+        .child(button.size(px(26.)).min_w(px(26.)));
+    overlay.interactivity().on_any_mouse_up(|_, _, cx| cx.stop_propagation());
+    overlay
 }
 
 fn video_overlay(mut element: gpui::Stateful<Div>, keyboard: bool) -> gpui::Stateful<Div> {
@@ -773,6 +778,8 @@ impl Player {
             geometry,
             video_controls: None,
             keyboard_controls: false,
+            controls_held: false,
+            seek_held: false,
         }
     }
 
@@ -803,7 +810,8 @@ impl Player {
             runtime.spawn(async move { cache.playable(&api, &session, &source).await });
         self.download = Some(download.abort_handle());
         if format.kind == Kind::Video {
-            cx.observe_window_activation(window, |player, window, _| {
+            cx.observe_window_activation(window, |player, window, cx| {
+                if !window.is_window_active() { player.release_controls(cx); }
                 player.send(Command::VideoVisible(window.is_window_active()));
             }).detach();
         }
@@ -842,7 +850,7 @@ impl Player {
         };
         let (status, frame) = worker.snapshot();
         let changed = status != self.status || frame.is_some();
-        if (status.time, status.duration) != (self.status.time, self.status.duration) {
+        if !self.seek_held && (status.time, status.duration) != (self.status.time, self.status.duration) {
             let percent = if status.duration > 0. {
                 (100. * status.time / status.duration).clamp(0., 100.) as f32
             } else {
@@ -930,6 +938,14 @@ impl Player {
         }
     }
 
+    fn release_controls(&mut self, cx: &mut Context<Self>) {
+        if self.controls_held || self.seek_held {
+            self.controls_held = false;
+            self.seek_held = false;
+            cx.notify();
+        }
+    }
+
     fn controls(&self, layout: VideoControls, viewport: Option<VideoViewport>, cx: &Context<Self>) -> gpui::Stateful<Div> {
         let theme = Theme::global(cx);
         let video = self.kind == Kind::Video;
@@ -953,8 +969,23 @@ impl Player {
         } else {
             tr("media_player.expand_video")
         };
-        div()
+        let mut row = div()
             .id("media-controls")
+            // GPUI suppresses group_hover while a drag is active. Capture the
+            // press before Slider handles it; keep the overlay alive until up.
+            .capture_any_mouse_down(cx.listener(|player, event: &gpui::MouseDownEvent, _, cx| {
+                if event.button == MouseButton::Left && !player.controls_held {
+                    player.controls_held = true;
+                    cx.notify();
+                }
+            }))
+            .capture_any_mouse_up(cx.listener(|player, event: &gpui::MouseUpEvent, _, cx| {
+                if event.button == MouseButton::Left { player.release_controls(cx); }
+            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|player, _, _, cx| player.release_controls(cx)))
+            // Do not let the video click-target behind the controls record a
+            // press/release. Child buttons and slider handlers run first.
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
             .w_full()
             .flex_shrink_0()
@@ -997,6 +1028,13 @@ impl Player {
             .child(
                 div()
                     .id("playback-position")
+                    .px(px(8.))
+                    .capture_any_mouse_down(cx.listener(|player, event: &gpui::MouseDownEvent, _, cx| {
+                        if event.button == MouseButton::Left {
+                            player.seek_held = true;
+                            cx.notify();
+                        }
+                    }))
                     .flex_1()
                     .min_w(px(0.))
                     .h(px(22.))
@@ -1054,6 +1092,7 @@ impl Player {
                     div()
                         .id("media-volume")
                         .w(px(54.))
+                        .px(px(8.))
                         .h(px(22.))
                         .flex()
                         .items_center()
@@ -1079,7 +1118,9 @@ impl Player {
                             cx.emit(Action::Resize);
                         })),
                 )
-            })
+            });
+        row.interactivity().on_any_mouse_up(|_, _, cx| cx.stop_propagation());
+        row
     }
 
     fn adjust_volume(&self, delta: f32, window: &mut Window, cx: &mut Context<Self>) {
@@ -1133,7 +1174,7 @@ impl Player {
                 };
                 VideoControls::for_width(width)
             });
-            let keyboard = self.keyboard_controls && self.focus.contains_focused(window, cx);
+            let keyboard = self.controls_held || (self.keyboard_controls && self.focus.contains_focused(window, cx));
             let player = cx.weak_entity();
             // Capture actual prepaint bounds, not decoded image dimensions or
             // viewport guesses. The toolbar canvas reads them in the paint pass.
@@ -1263,11 +1304,16 @@ impl Drop for Player {
 
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !window.is_window_active() {
+            self.controls_held = false;
+            self.seek_held = false;
+        }
         let layer = div()
             .id("attachment-player")
             .track_focus(&self.focus)
             .key_context("PostlineAttachmentPlayer")
-            .on_mouse_move(cx.listener(|player, _, _, cx| {
+            .on_mouse_move(cx.listener(|player, event: &gpui::MouseMoveEvent, _, cx| {
+                if event.pressed_button != Some(MouseButton::Left) { player.release_controls(cx); }
                 if player.keyboard_controls {
                     player.keyboard_controls = false;
                     cx.notify();

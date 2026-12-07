@@ -9,7 +9,7 @@ use gpui::{
     EventEmitter, FocusHandle, Focusable, KeyBinding, Pixels, Render, SharedString, WeakEntity,
     Window,
 };
-use gpui_component::{Icon, Theme};
+use gpui_component::{slider::{Slider, SliderEvent, SliderState, SliderValue}, Icon, Theme};
 use crate::appearance::themes::{MotionKind, PreviewStyle};
 use std::rc::Rc;
 
@@ -42,6 +42,7 @@ pub(crate) struct Item {
     submenu: Option<Entity<Menu>>,
     separator: bool,
     heading: bool,
+    slider: Option<Entity<SliderState>>,
 }
 impl Item {
     pub fn new(label: impl Into<SharedString>) -> Self {
@@ -56,6 +57,7 @@ impl Item {
             submenu: None,
             separator: false,
             heading: false,
+            slider: None,
         }
     }
     pub fn submenu(label: impl Into<SharedString>, menu: Entity<Menu>) -> Self {
@@ -69,6 +71,10 @@ impl Item {
             heading: true,
             ..Self::new(label)
         }
+    }
+    /// An embedded control is not a menu action and must never dismiss the menu.
+    pub fn slider(label: impl Into<SharedString>, state: Entity<SliderState>) -> Self {
+        Self { slider: Some(state), ..Self::new(label) }
     }
     pub fn separator() -> Self {
         Self {
@@ -100,8 +106,11 @@ impl Item {
         self.handler = Some(Rc::new(f));
         self
     }
-    fn enabled(&self) -> bool {
+    fn selectable(&self) -> bool {
         !self.disabled && !self.separator && !self.heading
+    }
+    fn enabled(&self) -> bool {
+        self.selectable() && self.slider.is_none()
     }
 }
 pub(crate) struct Menu {
@@ -127,7 +136,7 @@ impl Menu {
         build: impl FnOnce(Self, &mut Window, &mut Context<Self>) -> Self,
     ) -> Entity<Self> {
         cx.new(|cx| {
-            build(
+            let menu = build(
                 Self {
                     focus: cx.focus_handle(),
                     items: vec![],
@@ -145,7 +154,11 @@ impl Menu {
                 },
                 window,
                 cx,
-            )
+            );
+            for slider in menu.items.iter().filter_map(|item| item.slider.as_ref()) {
+                cx.observe(slider, |_, _, cx| cx.notify()).detach();
+            }
+            menu
         })
     }
     /// Embedded sample/editor surface; popup hosts use the default fixed width.
@@ -296,12 +309,26 @@ impl Menu {
             .unwrap_or(if delta > 0 { -1 } else { 0 });
         for step in 1..=count {
             let ix = (start + delta * step as isize).rem_euclid(count as isize) as usize;
-            if self.items[ix].enabled() {
+            if self.items[ix].selectable() {
                 self.selected = Some(ix);
                 break;
             }
         }
         cx.notify();
+    }
+    // Left/right adjust an embedded percent slider without invoking a menu action.
+    fn adjust_selected_slider(&self, delta: f32, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(slider) = self.selected.and_then(|ix| self.items.get(ix))
+            .filter(|item| item.selectable()).and_then(|item| item.slider.as_ref()) else { return false; };
+        let SliderValue::Single(current) = slider.read(cx).value() else { return true; };
+        let value = (current + delta).clamp(0., 100.);
+        if value != current {
+            slider.update(cx, |slider, cx| {
+                slider.set_value(value, window, cx);
+                cx.emit(SliderEvent::Change(SliderValue::Single(value)));
+            });
+        }
+        true
     }
     fn activate(
         &mut self,
@@ -367,12 +394,18 @@ impl Render for Menu {
             .on_action(cx.listener(|this, _: &Up, _, cx| this.step(-1, cx)))
             .on_action(cx.listener(|this, _: &Down, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &OpenSubmenu, window, cx| {
-                if let Some(ix) = this.selected {
-                    this.open_child(ix, true, window, cx);
+                if !this.adjust_selected_slider(1., window, cx) {
+                    if let Some(ix) = this.selected {
+                        this.open_child(ix, true, window, cx);
+                    }
                 }
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, _: &Back, window, cx| {
+                if this.adjust_selected_slider(-1., window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if let Some(parent) = this.parent.as_ref().and_then(WeakEntity::upgrade) {
                     // Release the child's event lease before updating its parent.
                     window.defer(cx, move |window, cx| {
@@ -423,6 +456,37 @@ impl Render for Menu {
                                         .my_1()
                                         .bg(style.border)
                                         .into_any_element();
+                                }
+                                if let Some(slider) = item.slider.as_ref() {
+                                    let percent = match slider.read(cx).value() {
+                                        SliderValue::Single(value) => value.round().clamp(0., 100.) as u8,
+                                        _ => 0,
+                                    };
+                                    let mut row = div()
+                                        .id(("menu-slider", ix))
+                                        .w_full().min_w(px(0.)).px_2().py_2()
+                                        .flex().flex_col().gap_1()
+                                        .rounded(style.radius)
+                                        .when(self.selected == Some(ix), |row| row.bg(style.highlight))
+                                        .capture_any_mouse_down(cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                            if event.button == gpui::MouseButton::Left {
+                                                this.selected = Some(ix);
+                                                this.focus.focus(window);
+                                                this.close_child(window, cx);
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                                        .on_click(|_, _, cx| cx.stop_propagation())
+                                        .child(div().flex().items_center().gap_2().text_sm()
+                                            .child(div().flex_1().min_w(px(0.)).child(item.label))
+                                            .child(div().flex_shrink_0().text_xs().text_color(muted).child(format!("{percent}%"))))
+                                        // The thumb extends past the track at 0 and 100.
+                                        .child(div().w_full().px(px(8.)).child(
+                                            Slider::new(slider).horizontal().w_full().rounded(style.radius),
+                                        ));
+                                    row.interactivity().on_any_mouse_up(|_, _, cx| cx.stop_propagation());
+                                    return row.into_any_element();
                                 }
                                 if item.heading {
                                     return div()

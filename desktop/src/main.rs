@@ -134,6 +134,7 @@ impl AppShell {
             workspace.update(cx, |workspace, cx| {
                 workspace.persist_navigation();
                 workspace.close_media_player_now(cx);
+                workspace.clear_microphone_test(cx);
                 workspace.suspend_media_requests(cx);
             });
         }

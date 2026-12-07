@@ -4,7 +4,7 @@
 use crate::locale::tr;
 use gpui::prelude::*;
 use gpui::{div, AnyElement, ClipboardItem, Context, Window};
-use gpui_component::{button::ButtonVariants, input::Input, Disableable, Theme};
+use gpui_component::{input::Input, Disableable, Theme};
 use super::ServerSettings;
 use crate::workspace::{modals::ModalContent, Workspace};
 

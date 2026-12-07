@@ -6,7 +6,6 @@ use gpui::{div, px, prelude::*, Context, IntoElement, Window};
 use gpui_component::button::ButtonVariants;
 use gpui_component::{Disableable, Theme};
 use livekit::prelude::*;
-use livekit::options::TrackPublishOptions;
 use livekit::webrtc::stats::RtcStats;
 use postline_core::Channel;
 use tokio::sync::{mpsc, Mutex};
@@ -18,12 +17,13 @@ use super::Workspace;
 
 mod activity;
 mod cues;
+mod microphone_test;
 use cues::Cue;
 mod settings;
 mod stage;
 use settings::{
     AudioDevices, AudioPreferences, AudioRoutes, DeviceChange, MicProcessing, RouteUpdate,
-    VoiceSettings,
+    VoiceSettings, VoiceEncoding, playback_gain, input_level_percent,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,6 +61,8 @@ enum Command {
     Deafened(bool),
     MuteParticipant { id: String, muted: bool },
     ParticipantVolume { id: String, percent: u8 },
+    OutputVolume(u8),
+    SpeechThreshold(i8),
     RefreshDevices,
     ChangeDevice(DeviceChange),
     ChangeProcessing(MicProcessing),
@@ -68,7 +70,10 @@ enum Command {
 
 #[derive(Debug)]
 enum Event {
-    Connected { people: Vec<Person>, devices: AudioDevices, routes: AudioRoutes, warnings: [Option<String>; 2] },
+    Connected { people: Vec<Person>, devices: AudioDevices, routes: AudioRoutes, warnings: [Option<String>; 2], encoding: VoiceEncoding },
+    InputLevel(Option<u8>),
+    ConnectionQuality(ConnectionQuality),
+    Reconnecting(bool),
     People(Vec<Person>),
     Speakers(Vec<String>),
     LocalSpeaking(bool),
@@ -148,6 +153,10 @@ impl Voice {
         self.roster_queued = false;
     }
 
+    fn sound_muted_for(&self, id: &str, own: bool) -> bool {
+        (own && self.deafened) || self.muted_participants.contains(id)
+    }
+
     fn participants(&self, channel_id: &str) -> &[Person] {
         if self.phase == Phase::Connected && self.channel_id.as_deref() == Some(channel_id) {
             &self.people
@@ -191,6 +200,7 @@ impl Voice {
     }
 
     pub fn leave(&mut self, own_id: Option<&str>) {
+        self.settings.microphone_test.clear();
         if own_id.is_none() {
             self.departures.clear();
         } else if let (Phase::Connected, Some(channel), Some(own_id)) =
@@ -225,6 +235,10 @@ impl Voice {
         self.settings.routes = AudioRoutes::default();
         self.settings.deferred_default = [false; 2];
         self.settings.warnings = [None, None];
+        self.settings.active_encoding = None;
+        self.settings.input_level = None;
+        self.settings.connection_quality = None;
+        self.settings.reconnecting = false;
         self.connected_at = None;
         self.unavailable_channel_id = None;
     }
@@ -271,13 +285,19 @@ fn set_remote_subscriptions(room: &Room, deafened: bool, muted: &BTreeSet<String
     }
 }
 
-fn apply_participant_volume(participant: &RemoteParticipant, percent: u8) {
+fn apply_participant_volume(participant: &RemoteParticipant, percent: u8, output: u8) {
     for (_, publication) in participant.track_publications() {
         if publication.source() == TrackSource::Microphone {
             if let Some(RemoteTrack::Audio(track)) = publication.track() {
-                track.rtc_track().set_volume(f64::from(percent.min(100)) / 100.);
+                track.rtc_track().set_volume(playback_gain(percent, output));
             }
         }
+    }
+}
+
+fn apply_room_volume(room: &Room, volumes: &BTreeMap<String, u8>, output: u8) {
+    for (identity, participant) in room.remote_participants() {
+        apply_participant_volume(&participant, volumes.get(identity.as_str()).copied().unwrap_or(100), output);
     }
 }
 
@@ -296,6 +316,7 @@ fn clear_local_activity(
     events: &mpsc::UnboundedSender<Event>,
 ) {
     activity.reset();
+    let _ = events.send(Event::InputLevel(None));
     if std::mem::take(local_speaking) {
         let _ = events.send(Event::LocalSpeaking(false));
     }
@@ -322,13 +343,14 @@ async fn until_leave(commands: &mut mpsc::UnboundedReceiver<Command>) {
 async fn publish_microphone(
     participant: LocalParticipant,
     processing: MicProcessing,
+    encoding: VoiceEncoding,
 ) -> Result<(MicProcessing, LocalAudioTrack), livekit::RoomError> {
     let microphone = LocalAudioTrack::create_device_audio_track("microphone", processing.into());
     microphone.mute();
     participant
         .publish_track(
             LocalTrack::Audio(microphone.clone()),
-            TrackPublishOptions { source: TrackSource::Microphone, ..Default::default() },
+            encoding.publish_options(),
         )
         .await?;
     Ok((processing, microphone))
@@ -410,10 +432,12 @@ async fn run_room(
         Ok(connection) => connection,
         Err(error) => { let _ = events.send(Event::Failed(error.to_string())); return; }
     };
+    // Keep encoding stable throughout this connection, including processing-track replacements.
+    let encoding = audio_preferences.encoding;
     let initial_microphone = tokio::select! {
         biased;
         _ = until_leave(&mut commands) => None,
-        result = publish_microphone(room.local_participant(), audio_preferences.processing) => Some(result),
+        result = publish_microphone(room.local_participant(), audio_preferences.processing, encoding) => Some(result),
     };
     let mut microphone = match initial_microphone {
         Some(Ok((_, microphone))) => microphone,
@@ -434,19 +458,22 @@ async fn run_room(
         devices: AudioDevices::list(&audio),
         routes: routes.clone(),
         warnings,
+        encoding,
     });
     let mut deafened = false;
     let mut muted_participants = BTreeSet::new();
     let mut volumes = audio_preferences.participant_volumes.get(&session.user.id).cloned().unwrap_or_default();
-    for (identity, participant) in room.remote_participants() {
-        apply_participant_volume(&participant, volumes.get(identity.as_str()).copied().unwrap_or(100));
-    }
-    let mut activity = activity::Activity::default();
+    let mut output_volume = audio_preferences.output_volume.min(100);
+    apply_room_volume(&room, &volumes, output_volume);
+    let mut activity = activity::Activity::with_threshold(audio_preferences.speech_threshold_db);
     let mut local_speaking = false;
     let mut reconnecting = false;
     let mut meter = tokio::time::interval(activity::SAMPLE_INTERVAL);
     meter.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut replacement = None;
+    let mut last_meter_update = Instant::now();
+    // Use existing WebRTC stats polling; do not capture or record a second stream.
+    const METER_UI_INTERVAL: Duration = Duration::from_millis(200);
     loop {
         tokio::select! {
             biased;
@@ -476,8 +503,15 @@ async fn run_room(
                 Some(Command::ParticipantVolume { id, percent }) => {
                     volumes.insert(id.clone(), percent);
                     if let Some(participant) = room.remote_participants().get(&ParticipantIdentity(id)) {
-                        apply_participant_volume(participant, percent);
+                        apply_participant_volume(participant, percent, output_volume);
                     }
+                }
+                Some(Command::OutputVolume(percent)) => {
+                    output_volume = percent.min(100);
+                    apply_room_volume(&room, &volumes, output_volume);
+                }
+                Some(Command::SpeechThreshold(db)) => {
+                    activity.set_threshold(db);
                 }
                 Some(Command::RefreshDevices) => {
                     let _ = events.send(Event::Devices(AudioDevices::list(&audio)));
@@ -487,7 +521,7 @@ async fn run_room(
                     let _ = events.send(Event::DeviceChanged(change, result));
                 }
                 Some(Command::ChangeProcessing(processing)) => {
-                    replacement = Some(Box::pin(publish_microphone(room.local_participant(), processing)));
+                    replacement = Some(Box::pin(publish_microphone(room.local_participant(), processing, encoding)));
                 }
             },
             result = async { replacement.as_mut().expect("replacement pending").await }, if replacement.is_some() => {
@@ -524,7 +558,7 @@ async fn run_room(
                 Some(RoomEvent::TrackSubscribed { track: RemoteTrack::Audio(track), publication, participant })
                     if publication.source() == TrackSource::Microphone => {
                     let percent = volumes.get(participant.identity().as_str()).copied().unwrap_or(100);
-                    track.rtc_track().set_volume(f64::from(percent.min(100)) / 100.);
+                    track.rtc_track().set_volume(playback_gain(percent, output_volume));
                 }
                 Some(RoomEvent::TrackPublished { publication, participant }) => {
                     let locally_muted = muted_participants.contains(participant.identity().as_str());
@@ -543,14 +577,21 @@ async fn run_room(
                     if publication.source() == TrackSource::Microphone => {
                     let _ = events.send(Event::People(list_people(&room)));
                 }
+                Some(RoomEvent::ConnectionQualityChanged { participant, quality })
+                    if participant.identity() == room.local_participant().identity() => {
+                    let _ = events.send(Event::ConnectionQuality(quality));
+                }
                 Some(RoomEvent::Reconnecting) => {
                     reconnecting = true;
+                    let _ = events.send(Event::Reconnecting(true));
                     clear_local_activity(&mut activity, &mut local_speaking, &events);
                     let _ = events.send(Event::Speakers(Vec::new()));
                 }
                 Some(RoomEvent::Reconnected) => {
                     reconnecting = false;
+                    let _ = events.send(Event::Reconnecting(false));
                     set_remote_subscriptions(&room, deafened, &muted_participants);
+                    apply_room_volume(&room, &volumes, output_volume);
                 }
                 Some(RoomEvent::Disconnected { .. }) | None => break,
                 _ => {},
@@ -559,7 +600,12 @@ async fn run_room(
                 meter.tick().await;
                 microphone_level(&microphone).await
             }, if !reconnecting && !microphone.is_muted() => {
-                let speaking = activity.sample(level, Instant::now());
+                let now = Instant::now();
+                if now.duration_since(last_meter_update) >= METER_UI_INTERVAL {
+                    last_meter_update = now;
+                    let _ = events.send(Event::InputLevel(input_level_percent(level)));
+                }
+                let speaking = activity.sample(level, now);
                 if speaking != local_speaking {
                     local_speaking = speaking;
                     let _ = events.send(Event::LocalSpeaking(speaking));
@@ -721,19 +767,48 @@ impl Workspace {
                     }
                     let own_id = view.session.as_ref().map(|session| session.user.id.as_str());
                     match event {
-                        Event::Connected { people, devices, routes, warnings } => {
+                        Event::Connected { people, devices, routes, warnings, encoding } => {
                             view.voice.phase = Phase::Connected;
                             view.voice.people = people;
                             view.voice.microphone_muted = view.voice.settings.preferences.microphone_muted;
                             view.voice.connected_at = Some(Instant::now());
                             view.voice.settings.devices = devices;
+                            view.voice.settings.devices_scanned = true;
                             view.voice.settings.routes = routes;
                             view.voice.settings.warnings = warnings;
+                            view.voice.settings.active_encoding = Some(encoding);
+                            view.voice.settings.input_level = None;
+                            view.voice.settings.connection_quality = None;
+                            view.voice.settings.reconnecting = false;
                             view.prefetch_voice_banners(cx);
                             view.play_voice_cue(Cue::Join);
                         }
+                        Event::InputLevel(level) => {
+                            let level = if view.voice.microphone_muted || view.voice.settings.reconnecting { None } else { level };
+                            if view.voice.settings.input_level == level { return; }
+                            view.voice.settings.input_level = level;
+                            // Diagnostics do not trigger Workspace renders outside Voice & Video.
+                            if !matches!(view.modal.as_ref().map(|modal| &modal.content),
+                                Some(super::modals::ModalContent::Settings(super::modals::SettingsTab::VoiceVideo))) {
+                                return;
+                            }
+                        }
+                        Event::ConnectionQuality(quality) => {
+                            if view.voice.settings.connection_quality == Some(quality) { return; }
+                            view.voice.settings.connection_quality = Some(quality);
+                            if !matches!(view.modal.as_ref().map(|modal| &modal.content),
+                                Some(super::modals::ModalContent::Settings(super::modals::SettingsTab::VoiceVideo))) {
+                                return;
+                            }
+                        }
+                        Event::Reconnecting(reconnecting) => {
+                            view.voice.settings.reconnecting = reconnecting;
+                            view.voice.settings.input_level = None;
+                            view.voice.settings.connection_quality = None;
+                        }
                         Event::Devices(devices) => {
                             view.voice.settings.devices = devices;
+                            view.voice.settings.devices_scanned = true;
                             view.voice.settings.refreshing = false;
                         }
                         Event::DeviceChanged(change, result) => {
@@ -873,6 +948,7 @@ impl Workspace {
             self.play_voice_cue(if muted { Cue::Mute } else { Cue::Unmute });
         }
         if muted {
+            self.voice.settings.input_level = None;
             let own_id = self.session.as_ref().map(|session| session.user.id.as_str());
             self.voice.update_local_speaking(own_id, false);
         }
@@ -1105,6 +1181,10 @@ impl Workspace {
                                 person.microphone_muted
                                     || (self.voice.microphone_muted && self.is_own_voice_person(&id)),
                                 |row| row.child(div().flex_shrink_0().child(action_icon(MIC_OFF).size(px(13.)))),
+                            )
+                            .when(
+                                self.voice.sound_muted_for(&id, self.is_own_voice_person(&id)),
+                                |row| row.child(div().flex_shrink_0().child(action_icon(HEADPHONES_OFF).size(px(13.)))),
                             ),
                     )
                     .on_click(cx.listener(move |view, event, window, cx| {
@@ -1163,6 +1243,20 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_indicator_matches_local_deafen_and_participant_mute() {
+        let mut voice = Voice::default();
+        assert!(!voice.sound_muted_for("own", true));
+        voice.deafened = true;
+        assert!(voice.sound_muted_for("own", true));
+        assert!(!voice.sound_muted_for("remote", false));
+        voice.muted_participants.insert("remote".into());
+        assert!(voice.sound_muted_for("remote", false));
+        voice.deafened = false;
+        assert!(!voice.sound_muted_for("own", true));
+        assert!(voice.sound_muted_for("remote", false));
+    }
 
     #[test]
     fn platform_microphone_tracks_can_be_replaced_while_both_are_muted() {

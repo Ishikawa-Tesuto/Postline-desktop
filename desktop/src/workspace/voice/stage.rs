@@ -6,6 +6,7 @@ use gpui::{
     MouseDownEvent, ObjectFit, Pixels, Point, RenderImage, SharedString, Window,
 };
 use gpui_component::{button::ButtonVariants, scroll::ScrollableElement, Selectable, Theme};
+use gpui_component::slider::{SliderEvent, SliderState, SliderValue};
 use postline_core::Channel;
 
 use crate::{
@@ -30,7 +31,6 @@ enum ParticipantAction {
     ToggleMicrophone,
     ToggleSound,
     ToggleParticipantSound,
-    SetVolume(u8),
     Disconnect,
     CopyId,
 }
@@ -170,8 +170,7 @@ impl Workspace {
             .and_then(|image| image.clone());
         let own = self.is_own_voice_person(&person.id);
         let microphone_muted = person.microphone_muted || (own && self.voice.microphone_muted);
-        let sound_muted =
-            (own && self.voice.deafened) || self.voice.muted_participants.contains(&person.id);
+        let sound_muted = self.voice.sound_muted_for(&person.id, own);
         let profile = ProfileTarget::new(
             person.id.clone(),
             room.server_id
@@ -415,9 +414,6 @@ impl Workspace {
                             ParticipantAction::ToggleParticipantSound => {
                                 view.toggle_voice_participant_sound(target.user, cx)
                             }
-                            ParticipantAction::SetVolume(percent) => {
-                                view.set_participant_volume(target.user, percent, cx)
-                            }
                             ParticipantAction::Disconnect => view.leave_voice(cx),
                             ParticipantAction::CopyId => {
                                 cx.write_to_clipboard(ClipboardItem::new_string(target.user))
@@ -428,19 +424,28 @@ impl Workspace {
             })
         };
         let selected_volume = self.participant_volume(&user);
-        let volume_menu = (voice && !own).then(|| {
-            Menu::build(window, cx, |mut menu, _, _| {
-                for percent in [0, 10, 25, 50, 75, 100] {
-                    menu = menu.item(
-                        item(
-                            format!("{percent}%").into(),
-                            ParticipantAction::SetVolume(percent),
-                        )
-                        .checked(percent == selected_volume),
-                    );
+        let volume_slider = (voice && !own).then(|| {
+            let slider = cx.new(|_| SliderState::new().step(1.).default_value(f32::from(selected_volume)));
+            let user = user.clone();
+            let channel = channel.clone();
+            cx.subscribe_in(&slider, window, move |view, source, event: &SliderEvent, window, cx| {
+                if view.account_revision != revision || view.voice.generation != generation
+                    || view.voice.phase != Phase::Connected
+                    || view.voice.channel_id.as_deref() != Some(channel.as_str())
+                    || !view.voice.participants(&channel).iter().any(|person| person.id == user)
+                {
+                    return;
                 }
-                menu
-            })
+                if let SliderEvent::Change(SliderValue::Single(value)) = event {
+                    let requested = value.round().clamp(0., 100.) as u8;
+                    view.set_participant_volume(user.clone(), requested, cx);
+                    let applied = view.participant_volume(&user);
+                    if applied != requested {
+                        source.update(cx, |slider, cx| slider.set_value(f32::from(applied), window, cx));
+                    }
+                }
+            }).detach();
+            slider
         });
         let menu = Menu::build(window, cx, |menu, _, _| {
             menu.item(item(
@@ -481,11 +486,8 @@ impl Workspace {
                     .checked(self.voice.muted_participants.contains(&user)),
                 )
             })
-            .when_some(volume_menu, |menu, volumes| {
-                menu.item(Item::submenu(
-                    crate::locale::tf!("voice.participant_volume", percent = selected_volume),
-                    volumes,
-                ))
+            .when_some(volume_slider, |menu, slider| {
+                menu.item(Item::slider(tr("voice.participant_volume_label"), slider))
             })
             .separator()
             .item(item(
@@ -513,6 +515,8 @@ impl Workspace {
     }
 
     fn set_participant_volume(&mut self, id: String, percent: u8, cx: &mut Context<Self>) {
+        let percent = percent.min(100);
+        if self.participant_volume(&id) == percent { return; }
         let Some(account) = self.session.as_ref().map(|session| session.user.id.clone()) else {
             return;
         };

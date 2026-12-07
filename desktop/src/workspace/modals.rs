@@ -213,6 +213,7 @@ fn user_settings_nav_button(
                     return;
                 }
                 *active = tab;
+                view.clear_microphone_test(cx);
                 if view.context_menu.as_ref().is_some_and(|menu| menu.kind == super::menus::MenuKind::VoiceDevices) {
                     view.dismiss_context_menu_now(window, cx);
                 }
@@ -224,6 +225,9 @@ fn user_settings_nav_button(
                 }
                 if tab == SettingsTab::Security {
                     view.load_security_sessions(true, window, cx);
+                }
+                if tab == SettingsTab::VoiceVideo {
+                    view.refresh_voice_devices(cx);
                 }
                 if tab == SettingsTab::Account {
                     view.load_account_settings(window, cx);
@@ -398,6 +402,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_microphone_test(cx);
+        let refresh_voice = matches!(&content, ModalContent::Settings(SettingsTab::VoiceVideo));
         // Opening a child of Settings remembers where to return. Keep the
         // origin through further nested modals, but never when explicitly
         // opening another Settings screen from elsewhere in the app.
@@ -444,6 +450,9 @@ impl Workspace {
                 135,
             ),
         });
+        if refresh_voice {
+            self.refresh_voice_devices(cx);
+        }
         cx.notify();
     }
 
@@ -493,6 +502,7 @@ impl Workspace {
             }
         }
         if self.block_close_for_unsaved_layout(cx) { return; }
+        self.clear_microphone_test(cx);
         let Some(modal) = &mut self.modal else { return };
         if modal.motion.closing() {
             return;
@@ -538,6 +548,7 @@ impl Workspace {
     // A forced dismissal (logout, navigation to a search result, etc.) must
     // NOT navigate back into Settings.
     pub(super) fn dismiss_modal_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_microphone_test(cx);
         if let Some(modal) = self.modal.take() {
             if self.context_menu.as_ref().is_some_and(|menu| menu.kind == super::menus::MenuKind::VoiceDevices) {
                 self.dismiss_context_menu_now(window, cx);

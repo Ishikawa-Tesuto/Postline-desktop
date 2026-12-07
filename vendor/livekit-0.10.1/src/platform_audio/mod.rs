@@ -609,11 +609,11 @@ impl PlatformAudio {
     }
 
     fn recording_device_count(&self) -> usize {
-        self.handle.runtime.recording_devices() as usize
+        self.handle.runtime.recording_devices().max(0) as usize
     }
 
     fn playout_device_count(&self) -> usize {
-        self.handle.runtime.playout_devices() as usize
+        self.handle.runtime.playout_devices().max(0) as usize
     }
 
     fn recording_device_info(&self, index: usize) -> Option<RecordingDeviceInfo> {
