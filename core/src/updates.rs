@@ -14,7 +14,7 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum UpdateStatus {
-    Available { version: String, release_url: String },
+    Available { version: String, release_url: String, checksum_available: bool },
     UpToDate,
     NoCompatibleRelease,
 }
@@ -63,13 +63,14 @@ impl Release {
     }
 }
 
-fn update_status(current: &Version, latest: Option<Version>) -> UpdateStatus {
+fn update_status(current: &Version, latest: Option<(Version, bool)>) -> UpdateStatus {
     match latest {
-        Some(version) if version.cmp_precedence(current) == Ordering::Greater => {
+        Some((version, checksum_available)) if version.cmp_precedence(current) == Ordering::Greater => {
             let release_url = format!("https://github.com/{REPOSITORY}/releases/tag/v{version}");
             UpdateStatus::Available {
                 version: version.to_string(),
                 release_url,
+                checksum_available,
             }
         }
         Some(_) => UpdateStatus::UpToDate,
@@ -100,7 +101,7 @@ async fn check_feed(
     current: &Version,
     package_suffix: &str,
 ) -> Result<UpdateStatus, UpdateCheckError> {
-    let mut latest: Option<Version> = None;
+    let mut latest: Option<(Version, bool)> = None;
     let mut page = 1;
     loop {
         let mut response = client
@@ -139,12 +140,15 @@ async fn check_feed(
         }
         let releases: Vec<Release> =
             serde_json::from_slice(&body).map_err(|_| UpdateCheckError::Unavailable)?;
-        for version in releases
-            .iter()
-            .filter_map(|release| release.compatible_version(current, package_suffix))
-        {
-            if latest.as_ref().is_none_or(|best| version.cmp_precedence(best).is_gt()) {
-                latest = Some(version);
+        for release in &releases {
+            let Some(version) = release.compatible_version(current, package_suffix) else { continue; };
+            let checksum = format!("Postline-{version}-{package_suffix}.sha256");
+            let verified_asset = release.assets.iter().any(|asset| asset.name == checksum && asset.state == "uploaded");
+            if latest.as_ref().is_none_or(|(best, has_checksum)| {
+                version.cmp_precedence(best).is_gt()
+                    || (version == *best && verified_asset && !*has_checksum)
+            }) {
+                latest = Some((version, verified_asset));
             }
         }
         if !has_next_page {
@@ -152,6 +156,58 @@ async fn check_feed(
         }
         page += 1;
     }
+}
+
+// Use the configured API client's proxy without ever attaching account credentials.
+// This client disables redirects globally; release downloads follow only known HTTPS hosts.
+fn allowed_asset_url(url: &url::Url) -> bool {
+    url.scheme() == "https" && url.port_or_known_default() == Some(443)
+        && url.username().is_empty() && url.password().is_none()
+        && matches!(url.host_str(), Some("github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com" | "github-releases.githubusercontent.com"))
+}
+
+async fn download_asset(client: &Client, version: &Version, name: &str, path: &std::path::Path, limit: u64) -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    use tokio::io::AsyncWriteExt;
+    let mut url = url::Url::parse(&format!("https://github.com/{REPOSITORY}/releases/download/"))?;
+    url.path_segments_mut().map_err(|_| anyhow::anyhow!("invalid release URL"))?
+        .pop_if_empty().push(&format!("v{version}")).push(name);
+    for _ in 0..=5 {
+        ensure!(allowed_asset_url(&url), "untrusted update download URL");
+        let mut response = client.get(url.clone()).header(USER_AGENT, "Postline")
+            .timeout(Duration::from_secs(900)).send().await?;
+        if response.status().is_redirection() {
+            let location = response.headers().get(reqwest::header::LOCATION).context("missing release redirect")?.to_str()?;
+            url = url.join(location)?;
+            continue;
+        }
+        ensure!(response.status() == StatusCode::OK, "release asset unavailable");
+        ensure!(response.content_length().is_none_or(|length| length <= limit), "release asset too large");
+        let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(path).await?;
+        let mut total = 0u64;
+        while let Some(chunk) = response.chunk().await? {
+            total += chunk.len() as u64;
+            ensure!(total <= limit, "release asset too large");
+            file.write_all(&chunk).await?;
+        }
+        ensure!(total != 0, "empty release asset");
+        file.sync_all().await?;
+        return Ok(());
+    }
+    anyhow::bail!("too many release redirects")
+}
+
+pub(crate) async fn download_windows(client: &Client, running_version: &str, version: &str, directory: &std::path::Path) -> anyhow::Result<()> {
+    let current = Version::parse(running_version)?;
+    let version = Version::parse(version)?;
+    anyhow::ensure!(version.cmp_precedence(&current).is_gt(), "update must be newer");
+    anyhow::ensure!(!current.pre.is_empty() || version.pre.is_empty(), "preview update not allowed");
+    let name = format!("Postline-{version}-windows-x64.zip");
+    tokio::time::timeout(Duration::from_secs(900), async {
+        download_asset(client, &version, &format!("{name}.sha256"), &directory.join("package.sha256"), 4096).await?;
+        download_asset(client, &version, &name, &directory.join("package.zip"), 1024 * 1024 * 1024).await
+    }).await??;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -173,6 +229,18 @@ mod tests {
                 "state": "uploaded",
             }],
         })
+    }
+
+    #[test]
+    fn only_trusted_https_asset_hosts_are_allowed() {
+        for (value, expected) in [
+            ("https://github.com/a", true),
+            ("https://release-assets.githubusercontent.com/a", true),
+            ("http://github.com/a", false),
+            ("https://github.com.evil.example/a", false),
+            ("https://user@github.com/a", false),
+            ("https://github.com:444/a", false),
+        ] { assert_eq!(allowed_asset_url(&url::Url::parse(value).unwrap()), expected); }
     }
 
     #[test]
@@ -201,7 +269,7 @@ mod tests {
         }
         assert_eq!(update_status(&current, None), UpdateStatus::NoCompatibleRelease);
         let rebuilt = Version::parse("0.1.0+ci.23").unwrap();
-        assert_eq!(update_status(&current, Some(rebuilt)), UpdateStatus::UpToDate);
+        assert_eq!(update_status(&current, Some((rebuilt, false))), UpdateStatus::UpToDate);
     }
 
     #[test]
@@ -211,10 +279,11 @@ mod tests {
         for tag in ["v0.2.0-alpha.10", "v0.2.0"] {
             let release: Release = serde_json::from_value(release(tag, tag.contains('-'), &suffix)).unwrap();
             assert_eq!(
-                update_status(&current, release.compatible_version(&current, &suffix)),
+                update_status(&current, release.compatible_version(&current, &suffix).map(|version| (version, false))),
                 UpdateStatus::Available {
                     version: tag[1..].to_owned(),
                     release_url: format!("https://github.com/{REPOSITORY}/releases/tag/{tag}"),
+                    checksum_available: false,
                 }
             );
         }
@@ -244,7 +313,14 @@ mod tests {
                 let request = request.to_ascii_lowercase();
                 assert!(request.contains("\r\nuser-agent: postline\r\n"));
                 assert!(!request.contains("\r\nauthorization:"));
-                let body = json!([release(tag, false, suffix)]).to_string();
+                let mut candidate = release(tag, false, suffix);
+                if page == 2 {
+                    candidate["assets"].as_array_mut().unwrap().push(json!({
+                        "name": format!("Postline-{}-{suffix}.sha256", tag.trim_start_matches('v')),
+                        "state": "uploaded",
+                    }));
+                }
+                let body = json!([candidate]).to_string();
                 let response = format!(
                     "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -262,6 +338,7 @@ mod tests {
         assert_eq!(result, UpdateStatus::Available {
             version: "0.10.0".to_owned(),
             release_url: format!("https://github.com/{REPOSITORY}/releases/tag/v0.10.0"),
+            checksum_available: true,
         });
         serve.await.unwrap();
     }

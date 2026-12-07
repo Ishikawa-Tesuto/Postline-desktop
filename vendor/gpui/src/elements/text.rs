@@ -36,7 +36,7 @@ impl Element for &'static str {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut state = TextLayout::default();
-        let layout_id = state.layout(SharedString::from(*self), None, None, window, cx);
+        let layout_id = state.layout(SharedString::from(*self), None, None, None, window, cx);
         (layout_id, state)
     }
 
@@ -102,7 +102,7 @@ impl Element for SharedString {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut state = TextLayout::default();
-        let layout_id = state.layout(self.clone(), None, None, window, cx);
+        let layout_id = state.layout(self.clone(), None, None, None, window, cx);
         (layout_id, state)
     }
 
@@ -150,6 +150,7 @@ pub struct StyledText {
     runs: Option<Vec<TextRun>>,
     delayed_highlights: Option<Vec<(Range<usize>, HighlightStyle)>>,
     trailing_label: Option<(SharedString, Hsla)>,
+    wrap_limit: Option<Pixels>,
     layout: TextLayout,
 }
 
@@ -161,6 +162,7 @@ impl StyledText {
             runs: None,
             delayed_highlights: None,
             trailing_label: None,
+            wrap_limit: None,
             layout: TextLayout::default(),
         }
     }
@@ -170,6 +172,14 @@ impl StyledText {
     /// text selection and indexing.
     pub fn with_trailing_label(mut self, text: impl Into<SharedString>, color: Hsla) -> Self {
         self.trailing_label = Some((text.into(), color));
+        self
+    }
+
+    /// Limit line wrapping even during intrinsic measurement of shrink-to-fit
+    /// containers. A smaller width supplied by the layout engine still wins.
+    /// Unlike a fixed element width, short text keeps its natural size.
+    pub fn with_wrap_limit(mut self, width: Option<Pixels>) -> Self {
+        self.wrap_limit = width.map(|width| width.max(px(1.)));
         self
     }
 
@@ -279,7 +289,9 @@ impl Element for StyledText {
             })
         });
 
-        let layout_id = self.layout.layout(self.text.clone(), runs, self.trailing_label.take(), window, cx);
+        let layout_id = self.layout.layout(
+            self.text.clone(), runs, self.trailing_label.take(), self.wrap_limit, window, cx,
+        );
         (layout_id, ())
     }
 
@@ -332,6 +344,14 @@ struct TextLayoutInner {
     trailing_label: Option<ShapedLine>,
 }
 
+fn constrained_wrap_width(measured: Option<Pixels>, limit: Option<Pixels>) -> Option<Pixels> {
+    match (measured, limit) {
+        (Some(width), Some(limit)) => Some(width.min(limit)),
+        (None, Some(limit)) => Some(limit),
+        (width, None) => width,
+    }
+}
+
 fn trailing_label_geometry(
     widest_line: Pixels,
     last_line: Pixels,
@@ -353,6 +373,7 @@ impl TextLayout {
         text: SharedString,
         runs: Option<Vec<TextRun>>,
         trailing_label: Option<(SharedString, Hsla)>,
+        wrap_limit: Option<Pixels>,
         window: &mut Window,
         _: &mut App,
     ) -> LayoutId {
@@ -373,10 +394,13 @@ impl TextLayout {
 
             move |known_dimensions, available_space, window, cx| {
                 let wrap_width = if text_style.white_space == WhiteSpace::Normal {
-                    known_dimensions.width.or(match available_space.width {
-                        crate::AvailableSpace::Definite(x) => Some(x),
-                        _ => None,
-                    })
+                    constrained_wrap_width(
+                        known_dimensions.width.or(match available_space.width {
+                            crate::AvailableSpace::Definite(x) => Some(x),
+                            _ => None,
+                        }),
+                        wrap_limit,
+                    )
                 } else {
                     None
                 };
@@ -981,6 +1005,48 @@ impl IntoElement for InteractiveText {
 #[cfg(test)]
 mod trailing_label_tests {
     use super::*;
+
+    #[test]
+    fn intrinsic_measurement_respects_an_explicit_wrap_limit() {
+        assert_eq!(constrained_wrap_width(None, Some(px(180.))), Some(px(180.)));
+        assert_eq!(constrained_wrap_width(Some(px(90.)), Some(px(180.))), Some(px(90.)));
+        assert_eq!(constrained_wrap_width(Some(px(400.)), Some(px(180.))), Some(px(180.)));
+        assert_eq!(constrained_wrap_width(Some(px(400.)), None), Some(px(400.)));
+        assert_eq!(constrained_wrap_width(None, None), None);
+    }
+
+    #[crate::test]
+    fn shrink_to_fit_text_wraps_without_losing_the_timestamp(cx: &mut crate::TestAppContext) {
+        use crate::{div, size, Styled};
+        let cx = cx.add_empty_window();
+        for content in [
+            "Длинное сообщение должно переноситься на следующую строку. ".repeat(4),
+            "оченьдлинноесловобезпробелов".repeat(4),
+        ] {
+            let text = StyledText::new(content.clone())
+                .with_wrap_limit(Some(px(180.)))
+                .with_trailing_label("20:55", crate::black());
+            let layout = text.layout().clone();
+            cx.draw(point(px(0.), px(0.)), size(px(500.), px(500.)), |_, _| {
+                div().flex().items_start().child(div().max_w(px(180.)).flex_none().flex().flex_col()
+                    .whitespace_normal().child(text))
+            });
+            assert!(layout.bounds().size.width <= px(180.));
+            assert!(layout.bounds().size.height > layout.line_height());
+            assert_eq!(layout.len(), content.len());
+            assert_eq!(layout.text(), content);
+        }
+        let text = StyledText::new("Йо.")
+            .with_wrap_limit(Some(px(180.)))
+            .with_trailing_label("20:55", crate::black());
+        let layout = text.layout().clone();
+        cx.draw(point(px(0.), px(0.)), size(px(500.), px(100.)), |_, _| {
+            div().flex().items_start().child(div().max_w(px(180.)).flex_none().flex().flex_col()
+                .whitespace_normal().child(text))
+        });
+        assert!(layout.bounds().size.width < px(180.));
+        assert_eq!(layout.bounds().size.height, layout.line_height());
+    }
 
     #[test]
     fn label_expands_short_text_without_adding_a_line() {

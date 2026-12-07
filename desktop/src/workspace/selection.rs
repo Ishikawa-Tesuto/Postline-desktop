@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use gpui::prelude::*;
 use gpui::{
-    actions, div, App, ClipboardItem, Context, Entity, FocusHandle, HighlightStyle, KeyBinding, MouseButton,
+    actions, div, px, App, ClipboardItem, Context, Entity, FocusHandle, HighlightStyle, KeyBinding, MouseButton, Pixels,
     StyledText, TextLayout,
 };
 use gpui_component::Theme;
@@ -154,6 +154,7 @@ pub(super) fn message_text(
     message: &Message,
     history_view: HistoryView,
     trailing_label: Option<&str>,
+    wrap_limit: Option<Pixels>,
     cx: &App,
 ) -> (impl IntoElement, TextLayout) {
     let colors = Theme::global(cx).colors;
@@ -162,7 +163,7 @@ pub(super) fn message_text(
     let range = history.selection
         .as_ref()
         .and_then(|selection| selection.range(message));
-    let text = StyledText::new(message.content.clone()).with_highlights(range.map(|range| {
+    let text = StyledText::new(message.content.clone()).with_wrap_limit(wrap_limit).with_highlights(range.map(|range| {
         (
             range,
             HighlightStyle {
@@ -183,6 +184,7 @@ pub(super) fn message_text(
     (
         div()
             .id(("select-message-text", id))
+            .min_w(px(0.)).max_w_full().whitespace_normal()
             .child(text)
             .cursor_text()
             .on_mouse_down(MouseButton::Left, move |event, window, cx| {
@@ -251,7 +253,6 @@ pub(super) fn extend_selection(
 mod tests {
     use super::*;
     use crate::workspace::history::ChatHistory;
-    use gpui::px;
     use postline_core::{Delta, History};
     use serde_json::json;
 

@@ -53,6 +53,15 @@ fn fit_media_bubble(preferred: Pixels, chat_width: Option<Pixels>, on_right: boo
     chat_width.map_or(preferred, |chat| preferred.min(bubble_width_limit(chat, on_right, 0.96)))
 }
 
+// The measured text must receive the inner width, not the outer bubble width.
+// This also applies to captions next to an attachment and optimistic messages.
+fn bubble_text_limit(
+    chat_width: Option<Pixels>, on_right: bool, media_width: Option<Pixels>, padding: Pixels,
+) -> Option<Pixels> {
+    media_width.or_else(|| chat_width.map(|width| bubble_width_limit(width, on_right, 0.88)))
+        .map(|width| (width - padding * 2.).max(px(1.)))
+}
+
 fn animate_send(
     row: impl IntoElement + Styled + 'static,
     nonce: Option<&str>,
@@ -317,7 +326,7 @@ impl Workspace {
             )
     }
 
-    pub(super) fn chat(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn chat(&self, width: f32, _window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let area = div()
             .flex()
@@ -352,7 +361,7 @@ impl Workspace {
         if let Some(room) = voice_room {
             return area
                 .children(self.notice.iter().cloned().map(|text| notice(text, colors.danger)))
-                .child(self.voice_stage(room, width, window, cx));
+                .child(self.voice_stage(room, width, cx));
         }
 
         let drop_channel = channel.id.clone();
@@ -1740,17 +1749,38 @@ fn message_row(
         }
     });
     let metadata_in_text = has_text && message.embeds.is_empty();
+    let location = |index| super::media_player::Location { surface, message: message.id, index };
+    // Keep room for the contents even when the chat is squeezed by side panels.
+    let bubble_padding = chat_width.filter(|_| bubbles).map_or(px(BUBBLE_MEDIA_PADDING), |width| {
+        px(BUBBLE_MEDIA_PADDING).min(bubble_width_limit(width, bubble_on_right, 0.88) * 0.25)
+    });
+    let bubble_media_width = if !bubbles {
+        None
+    } else {
+        let reserved = bubble_padding * 2.;
+        let preferred = message.media.iter().enumerate().map(|(index, media)| {
+            super::attachments::preferred_card_width(media, location(index), workspace, local, cx) + reserved
+        }).chain(invitation.is_some().then_some(px(300.) + reserved))
+            .chain((!message.embeds.is_empty()).then_some(px(416.)))
+            .max();
+        preferred.map(|width| fit_media_bubble(width, chat_width, bubble_on_right))
+    };
+    let wrap_limit = if bubbles {
+        bubble_text_limit(chat_width, bubble_on_right, bubble_media_width,
+            if bubble_surface { bubble_padding } else { px(0.) })
+    } else { None };
     let revision = history.viewport_revision;
     let (text, text_layout) = if local {
-        let text = gpui::StyledText::new(message.content.clone());
+        let text = gpui::StyledText::new(message.content.clone()).with_wrap_limit(wrap_limit);
         let text = if let Some(label) = bubble_metadata.as_deref().filter(|_| metadata_in_text) {
             text.with_trailing_label(label.to_owned(), colors.muted_foreground)
         } else { text };
         let layout = text.layout().clone();
-        (div().when(sending, |text| text.opacity(0.65)).child(text).into_any_element(), layout)
+        (div().min_w(px(0.)).max_w_full().whitespace_normal()
+            .when(sending, |text| text.opacity(0.65)).child(text).into_any_element(), layout)
     } else {
         let (text, layout) = selection::message_text(view, message, history_view,
-            bubble_metadata.as_deref().filter(|_| metadata_in_text), cx);
+            bubble_metadata.as_deref().filter(|_| metadata_in_text), wrap_limit, cx);
         (text.into_any_element(), layout)
     };
     let drag_view = view.downgrade();
@@ -1786,22 +1816,6 @@ fn message_row(
             .tooltip(tr("common.profile"))
             .disabled(local)
             .on_click(open_author.clone())
-    };
-    let location = |index| super::media_player::Location { surface, message: id, index };
-    // Keep room for the contents even when the chat is squeezed by side panels.
-    let bubble_padding = chat_width.filter(|_| bubbles).map_or(px(BUBBLE_MEDIA_PADDING), |width| {
-        px(BUBBLE_MEDIA_PADDING).min(bubble_width_limit(width, bubble_on_right, 0.88) * 0.25)
-    });
-    let bubble_media_width = if !bubbles {
-        None
-    } else {
-        let reserved = bubble_padding * 2.;
-        let preferred = message.media.iter().enumerate().map(|(index, media)| {
-            super::attachments::preferred_card_width(media, location(index), workspace, local, cx) + reserved
-        }).chain(invitation.is_some().then_some(px(300.) + reserved))
-            .chain((!message.embeds.is_empty()).then_some(px(416.)))
-            .max();
-        preferred.map(|width| fit_media_bubble(width, chat_width, bubble_on_right))
     };
     let media_timestamp = if bubbles && visual_media_only {
         bubble_metadata.as_ref().map(|value| gpui::SharedString::from(value.clone()))
@@ -2243,6 +2257,18 @@ mod tests {
         assert!(narrow <= gpui::px(320. - 72.));
         assert!(outgoing <= gpui::px(320. - 32.));
         assert!(narrow < outgoing);
+    }
+
+    #[test]
+    fn bubble_text_wrap_limit_reserves_padding_and_uses_media_width() {
+        use gpui::px;
+        let chat = Some(px(320.));
+        let padding = px(12.);
+        assert_eq!(super::bubble_text_limit(chat, true, None, padding),
+            Some(super::bubble_width_limit(px(320.), true, 0.88) - px(24.)));
+        assert_eq!(super::bubble_text_limit(chat, false, Some(px(150.)), padding), Some(px(126.)));
+        assert_eq!(super::bubble_text_limit(chat, false, Some(px(20.)), padding), Some(px(1.)));
+        assert_eq!(super::bubble_text_limit(None, false, None, padding), None);
     }
 
     #[test]

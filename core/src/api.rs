@@ -998,6 +998,12 @@ impl Api {
         crate::updates::check(&self.client, running_version).await
     }
 
+    /// Download an exact Windows release package and its checksum using the configured proxy.
+    /// Callers must verify the checksum before extracting or executing any bytes.
+    pub async fn download_windows_update(&self, version: &str, directory: &std::path::Path) -> Result<()> {
+        crate::updates::download_windows(&self.client, env!("CARGO_PKG_VERSION"), version, directory).await
+    }
+
     pub fn new(config: Config) -> Result<Self> {
         let endpoint = config.proxy.endpoint(&config.gateway)?;
         let builder = Client::builder()

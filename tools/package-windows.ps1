@@ -74,6 +74,7 @@ try {
     New-Item -Path $staging -ItemType Directory -Force | Out-Null
 
     Copy-Item -LiteralPath $binary -Destination (Join-Path $staging 'Postline.exe')
+    [IO.File]::WriteAllText((Join-Path $staging 'postline-portable-v1'), '1')
     Copy-Item -LiteralPath (Join-Path $Root 'desktop\assets\postline.ico') -Destination (Join-Path $staging 'postline.ico')
     Copy-Item -LiteralPath (Join-Path $Root 'tools\windows\Register-PostlineProtocol.ps1') -Destination $staging
     Copy-Item -LiteralPath (Join-Path $Root 'tools\windows\Unregister-PostlineProtocol.ps1') -Destination $staging

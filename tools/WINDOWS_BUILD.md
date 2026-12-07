@@ -63,3 +63,43 @@ The application always shows an invitation preview and still requires user confi
 - Windows notification integration is still missing in the current desktop code (`desktop_notifications.rs` only implements `notify-send` on Linux).
 - A real Windows build and runtime test are required before calling this platform supported.
 - The default API currently points to Postline's deployed endpoint; it can be overridden using `POSTLINE_API_BASE_URL` and `POSTLINE_WS_BASE_URL` if necessary.
+
+## In-app updater (Windows portable x64)
+
+The first updater-enabled build must be extracted manually. Its ZIP contains the
+`postline-portable-v1` marker beside `Postline.exe`. The marker is not a security
+signature; it prevents the updater from replacing a Cargo build or a different
+installation layout. Keep the installation in a writable per-user folder.
+
+1. Bump `[workspace.package].version` in `Cargo.toml` and update `Cargo.lock`
+   (`cargo check -p postline-core` locally, then commit both files). Do not reuse
+   a release version. Push the matching `v<version>` tag.
+2. Download the Windows build artifact from Actions. Attach **both inner files**
+   to the GitHub Release of that tag (not the outer Actions artifact):
+   `Postline-<version>-windows-x64.zip` and `Postline-<version>-windows-x64.zip.sha256`.
+   Publish the release; mark prerelease only for a SemVer prerelease tag.
+3. In an older updater-enabled client, open Settings → About → Check for updates
+   → Download update. Wait for verification, then choose Install and restart.
+
+The updater uses the configured Postline HTTP/SOCKS/system/direct proxy, allows
+only HTTPS GitHub asset hosts, and never sends an account token. It checks the ZIP
+SHA-256, extracts only the exact expected executable and verifies its `--version`.
+The embedded Windows PowerShell 5.1 helper waits for the running process to quit,
+replaces `Postline.exe` using a same-volume atomic file replacement, and restarts it.
+The previous binary is retained as `Postline.exe.previous` (or `previous.exe` in
+`.postline-update-*` if moving the backup fails). If the new process starts but
+crashes later, close all Postline processes and restore that backup manually.
+This updates **only the executable**; the portable protocol scripts, icon and
+user data are not replaced. Do not use this updater for a future release requiring
+new external DLLs, scripts or an incompatible portable layout without first
+extending the update format. Linux builds still use the release-page flow.
+
+The SHA-256 sidecar verifies corruption, not an independent publisher signature.
+Packages remain unsigned; Authenticode or signed update manifests should be
+added before relying on unattended production updates. The helper uses no
+administrator elevation. A Windows PowerShell execution restriction or a
+read-only installation may require manual update.
+
+Full Windows CI runs preparation smoke tests (real package, invalid checksum,
+invalid ZIP entry); fast manual builds may skip them. Actual replacement,
+restart, rollback, and startup behavior still require a Windows runtime test.

@@ -35,6 +35,21 @@ enum ParticipantAction {
     CopyId,
 }
 
+const STAGE_PADDING: f32 = 16.;
+const TILE_GAP: f32 = 12.;
+// A soft minimum decides when a narrow scene needs an extra row. It is not a
+// maximum tile size: large scenes distribute all their width across the row.
+const MIN_TILE_WIDTH: f32 = 240.;
+
+fn stage_grid(width: f32, count: usize) -> (usize, f32) {
+    let available = (width - STAGE_PADDING * 2.).max(1.);
+    let preferred = if count <= 3 { count.max(1) } else { (count as f64).sqrt().ceil() as usize };
+    let fitting = ((available + TILE_GAP) / (MIN_TILE_WIDTH + TILE_GAP)).floor() as usize;
+    let columns = preferred.min(fitting.max(1));
+    let tile_width = ((available - TILE_GAP * (columns - 1) as f32) / columns as f32).max(1.);
+    (columns, tile_width)
+}
+
 impl Workspace {
     pub(in crate::workspace) fn voice_fullscreen_button(&self, window: &Window) -> Button {
         let fullscreen = window.is_fullscreen();
@@ -52,7 +67,6 @@ impl Workspace {
         &self,
         room: &Channel,
         width: f32,
-        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
@@ -65,13 +79,7 @@ impl Workspace {
         } else {
             &[]
         };
-        let single = people.len() == 1;
-        let available = (width - 32.).max(1.);
-        let tile_width = if single {
-            available.min((f32::from(window.viewport_size().height) * 0.86).clamp(180., 960.))
-        } else {
-            available.min(300.)
-        };
+        let (columns, tile_width) = stage_grid(width, people.len());
         let join_room = room.clone();
 
         let stage_content = div()
@@ -79,7 +87,7 @@ impl Workspace {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.voice.stage_scroll)
-            .p_4()
+            .p(px(STAGE_PADDING))
             .flex()
             .flex_col()
             .child(div().flex_1().min_h(px(0.)))
@@ -87,15 +95,16 @@ impl Workspace {
                 div()
                     .w_full()
                     .flex()
-                    .flex_wrap()
+                    .flex_col()
                     .flex_shrink_0()
-                    .justify_center()
-                    .gap_3()
-                    .children(
-                        people
-                            .iter()
-                            .map(|person| self.voice_tile(room, person, px(tile_width), cx)),
-                    )
+                    .gap(px(TILE_GAP))
+                    .children(people.chunks(columns).map(|row| {
+                        div().w_full().flex().flex_shrink_0().justify_center()
+                            .gap(px(TILE_GAP))
+                            .children(row.iter().map(|person| {
+                                self.voice_tile(room, person, px(tile_width), cx)
+                            }))
+                    }))
                     .when(people.is_empty() && !connected, |grid| {
                         grid.child(
                             div()
@@ -183,6 +192,7 @@ impl Workspace {
             .min_w(px(0.))
             .w(width)
             .h(height)
+            .flex_none()
             .flex()
             .items_center()
             .justify_center()
@@ -579,6 +589,27 @@ fn crop_stage_banner(image: Arc<RenderImage>) -> Option<Arc<RenderImage>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_participants_use_the_available_stage_width() {
+        assert_eq!(stage_grid(710., 2), (2, 333.));
+        assert_eq!(stage_grid(1600., 2), (2, 778.));
+        assert_eq!(stage_grid(1600., 1), (1, 1568.));
+        assert_eq!(stage_grid(400., 2), (1, 368.));
+    }
+
+    #[test]
+    fn stage_rows_fit_and_keep_an_equal_tile_size() {
+        for width in [96., 320., 524., 710., 1024., 1920., 3840.] {
+            for count in 0..=100 {
+                let (columns, tile) = stage_grid(width, count);
+                assert!(columns >= 1 && columns <= count.max(1));
+                assert!(tile > 0.);
+                assert!((tile * columns as f32 + TILE_GAP * (columns - 1) as f32
+                    - (width - STAGE_PADDING * 2.).max(1.)).abs() < 0.001);
+            }
+        }
+    }
 
     #[test]
     fn banner_crop_centers_the_image_and_preserves_animation_timing() {
