@@ -137,12 +137,19 @@ jobs:
           POSTLINE_EXPECTED_VERSION: ${{ steps.version.outputs.version }}
         run: ./tools/package-windows.ps1 -SkipBuild -Version $env:POSTLINE_EXPECTED_VERSION
 
-      - name: Test updater package preparation (Windows PowerShell 5.1)
+      - name: Test updater package preparation v2 (Windows PowerShell 5.1)
         if: ${{ github.ref_type == 'tag' || inputs.run_core_tests }}
         shell: pwsh
         env:
           POSTLINE_EXPECTED_VERSION: ${{ steps.version.outputs.version }}
-        run: ./tools/windows/Test-PostlineUpdate.ps1 -Version $env:POSTLINE_EXPECTED_VERSION -Archive "dist/Postline-$env:POSTLINE_EXPECTED_VERSION-windows-x64.zip"
+        run: |
+          # Use a separate host so the runner observes the smoke test's exit code,
+          # not an expected failure of an individual updater subprocess.
+          $testScript = (Resolve-Path -LiteralPath './tools/windows/Test-PostlineUpdate.ps1').Path
+          & (Join-Path $PSHOME 'pwsh.exe') -NoLogo -NoProfile -NonInteractive -File $testScript -Version $env:POSTLINE_EXPECTED_VERSION -Archive "dist/Postline-$env:POSTLINE_EXPECTED_VERSION-windows-x64.zip"
+          $testExit = $LASTEXITCODE
+          if ($testExit -ne 0) { throw "Updater smoke tests failed (exit $testExit)." }
+          exit 0
 
       - name: Upload portable ZIP and SHA-256
         uses: actions/upload-artifact@v4

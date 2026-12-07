@@ -3,8 +3,10 @@
 param([Parameter(Mandatory=$true)][string]$Version, [Parameter(Mandatory=$true)][string]$Archive)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-# Expected failures of the child process must be asserted, not thrown by the host.
-if (Test-Path Variable:PSNativeCommandUseErrorActionPreference) { $PSNativeCommandUseErrorActionPreference = $false }
+# The helper runs in an isolated Windows PowerShell process. Its expected
+# nonzero exit codes must never become the smoke test host's LASTEXITCODE.
+if ($Version -notmatch '\A[0-9A-Za-z.+-]+\z') { throw 'Invalid version argument.' }
+Write-Host 'Updater smoke tests v2 (isolated child processes).'
 $Archive = (Resolve-Path -LiteralPath $Archive).Path
 $checksum = "$Archive.sha256"
 $helper = Join-Path $PSScriptRoot 'Apply-PostlineUpdate.ps1'
@@ -21,21 +23,55 @@ function New-Stage([string]$Name) {
     return $path
 }
 function Invoke-Prepare([string]$Path) {
-    & $ps -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $helper -Mode Prepare -Stage $Path -Executable $exe -Version $Version | Out-Host
-    return $LASTEXITCODE
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $ps
+    # Windows file names cannot contain quotes; these are absolute file/dir paths
+    # without trailing separators. Version is restricted to safe ASCII above.
+    $info.Arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Mode Prepare -Stage "{1}" -Executable "{2}" -Version "{3}"' -f $helper, $Path, $exe, $Version
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        # Read both pipes concurrently so a full stderr pipe cannot deadlock CI.
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(120000)) {
+            $process.Kill()
+            $process.WaitForExit()
+            throw 'Updater preparation timed out.'
+        }
+        return [pscustomobject]@{
+            ExitCode = $process.ExitCode
+            StdOut = $stdout.GetAwaiter().GetResult()
+            StdErr = $stderr.GetAwaiter().GetResult()
+        }
+    } finally { $process.Dispose() }
+}
+function Assert-PrepareRejected([string]$Path, [string]$ExpectedError) {
+    $result = Invoke-Prepare $Path
+    if ($result.ExitCode -ne 1 -or
+        -not $result.StdErr.Contains($ExpectedError) -or
+        (Test-Path -LiteralPath (Join-Path $Path 'Postline.exe')) -or
+        (Test-Path -LiteralPath (Join-Path $Path 'verified-exe.sha256'))) {
+        throw "Unexpected rejection result (exit $($result.ExitCode)): $($result.StdErr) $($result.StdOut)"
+    }
+    Write-Host "PASS: rejected as expected: $ExpectedError"
 }
 try {
     $valid = New-Stage 'valid'
     Copy-Item -LiteralPath $Archive -Destination (Join-Path $valid 'package.zip')
     Copy-Item -LiteralPath $checksum -Destination (Join-Path $valid 'package.sha256')
-    if ((Invoke-Prepare $valid) -ne 0) { throw 'Valid release preparation failed.' }
+    $result = Invoke-Prepare $valid
+    if ($result.ExitCode -ne 0) { throw "Valid release preparation failed (exit $($result.ExitCode)): $($result.StdErr) $($result.StdOut)" }
     if (-not (Test-Path -LiteralPath (Join-Path $valid 'Postline.exe') -PathType Leaf)) { throw 'Missing staged executable.' }
     if (-not (Test-Path -LiteralPath (Join-Path $valid 'verified-exe.sha256') -PathType Leaf)) { throw 'Missing verified executable checksum.' }
 
     $bad = New-Stage 'bad-checksum'
     [IO.File]::WriteAllText((Join-Path $bad 'package.zip'), 'tampered package')
     Copy-Item -LiteralPath $checksum -Destination (Join-Path $bad 'package.sha256')
-    if ((Invoke-Prepare $bad) -eq 0 -or (Test-Path -LiteralPath (Join-Path $bad 'Postline.exe'))) { throw 'Accepted tampered package.' }
+    Assert-PrepareRejected $bad 'Release checksum mismatch.'
 
     $wrong = New-Stage 'bad-entry'
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -44,11 +80,10 @@ try {
     try { [void]$zip.CreateEntry('../Postline.exe') } finally { $zip.Dispose() }
     $hash = (Get-FileHash -LiteralPath $wrongArchive -Algorithm SHA256).Hash
     [IO.File]::WriteAllText((Join-Path $wrong 'package.sha256'), "$hash  Postline-$Version-windows-x64.zip")
-    if ((Invoke-Prepare $wrong) -eq 0 -or (Test-Path -LiteralPath (Join-Path $wrong 'Postline.exe'))) { throw 'Accepted invalid archive entry.' }
+    Assert-PrepareRejected $wrong 'Invalid release executable entry.'
     if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -cne $original) { throw 'Preparation modified the installed executable.' }
-    Write-Host 'Updater preparation smoke tests passed (valid package, bad checksum, wrong path).'
 } finally { Remove-Item -LiteralPath $root -Recurse -Force }
 
-# Negative cases intentionally leave LASTEXITCODE nonzero. Report success
-# only after all assertions and cleanup have completed without errors.
+# Report success only after every assertion and cleanup have succeeded.
+Write-Host 'Updater preparation smoke tests passed (valid package, bad checksum, wrong path). [v2]'
 exit 0
