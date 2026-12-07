@@ -48,3 +48,7 @@ try {
     if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -cne $original) { throw 'Preparation modified the installed executable.' }
     Write-Host 'Updater preparation smoke tests passed (valid package, bad checksum, wrong path).'
 } finally { Remove-Item -LiteralPath $root -Recurse -Force }
+
+# Negative cases intentionally leave LASTEXITCODE nonzero. Report success
+# only after all assertions and cleanup have completed without errors.
+exit 0
