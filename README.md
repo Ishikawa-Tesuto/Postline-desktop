@@ -23,6 +23,11 @@ It brings communities, channels, and real-time conversations into a clean, focus
 
 ## Getting Started
 
+On Windows, run the x64 installer from GitHub Releases. It includes libmpv,
+creates a Start menu shortcut, and can register `postline://` invitation links.
+The portable ZIP is also available. On Arch Linux, see the
+[AUR package recipe and build instructions](packaging/aur/README.md).
+
 ### Prerequisites
 
 Install the latest stable [Rust toolchain](https://rustup.rs/).
@@ -51,11 +56,11 @@ cargo run --locked -p postline-desktop
 
 ### Release version
 
-Set `[workspace.package].version` in `Cargo.toml`, refresh `Cargo.lock` with `cargo update --workspace`, and commit both files before tagging the commit as `v<version>`. The client shows the version under **Settings → About Postline** and prints it with `--version`. The Windows workflow checks version tags and produces portable build artifacts.
+Set `[workspace.package].version` in `Cargo.toml`, refresh `Cargo.lock` with `cargo update --workspace`, and commit both files before tagging the commit as `v<version>`. The client shows the version under **Settings → About Postline** and prints it with `--version`. The Windows workflow checks version tags and produces an installer and a portable ZIP.
 
 Run `bash tools/package-linux.sh` for a Linux archive or follow the [Windows build guide](tools/WINDOWS_BUILD.md). Pass the expected version to either script to check it while packaging.
 
-In **Settings → About Postline**, select **Check for updates** to look for compatible packages in the public GitHub Releases. Publish a release for the version tag and attach the portable package produced by the script, together with its checksum. Mark releases with a prerelease version as prereleases on GitHub. Stable clients see stable releases. Prerelease clients see both.
+In **Settings → About Postline**, select **Check for updates** to look for compatible packages in the public GitHub Releases. Attach the installer and portable ZIP with their checksums to the Windows release. Mark releases with a prerelease version as prereleases on GitHub. Stable clients see stable releases. Prerelease clients see both.
 
 ### Attachment Playback
 
@@ -74,9 +79,11 @@ per message and 15,000,000 bytes per file.
 - **Audio containers** include MP3, M4A, AAC, WAV, FLAC, Ogg, Opus, Matroska,
   and WebM audio. Codec availability depends on the installed libmpv build.
 
-Playback uses **libmpv** at runtime. On Arch Linux, install it with
-`sudo pacman -S --needed mpv`. On Windows, use a matching-architecture
-libmpv build and place `libmpv-2.dll` alongside `postline-desktop.exe`.
+Playback uses **libmpv** at runtime. The Windows installer and portable ZIP include
+`libmpv-2.dll` beside `Postline.exe`. Extract the full ZIP the first time you
+upgrade from a package without libmpv. For a Windows build started directly
+with Cargo, place the x64 DLL beside `postline-desktop.exe`.
+On Arch Linux, install it with `sudo pacman -S --needed mpv`.
 Use libmpv from mpv 0.40 or later. Downloads remain available on systems
 without the playback library.
 [mpv installation and Windows builds](https://mpv.io/installation/).

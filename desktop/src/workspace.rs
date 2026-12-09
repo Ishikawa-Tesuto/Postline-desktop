@@ -18,6 +18,7 @@ mod image_viewer;
 mod media_player;
 mod media_transition;
 mod media_player_backend;
+pub(crate) use media_player_backend::check_media;
 mod media_player_format;
 mod media_previews;
 mod media_scheduler;

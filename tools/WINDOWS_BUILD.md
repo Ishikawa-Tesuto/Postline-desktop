@@ -1,16 +1,17 @@
-# Windows x64 portable build — Postline (alpha)
+# Windows x64 packages — Postline (alpha)
 
-This workflow builds the **desktop client only** on a native Windows MSVC machine. It does not package the server or produce a signed installer.
+The workflow builds the desktop client with MSVC and produces an unsigned Inno Setup installer and portable ZIP.
 
 ## Option A — GitHub Actions (from Linux, without a Windows PC)
 
 1. Apply the workflow and build guide to the **root of the `Postline-desktop` Git repository**, then commit and push the changes.
-2. In the repository on GitHub, open **Actions → Windows portable alpha → Run workflow**. Select `main` for the first run to populate the default-branch cache. Keep `run_core_tests` enabled for a validated build, or disable it for a quick manual alpha build only.
+2. In the repository on GitHub, open **Actions → Windows packages → Run workflow**. Select `main` for the first run to populate the default-branch cache. Keep `run_core_tests` enabled for a validated build, or disable it for a quick manual alpha build only.
 3. Open the completed workflow run and download the `Postline-Windows-x64-…` artifact.
-4. Extract the artifact ZIP and then extract the enclosed `Postline-…-windows-x64.zip` to a permanent folder on Windows.
-5. Verify the `.zip.sha256` checksum, extract and launch `Postline.exe`.
+4. Extract the artifact and verify the checksum of the package you intend to use. Run `Postline-…-windows-x64-setup.exe` for a per-user installation. For portable use, extract `Postline-…-windows-x64.zip` to a permanent folder and launch `Postline.exe`.
 
 Pushing a version tag such as `v0.1.0` also starts this workflow. The tag must match the Cargo version. Both triggers produce Actions artifacts for download.
+
+The installer includes libmpv, a Start menu shortcut and a Windows uninstall entry. The setup wizard offers a desktop shortcut and registration of `postline://` links for the current user. Run a newer installer to upgrade an installed copy. CI checks silent installation, the invitation handler, MP4 decoding and uninstallation before uploading the packages.
 
 If the workflow fails, check the first error in the failing step. The workflow validates translations, tests Core in Release (mandatory on version tags, optional on manual runs), compiles the client in Release and packages the resulting executable. Core and Desktop may still have different dependency feature sets, so not every compilation unit can be shared. The release optimization settings and static MSVC CRT are unchanged.
 
@@ -41,6 +42,15 @@ dist\Postline-<version>-windows-x64.zip.sha256
 
 `-Version <version>` checks the expected version. Package names always use the Cargo version reported by the executable.
 
+To compile the installer locally, install Inno Setup 6.7.1 and run this after packaging with `ISCC.exe` on your PATH:
+
+```powershell
+$version = & ./tools/windows/Get-PostlineVersion.ps1
+$dist = (Resolve-Path dist).Path
+$payload = (Resolve-Path "dist/Postline-$version-windows-x64").Path
+ISCC.exe "/DPostlineVersion=$version" "/DPackageDir=$payload" "/O$dist" tools/windows/Postline.iss
+```
+
 ## Deep-link registration (optional)
 
 The portable ZIP includes `Register-PostlineProtocol.ps1` and `Unregister-PostlineProtocol.ps1`. The association uses `HKCU\Software\Classes\postline`, so it requires no administrative privileges. Register **after** extracting to a permanent folder; if moved, re-register. Starting from an untrusted location is not recommended.
@@ -55,7 +65,7 @@ The application always shows an invitation preview and still requires user confi
 - Running that link a second time uses the existing client instead of creating a second tray icon.
 - Images, attachments, theme rendering and clipboard behavior work on Windows.
 - Test voice connection and disconnect, microphone and output devices.
-- To test video/audio playback, obtain a trusted x64 libmpv build (mpv 0.40 or later) and place `libmpv-2.dll` alongside `Postline.exe` after extraction. Follow the upstream [installation guide](https://mpv.io/installation/). The existing portable package does not bundle libmpv; downloading attachments still works without it.
+- Play a video and an audio attachment. The ZIP includes the official x64 LGPL build of libmpv and its license. Packaging checks the upstream ZIP's SHA-256 and runs the staged `Postline.exe` against a small local MP4, exercising DLL loading and software decoding.
 
 ## Known alpha limitations
 
@@ -74,9 +84,9 @@ installation layout. Keep the installation in a writable per-user folder.
 1. Bump `[workspace.package].version` in `Cargo.toml` and update `Cargo.lock`
    (`cargo check -p postline-core` locally, then commit both files). Do not reuse
    a release version. Push the matching `v<version>` tag.
-2. Download the Windows build artifact from Actions. Attach **both inner files**
-   to the GitHub Release of that tag (not the outer Actions artifact):
-   `Postline-<version>-windows-x64.zip` and `Postline-<version>-windows-x64.zip.sha256`.
+2. Download the Windows build artifact from Actions. Attach the portable ZIP,
+   the `Postline-<version>-windows-x64-setup.exe` installer and both
+   `.sha256` files to the GitHub Release of that tag.
    Publish the release; mark prerelease only for a SemVer prerelease tag.
 3. In an older updater-enabled client, open Settings → About → Check for updates
    → Download update. Wait for verification, then choose Install and restart.
@@ -89,10 +99,11 @@ replaces `Postline.exe` using a same-volume atomic file replacement, and restart
 The previous binary is retained as `Postline.exe.previous` (or `previous.exe` in
 `.postline-update-*` if moving the backup fails). If the new process starts but
 crashes later, close all Postline processes and restore that backup manually.
-This updates **only the executable**; the portable protocol scripts, icon and
-user data are not replaced. Do not use this updater for a future release requiring
-new external DLLs, scripts or an incompatible portable layout without first
-extending the update format. Linux builds still use the release-page flow.
+This updates **only the executable**. When upgrading from a package without
+libmpv, extract the full new ZIP manually so that `libmpv-2.dll` and its notices
+are installed alongside `Postline.exe`. Use the same full-ZIP procedure for
+future releases that change the bundled libmpv version. Linux builds still
+use the release-page flow.
 
 The SHA-256 sidecar verifies corruption, not an independent publisher signature.
 Packages remain unsigned; Authenticode or signed update manifests should be

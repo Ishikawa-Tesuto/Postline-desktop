@@ -1,11 +1,11 @@
-name: Windows portable alpha
+name: Windows packages
 
 # Build on demand or for version tags. Branch pushes do not run Windows CI.
 on:
   workflow_dispatch:
     inputs:
       run_core_tests:
-        description: 'Run Core tests (disable only for a quick portable alpha build)'
+        description: 'Run Core tests (disable only for a quick manual build)'
         type: boolean
         default: true
         required: true
@@ -137,6 +137,59 @@ jobs:
           POSTLINE_EXPECTED_VERSION: ${{ steps.version.outputs.version }}
         run: ./tools/package-windows.ps1 -SkipBuild -Version $env:POSTLINE_EXPECTED_VERSION
 
+      - name: Build Windows installer
+        shell: pwsh
+        env:
+          POSTLINE_EXPECTED_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          choco install innosetup --version=6.7.1 --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup installation failed ($LASTEXITCODE)." }
+          $compiler = (Get-Command ISCC.exe -ErrorAction Stop).Source
+          $version = $env:POSTLINE_EXPECTED_VERSION
+          $dist = (Resolve-Path dist).Path
+          $payload = (Resolve-Path "dist/Postline-$version-windows-x64").Path
+          & $compiler "/DPostlineVersion=$version" "/DPackageDir=$payload" "/O$dist" tools/windows/Postline.iss
+          if ($LASTEXITCODE -ne 0) { throw "Installer compilation failed ($LASTEXITCODE)." }
+          $name = "Postline-$version-windows-x64-setup.exe"
+          $installer = Join-Path $dist $name
+          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "$installer.sha256" -Encoding ascii -Value "$hash  $name"
+
+      - name: Test Windows installer
+        shell: pwsh
+        timeout-minutes: 10
+        env:
+          POSTLINE_EXPECTED_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $version = $env:POSTLINE_EXPECTED_VERSION
+          $installer = (Resolve-Path "dist/Postline-$version-windows-x64-setup.exe").Path
+          $destination = Join-Path $env:RUNNER_TEMP 'Postline install smoke'
+          $process = Start-Process -FilePath $installer -ArgumentList "/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$destination`" /TASKS=postlineprotocol" -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw "Installer failed ($($process.ExitCode))." }
+          $exe = Join-Path $destination 'Postline.exe'
+          $uninstaller = Join-Path $destination 'unins000.exe'
+          $commandKey = 'HKCU:\Software\Classes\postline\shell\open\command'
+          try {
+            $reportedVersion = @(& $exe --version)
+            if ($LASTEXITCODE -ne 0 -or $reportedVersion.Count -ne 1 -or $reportedVersion[0] -cne $version) {
+              throw 'Installed Postline reported the wrong version.'
+            }
+            if ((Get-Item -LiteralPath $commandKey).GetValue('') -cne ('"{0}" "%1"' -f $exe)) {
+              throw 'Installer did not register the Postline invitation handler.'
+            }
+            if (Test-Path -LiteralPath (Join-Path $destination 'postline-portable-v1')) {
+              throw 'Installed client must use installer updates.'
+            }
+            & $exe --check-media (Resolve-Path tools/windows/playback-smoke.mp4).Path
+            if ($LASTEXITCODE -ne 0) { throw 'Installed Postline could not decode the MP4 fixture.' }
+          } finally {
+            $process = Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait
+            if ($process.ExitCode -ne 0) { throw "Uninstaller failed ($($process.ExitCode))." }
+          }
+          if ((Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $commandKey)) {
+            throw 'Uninstall left the executable or invitation handler registered.'
+          }
+
       - name: Test updater package preparation v2 (Windows PowerShell 5.1)
         if: ${{ github.ref_type == 'tag' || inputs.run_core_tests }}
         shell: pwsh
@@ -151,13 +204,15 @@ jobs:
           if ($testExit -ne 0) { throw "Updater smoke tests failed (exit $testExit)." }
           exit 0
 
-      - name: Upload portable ZIP and SHA-256
+      - name: Upload installer, portable ZIP and checksums
         uses: actions/upload-artifact@v4
         with:
           name: Postline-Windows-x64-${{ steps.version.outputs.version }}-${{ github.run_number }}
           path: |
             dist/Postline-${{ steps.version.outputs.version }}-windows-x64.zip
             dist/Postline-${{ steps.version.outputs.version }}-windows-x64.zip.sha256
+            dist/Postline-${{ steps.version.outputs.version }}-windows-x64-setup.exe
+            dist/Postline-${{ steps.version.outputs.version }}-windows-x64-setup.exe.sha256
           compression-level: 0
           if-no-files-found: error
           retention-days: 30

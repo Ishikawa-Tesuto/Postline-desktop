@@ -161,6 +161,11 @@ impl AppShell {
 fn launch_arguments() -> Result<Launch> {
     let mut args = std::env::args_os().skip(1);
     let Some(argument) = args.next() else { return Ok(Launch::Show) };
+    if argument == "--check-media" {
+        let path = args.next().ok_or_else(|| anyhow::anyhow!("Expected a local video path"))?;
+        ensure!(args.next().is_none(), "--check-media accepts one video path");
+        return Ok(Launch::CheckMedia(path.into()));
+    }
     ensure!(args.next().is_none(), "Postline accepts one argument");
     if argument == "--version" {
         return Ok(Launch::Version);
@@ -174,6 +179,7 @@ enum Launch {
     Show,
     Invite(String),
     Version,
+    CheckMedia(std::path::PathBuf),
 }
 
 fn parse_invite_argument(link: &str) -> Result<String> {
@@ -204,6 +210,7 @@ fn main() -> Result<()> {
             println!("{VERSION}");
             return Ok(());
         }
+        Launch::CheckMedia(path) => return workspace::check_media(&path),
     };
     gpui::postline_perf::mark("startup.arguments");
     appearance::activate_saved_language();

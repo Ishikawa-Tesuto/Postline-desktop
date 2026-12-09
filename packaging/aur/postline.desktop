@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Postline
+Comment=Communities, messages and voice calls
+Exec=postline-desktop %u
+Icon=postline
+Terminal=false
+Categories=Network;InstantMessaging;
+MimeType=x-scheme-handler/postline;
+StartupNotify=true

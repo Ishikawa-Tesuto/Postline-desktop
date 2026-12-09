@@ -1,0 +1,40 @@
+pkgname=postline-desktop
+pkgver=0.1.1
+pkgrel=1
+pkgdesc='Desktop messaging and voice client for Postline'
+arch=('x86_64')
+url='https://github.com/Ishikawa-Tesuto/Postline-desktop'
+license=('LicenseRef-Unknown')
+depends=('fontconfig' 'glibc' 'libgcc' 'libpulse' 'libxcb' 'libxkbcommon'
+         'libxkbcommon-x11' 'mpv' 'vulkan-icd-loader' 'vulkan-driver' 'wayland')
+makedepends=('cargo' 'clang' 'pkgconf')
+optdepends=('gnome-keyring: persistent session storage under GNOME or other Secret Service desktops'
+            'kwallet: persistent session storage under KDE with Secret Service enabled')
+options=('!debug')
+_webrtc_rev=a545de4
+source=("${pkgname}-${pkgver}.tar.gz::https://codeload.github.com/Ishikawa-Tesuto/Postline-desktop/tar.gz/refs/tags/v${pkgver}"
+        "webrtc-${_webrtc_rev}-linux-x64-release.zip::https://github.com/livekit/rust-sdks/releases/download/webrtc-${_webrtc_rev}/webrtc-linux-x64-release.zip"
+        'postline.desktop')
+sha256sums=('4da2de9c243151b7458cbfa9af84a1b75c2f74bd62e44a7d89cb8f79c7d33aa9'
+            '2ece73b9a72a2cacd73d0c62ac3a414e202f37885c3c8f49dddb43c1443ac0bd'
+            '3292e461de01b3803df41f80afe64da1d90ab6b1f355a98a28d765c134c835ac')
+
+prepare() {
+    cd "Postline-desktop-$pkgver"
+    cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+    cd "Postline-desktop-$pkgver"
+    export LK_CUSTOM_WEBRTC="$srcdir/linux-x64-release"
+    export CARGO_TARGET_DIR="$srcdir/target"
+    cargo build --frozen --release --target "$CARCH-unknown-linux-gnu" -p postline-desktop
+}
+
+package() {
+    cd "Postline-desktop-$pkgver"
+    install -Dm755 "$srcdir/target/$CARCH-unknown-linux-gnu/release/postline-desktop" \
+        "$pkgdir/usr/bin/postline-desktop"
+    install -Dm644 "$srcdir/postline.desktop" "$pkgdir/usr/share/applications/postline.desktop"
+    install -Dm644 desktop/assets/tray.png "$pkgdir/usr/share/icons/hicolor/64x64/apps/postline.png"
+}

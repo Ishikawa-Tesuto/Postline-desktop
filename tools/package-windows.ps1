@@ -41,6 +41,39 @@ function Find-Fxc {
     throw 'fxc.exe was not found. Install the Windows 10/11 SDK with the legacy DirectX shader compiler; GPUI 0.2.2 needs fxc.exe for Release shaders.'
 }
 
+function Install-Libmpv([string]$Destination) {
+    $mpvVersion = '0.42.0'
+    $asset = "libmpv-v$mpvVersion-x86_64-w64-mingw32-lgpl.zip"
+    $release = "https://github.com/mpv-player/mpv/releases/tag/v$mpvVersion"
+    $sha256 = '8e5f77430efc53ef175804ba6618527e3af0448a0dcabf04d3cc72659d1a6fce'
+    $download = [IO.Path]::GetTempFileName()
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/mpv-player/mpv/releases/download/v$mpvVersion/$asset" -OutFile $download
+        if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ine $sha256) {
+            throw "SHA-256 mismatch for $asset."
+        }
+
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [IO.Compression.ZipFile]::OpenRead($download)
+        try {
+            foreach ($file in @('libmpv-2.dll', 'LICENSE.LGPL')) {
+                $entry = $zip.GetEntry($file)
+                if ($null -eq $entry -or $entry.Length -le 0) { throw "$asset is missing $file." }
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $Destination $file))
+            }
+        } finally { $zip.Dispose() }
+    } finally { Remove-Item -LiteralPath $download -Force }
+
+    $notice = @"
+This package includes upstream libmpv $mpvVersion (Windows x64, LGPLv3).
+License: LICENSE.LGPL
+Original binary, source and build links: $release
+Build recipes: https://github.com/mpv-player/mpv/tree/v$mpvVersion/ci
+The libmpv-2.dll beside Postline.exe can be replaced with a compatible build.
+"@
+    Set-Content -LiteralPath (Join-Path $Destination 'libmpv-NOTICE.txt') -Value $notice -Encoding UTF8
+}
+
 Push-Location $Root
 try {
     $cargoVersion = & (Join-Path $PSScriptRoot 'windows/Get-PostlineVersion.ps1')
@@ -74,6 +107,9 @@ try {
     New-Item -Path $staging -ItemType Directory -Force | Out-Null
 
     Copy-Item -LiteralPath $binary -Destination (Join-Path $staging 'Postline.exe')
+    Install-Libmpv $staging
+    & (Join-Path $staging 'Postline.exe') --check-media (Join-Path $PSScriptRoot 'windows/playback-smoke.mp4')
+    if ($LASTEXITCODE -ne 0) { throw 'Packaged Postline could not decode the MP4 smoke fixture.' }
     [IO.File]::WriteAllText((Join-Path $staging 'postline-portable-v1'), '1')
     Copy-Item -LiteralPath (Join-Path $Root 'desktop\assets\postline.ico') -Destination (Join-Path $staging 'postline.ico')
     Copy-Item -LiteralPath (Join-Path $Root 'tools\windows\Register-PostlineProtocol.ps1') -Destination $staging
@@ -83,7 +119,8 @@ try {
 Postline — Windows portable alpha (x64)
 
 1. Extract this ZIP to a permanent folder (for example, %LOCALAPPDATA%\Programs\Postline).
-2. Run Postline.exe. No administrator privileges are required.
+2. Run Postline.exe. Keep libmpv-2.dll beside it for video and audio playback.
+   No administrator privileges are required.
 3. OPTIONAL: To open postline://invite/... links, run in PowerShell from this folder:
       powershell -NoProfile -ExecutionPolicy Bypass -File .\Register-PostlineProtocol.ps1
    Registry changes are made ONLY for the current user (HKCU), not system-wide.

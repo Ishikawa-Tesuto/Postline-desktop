@@ -3,13 +3,14 @@ use super::{
     media_player_format::{Format, Kind},
     media_scheduler::{cancelled, is_cancelled},
 };
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use gpui::RenderImage;
 use libloading::Library;
 use std::{
     collections::HashMap,
     ffi::{c_char, c_double, c_int, c_ulong, c_void, CStr, CString},
     future::Future,
+    io::Read,
     ptr, slice,
     sync::{mpsc, Arc, Mutex, OnceLock},
     time::{Duration, Instant},
@@ -224,14 +225,40 @@ pub(super) fn preview(
 
 /// Decode a local attachment without making a network request or opening an audio output.
 pub(super) fn local_video_preview(bytes: Arc<Vec<u8>>, format: Format) -> Option<VideoPreview> {
-    if format.kind != Kind::Video || !format.matches_header(&bytes) { return None; }
-    let mpv = Mpv::shared().ok()?;
+    decode_local_video(bytes, format).ok()
+}
+
+pub(crate) fn check_media(path: &std::path::Path) -> Result<()> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("Could not open {}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(postline_core::ATTACHMENT_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= postline_core::ATTACHMENT_LIMIT,
+        "Video exceeds the attachment limit"
+    );
+    let format = Format::for_media(&postline_core::Media {
+        original_name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        ..Default::default()
+    })
+    .context("Unsupported video format")?;
+    decode_local_video(Arc::new(bytes), format)?;
+    Ok(())
+}
+
+fn decode_local_video(bytes: Arc<Vec<u8>>, format: Format) -> Result<VideoPreview> {
+    ensure!(format.kind == Kind::Video && format.matches_header(&bytes), "Invalid video header");
+    let mpv = Mpv::shared()?;
     let (_commands, receiver) = mpsc::channel();
     let output = Mutex::new(Latest::default());
     let input = MediaInput::LocalPreview(bytes, Instant::now() + Duration::from_secs(2));
-    play(mpv, format, input, receiver, &output, None, true, false).ok()?;
-    let latest = output.into_inner().ok()?;
-    Some(VideoPreview { poster: latest.frame?, aspect: latest.status.video_aspect? })
+    play(mpv, format, input, receiver, &output, None, true, false)?;
+    let latest = output.into_inner().expect("media state lock");
+    Ok(VideoPreview {
+        poster: latest.frame.context("No decoded video frame")?,
+        aspect: latest.status.video_aspect.context("Unknown video aspect ratio")?,
+    })
 }
 
 async fn preview_chunk<T>(
@@ -916,7 +943,7 @@ impl Mpv {
         // mpv and its dependencies can own process-wide state. Releasing the
         // last native handle must not unload their code between attachments.
         static MPV: OnceLock<Result<Mpv, String>> = OnceLock::new();
-        MPV.get_or_init(|| Self::load().map_err(|error| error.to_string()))
+        MPV.get_or_init(|| Self::load().map_err(|error| format!("{error:#}")))
             .as_ref()
             .map_err(|error| anyhow!("{error}"))
     }
@@ -966,7 +993,9 @@ fn open_library() -> Result<Library> {
             .ok_or_else(|| anyhow!("no executable directory"))?;
         let dll = directory.join("libmpv-2.dll");
         let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
-        return Ok(unsafe { WindowsLibrary::load_with_flags(dll, flags) }?.into());
+        return Ok(unsafe { WindowsLibrary::load_with_flags(&dll, flags) }
+            .with_context(|| format!("Could not load {}", dll.display()))?
+            .into());
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
