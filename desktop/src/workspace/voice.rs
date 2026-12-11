@@ -22,6 +22,8 @@ use cues::Cue;
 mod settings;
 mod stage;
 mod screen_audio;
+#[cfg(target_os = "windows")]
+mod screen_audio_windows;
 pub(super) mod video;
 use settings::{
     AudioDevices, AudioPreferences, AudioRoutes, DeviceChange, MicProcessing, RouteUpdate,
@@ -57,6 +59,12 @@ pub(super) fn speaking_avatar(
         .child(avatar)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VolumeKind {
+    Microphone,
+    Screen,
+}
+
 #[derive(Debug)]
 enum Command {
     Leave,
@@ -65,7 +73,7 @@ enum Command {
     Microphone(bool),
     Deafened(bool),
     MuteParticipant { id: String, muted: bool },
-    ParticipantVolume { id: String, percent: u8 },
+    ParticipantVolume { id: String, kind: VolumeKind, percent: u8 },
     OutputVolume(u8),
     SpeechThreshold(i8),
     RefreshDevices,
@@ -329,23 +337,30 @@ fn set_remote_subscriptions(room: &Room, deafened: bool, muted: &BTreeSet<String
     }
 }
 
-fn apply_participant_volume(participant: &RemoteParticipant, percent: u8, output: u8) {
+fn remote_audio_gain(source: TrackSource, mic: u8, screen: u8, output: u8) -> Option<f64> {
+    match source {
+        TrackSource::Microphone => Some(playback_gain(mic, output)),
+        TrackSource::ScreenshareAudio => Some(playback_gain(screen, output)),
+        _ => None,
+    }
+}
+
+fn apply_participant_volume(participant: &RemoteParticipant, mic: u8, screen: u8, output: u8) {
     for (_, publication) in participant.track_publications() {
-        let gain = match publication.source() {
-            TrackSource::Microphone => playback_gain(percent, output),
-            // Screen audio follows the master output but not mic volume.
-            TrackSource::ScreenshareAudio => playback_gain(100, output),
-            _ => continue,
-        };
+        let Some(gain) = remote_audio_gain(publication.source(), mic, screen, output) else { continue; };
         if let Some(RemoteTrack::Audio(track)) = publication.track() {
             track.rtc_track().set_volume(gain);
         }
     }
 }
 
-fn apply_room_volume(room: &Room, volumes: &BTreeMap<String, u8>, output: u8) {
+fn apply_room_volume(room: &Room, volumes: &BTreeMap<String, u8>, screen_volumes: &BTreeMap<String, u8>,
+    output: u8, deafened: bool, muted: &BTreeSet<String>) {
     for (identity, participant) in room.remote_participants() {
-        apply_participant_volume(&participant, volumes.get(identity.as_str()).copied().unwrap_or(100), output);
+        let id = identity.as_str();
+        let output = if deafened || muted.contains(id) { 0 } else { output };
+        apply_participant_volume(&participant, volumes.get(id).copied().unwrap_or(100),
+            screen_volumes.get(id).copied().unwrap_or(100), output);
     }
 }
 
@@ -511,8 +526,9 @@ async fn run_room(
     let mut deafened = false;
     let mut muted_participants = BTreeSet::new();
     let mut volumes = audio_preferences.participant_volumes.get(&session.user.id).cloned().unwrap_or_default();
+    let mut screen_volumes = audio_preferences.screen_volumes.get(&session.user.id).cloned().unwrap_or_default();
     let mut output_volume = audio_preferences.output_volume.min(100);
-    apply_room_volume(&room, &volumes, output_volume);
+    apply_room_volume(&room, &volumes, &screen_volumes, output_volume, deafened, &muted_participants);
     let mut activity = activity::Activity::with_threshold(audio_preferences.speech_threshold_db);
     let mut local_speaking = false;
     let mut reconnecting = false;
@@ -551,6 +567,7 @@ async fn run_room(
                 Some(Command::Deafened(value)) => {
                     deafened = value;
                     set_remote_subscriptions(&room, deafened, &muted_participants);
+                    apply_room_volume(&room, &volumes, &screen_volumes, output_volume, deafened, &muted_participants);
                     let _ = events.send(Event::Deafened(deafened));
                 }
                 Some(Command::MuteParticipant { id, muted }) => {
@@ -560,16 +577,24 @@ async fn run_room(
                         muted_participants.remove(&id);
                     }
                     set_remote_subscriptions(&room, deafened, &muted_participants);
+                    apply_room_volume(&room, &volumes, &screen_volumes, output_volume, deafened, &muted_participants);
                 }
-                Some(Command::ParticipantVolume { id, percent }) => {
-                    volumes.insert(id.clone(), percent);
+                Some(Command::ParticipantVolume { id, kind, percent }) => {
+                    let selected_volumes = match kind {
+                        VolumeKind::Microphone => &mut volumes,
+                        VolumeKind::Screen => &mut screen_volumes,
+                    };
+                    selected_volumes.insert(id.clone(), percent.min(100));
+                    let mic = volumes.get(&id).copied().unwrap_or(100);
+                    let screen = screen_volumes.get(&id).copied().unwrap_or(100);
+                    let output = if deafened || muted_participants.contains(&id) { 0 } else { output_volume };
                     if let Some(participant) = room.remote_participants().get(&ParticipantIdentity(id)) {
-                        apply_participant_volume(participant, percent, output_volume);
+                        apply_participant_volume(participant, mic, screen, output);
                     }
                 }
                 Some(Command::OutputVolume(percent)) => {
                     output_volume = percent.min(100);
-                    apply_room_volume(&room, &volumes, output_volume);
+                    apply_room_volume(&room, &volumes, &screen_volumes, output_volume, deafened, &muted_participants);
                 }
                 Some(Command::SpeechThreshold(db)) => {
                     activity.set_threshold(db);
@@ -622,10 +647,13 @@ async fn run_room(
                         track.rtc_track().set_volume(0.0);
                         publication.set_subscribed(false);
                     } else {
-                        let percent = if publication.source() == TrackSource::Microphone {
-                            volumes.get(participant.identity().as_str()).copied().unwrap_or(100)
-                        } else { 100 };
-                        track.rtc_track().set_volume(playback_gain(percent, output_volume));
+                        let identity = participant.identity();
+                        let id = identity.as_str();
+                        if let Some(gain) = remote_audio_gain(publication.source(),
+                            volumes.get(id).copied().unwrap_or(100),
+                            screen_volumes.get(id).copied().unwrap_or(100), output_volume) {
+                            track.rtc_track().set_volume(gain);
+                        }
                     }
                 }
                 Some(RoomEvent::TrackSubscribed { track: RemoteTrack::Video(track), publication, participant }) => {
@@ -678,7 +706,7 @@ async fn run_room(
                     reconnecting = false;
                     let _ = events.send(Event::Reconnecting(false));
                     set_remote_subscriptions(&room, deafened, &muted_participants);
-                    apply_room_volume(&room, &volumes, output_volume);
+                    apply_room_volume(&room, &volumes, &screen_volumes, output_volume, deafened, &muted_participants);
                     let _ = events.send(Event::People(list_people(&room)));
                 }
                 Some(RoomEvent::Disconnected { .. }) | None => break,
@@ -1373,6 +1401,16 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_and_microphone_gain_are_independent() {
+        assert_eq!(remote_audio_gain(TrackSource::Microphone, 20, 80, 50), Some(0.1));
+        assert_eq!(remote_audio_gain(TrackSource::ScreenshareAudio, 20, 80, 50), Some(0.4));
+        assert_eq!(remote_audio_gain(TrackSource::Microphone, 100, 0, 100), Some(1.0));
+        assert_eq!(remote_audio_gain(TrackSource::ScreenshareAudio, 100, 0, 100), Some(0.0));
+        assert_eq!(remote_audio_gain(TrackSource::ScreenshareAudio, 100, 100, 0), Some(0.0));
+        assert_eq!(remote_audio_gain(TrackSource::Camera, 100, 100, 100), None);
+    }
 
     #[test]
     fn sound_indicator_matches_local_deafen_and_participant_mute() {

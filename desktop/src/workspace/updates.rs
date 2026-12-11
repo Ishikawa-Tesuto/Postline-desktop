@@ -38,6 +38,8 @@ mod windows {
         let system_root = std::env::var_os("SystemRoot").context("missing SystemRoot")?;
         let powershell = PathBuf::from(system_root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
         let mut command = Command::new(powershell);
+        command.env_remove("PSModulePath");
+        command.creation_flags(CREATE_NO_WINDOW);
         command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(stage.join("Apply-PostlineUpdate.ps1"))
             .arg("-Mode").arg(mode)
@@ -53,8 +55,7 @@ mod windows {
         std::fs::write(stage.path().join("Apply-PostlineUpdate.ps1"), HELPER)?;
         api.download_windows_update(&version, stage.path()).await?;
         tokio::task::spawn_blocking(move || {
-            let status = command(stage.path(), &exe, &version, "Prepare")?
-                .creation_flags(CREATE_NO_WINDOW).status()?;
+            let status = command(stage.path(), &exe, &version, "Prepare")?.status()?;
             ensure!(status.success(), "update package verification failed");
             Ok(Prepared { version, stage, exe })
         }).await?
@@ -64,9 +65,8 @@ mod windows {
         pub(super) fn start_install(&self) -> Result<()> {
             let mut command = command(self.stage.path(), &self.exe, &self.version, "Install")?;
             command.arg("-ParentPid").arg(std::process::id().to_string());
-            // Launch a separate process before requesting the application's real quit.
-            // Do not hide its console: errors must remain visible after Postline exits.
-            command.creation_flags(0x00000010).spawn()?;
+            // The updater reports install errors in a native dialog after Postline exits.
+            command.spawn()?;
             Ok(())
         }
         pub(super) fn hand_off(self) { let _ = self.stage.keep(); }

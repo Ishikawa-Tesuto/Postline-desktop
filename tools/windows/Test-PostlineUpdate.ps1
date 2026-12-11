@@ -28,6 +28,8 @@ function Invoke-Prepare([string]$Path) {
     # Windows file names cannot contain quotes; these are absolute file/dir paths
     # without trailing separators. Version is restricted to safe ASCII above.
     $info.Arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Mode Prepare -Stage "{1}" -Executable "{2}" -Version "{3}"' -f $helper, $Path, $exe, $Version
+    # Build the default module path for Windows PowerShell, not the PowerShell 7 host.
+    $info.EnvironmentVariables.Remove('PSModulePath')
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
@@ -66,7 +68,10 @@ try {
     $result = Invoke-Prepare $valid
     if ($result.ExitCode -ne 0) { throw "Valid release preparation failed (exit $($result.ExitCode)): $($result.StdErr) $($result.StdOut)" }
     if (-not (Test-Path -LiteralPath (Join-Path $valid 'Postline.exe') -PathType Leaf)) { throw 'Missing staged executable.' }
-    if (-not (Test-Path -LiteralPath (Join-Path $valid 'verified-exe.sha256') -PathType Leaf)) { throw 'Missing verified executable checksum.' }
+    $stagedHash = Join-Path $valid 'verified-exe.sha256'
+    if (-not (Test-Path -LiteralPath $stagedHash -PathType Leaf)) { throw 'Missing verified executable checksum.' }
+    $expectedHash = (Get-FileHash -LiteralPath (Join-Path $valid 'Postline.exe') -Algorithm SHA256).Hash
+    if ([IO.File]::ReadAllText($stagedHash).Trim() -ine $expectedHash) { throw 'Staged executable checksum is incorrect.' }
 
     $bad = New-Stage 'bad-checksum'
     [IO.File]::WriteAllText((Join-Path $bad 'package.zip'), 'tampered package')

@@ -60,6 +60,7 @@ pub(super) struct AudioPreferences {
     output: Option<Device>,
     pub(super) microphone_muted: bool,
     pub(super) participant_volumes: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u8>>,
+    pub(super) screen_volumes: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u8>>,
     #[serde(flatten)]
     pub(super) processing: MicProcessing,
     pub(super) encoding: VoiceEncoding,
@@ -75,6 +76,7 @@ impl Default for AudioPreferences {
             // A new installation never publishes audible speech without consent.
             microphone_muted: true,
             participant_volumes: Default::default(),
+            screen_volumes: Default::default(),
             processing: MicProcessing::default(),
             encoding: VoiceEncoding::default(),
             output_volume: 100,
@@ -388,15 +390,20 @@ mod tests {
         let input = Device { id: "input-guid".into(), name: "USB microphone".into() };
         let mut preferences: AudioPreferences =
             serde_json::from_str(r#"{"noise_suppression":false,"auto_gain":false}"#).unwrap();
+        assert!(preferences.screen_volumes.is_empty());
         preferences.input = Some(input.clone());
         preferences.speech_threshold_db = -45;
         preferences.participant_volumes.entry("account-one".into()).or_default().insert("listener".into(), 25);
         preferences.participant_volumes.entry("account-two".into()).or_default().insert("listener".into(), 75);
+        preferences.screen_volumes.entry("account-one".into()).or_default().insert("listener".into(), 80);
+        preferences.screen_volumes.entry("account-two".into()).or_default().insert("listener".into(), 0);
         let restored: AudioPreferences = serde_json::from_slice(&serde_json::to_vec(&preferences).unwrap()).unwrap();
         assert_eq!(restored.input, Some(input));
         assert_eq!(restored.speech_threshold_db, -45);
         assert_eq!(restored.participant_volumes["account-one"]["listener"], 25);
         assert_eq!(restored.participant_volumes["account-two"]["listener"], 75);
+        assert_eq!(restored.screen_volumes["account-one"]["listener"], 80);
+        assert_eq!(restored.screen_volumes["account-two"]["listener"], 0);
         assert_eq!(restored.processing, preferences.processing);
         let options = AudioSourceOptions::from(restored.processing);
         assert!(options.echo_cancellation);

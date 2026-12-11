@@ -298,9 +298,12 @@ pub(super) fn live_badge(cx: &App) -> gpui::Div {
 impl Render for Feed {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Only this entity is notified for each frame, never the Workspace.
-        div().size_full().overflow_hidden().bg(Theme::global(cx).colors.sidebar)
+        // GPUI overflow masks are rectangular. Round the actual image as well
+        // as the background, using the same geometry as the stage tile.
+        let radius = crate::appearance::themes::FrameTarget::VoiceTile.current(cx);
+        div().size_full().rounded(radius).overflow_hidden().bg(Theme::global(cx).colors.sidebar)
             .children(self.image.as_ref().map(|image| {
-                img(image.clone()).size_full().object_fit(ObjectFit::Contain)
+                img(image.clone()).size_full().object_fit(ObjectFit::Contain).rounded(radius)
             }))
     }
 }
@@ -952,7 +955,7 @@ impl Workspace {
     }
 
     fn refresh_screen_audio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !cfg!(target_os = "linux") || self.voice.phase != Phase::Connected
+        if !cfg!(any(target_os = "linux", target_os = "windows")) || self.voice.phase != Phase::Connected
             || self.voice.video_pending.contains(&Kind::Screen) || self.voice.video_active.contains(&Kind::Screen) { return; }
         let Some(modal) = self.modal.as_mut() else { return; };
         if modal.is_closing() { return; }
@@ -992,7 +995,7 @@ impl Workspace {
         let hint = if picker.audio_loading { tr("common.loading").to_owned() }
             else if let Some(error) = &picker.audio_error { error.clone() }
             else if picker.audio_sources.is_some() && sources.is_empty() { tr("voice.screen_audio.empty").to_owned() }
-            else { tr("voice.screen_audio.hint").to_owned() };
+            else { tr(if cfg!(target_os = "windows") { "voice.screen_audio.windows_hint" } else { "voice.screen_audio.hint" }).to_owned() };
         div().flex_shrink_0().flex().flex_col().gap_1()
             .child(div().text_sm().text_color(colors.muted_foreground).child(tr("voice.screen_audio.title")))
             .child(div().flex().flex_wrap().gap_2().items_center()
@@ -1081,7 +1084,7 @@ impl Workspace {
             return div().size_full().min_h(px(0.)).min_w(px(0.)).flex().flex_col().gap_3()
                 .child(div().flex_1().min_h(px(0.)).text_sm().child(status))
                 .child(self.screen_quality_control(picker, connected && !pending && !active, cx))
-                .when(cfg!(target_os = "linux"), |body| body.child(self.screen_audio_control(picker, connected && !pending && !active, cx)))
+                .when(cfg!(any(target_os = "linux", target_os = "windows")), |body| body.child(self.screen_audio_control(picker, connected && !pending && !active, cx)))
                 .child(div().flex().flex_wrap().justify_end().items_center().gap_2()
                     .child(controls::labelled_action("screen-picker-system-close", tr(if active { "common.close" } else { "common.cancel" }))
                         .on_click(cx.listener(|view, _, window, cx| view.close_modal(window, cx))))
@@ -1149,7 +1152,7 @@ impl Workspace {
                     }))
                 }))
             .child(self.screen_quality_control(picker, connected && !self.voice.video_pending.contains(&Kind::Screen), cx))
-            .when(cfg!(target_os = "linux"), |body| body.child(self.screen_audio_control(picker, connected && !self.voice.video_pending.contains(&Kind::Screen) && !self.voice.video_active.contains(&Kind::Screen), cx)))
+            .when(cfg!(any(target_os = "linux", target_os = "windows")), |body| body.child(self.screen_audio_control(picker, connected && !self.voice.video_pending.contains(&Kind::Screen) && !self.voice.video_active.contains(&Kind::Screen), cx)))
             .child(div().flex().flex_wrap().justify_end().items_center().gap_2().flex_shrink_0()
                 .child(controls::labelled_action("screen-picker-cancel", tr("common.cancel"))
                     .on_click(cx.listener(|view, _, window, cx| view.close_modal(window, cx))))
@@ -1207,7 +1210,8 @@ impl Workspace {
                 let name = self.authors.get(&info.owner_id).or_else(|| self.voice.people.iter()
                     .find(|person| person.id == info.owner_id).map(|person| &person.name))
                     .unwrap_or(&info.name);
-                div().flex_1().min_w(px(160.)).max_w_full().rounded(theme.radius)
+                div().flex_1().min_w(px(160.)).max_w_full()
+                    .rounded(crate::appearance::themes::FrameTarget::VoiceTile.current(cx))
                     .overflow_hidden().bg(theme.colors.sidebar)
                     .child(div().w_full().h(px(230.)).child(feed.clone()))
                     .child(div().px_2().py_1().flex().items_center().gap_2().text_sm()

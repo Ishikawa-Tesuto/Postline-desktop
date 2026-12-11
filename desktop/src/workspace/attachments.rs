@@ -53,6 +53,7 @@ enum ClipboardData {
     Files(Vec<PathBuf>),
     Image(Vec<u8>),
     Text(String),
+    MissingFiles,
     Unavailable,
 }
 
@@ -64,22 +65,52 @@ fn clipboard_text(text: String) -> ClipboardData {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn clipboard_file_path(path: PathBuf) -> Option<PathBuf> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let path = if path.is_absolute() {
+        path
+    } else {
+        // arboard removes file:// but leaves the local URI authority in place.
+        std::path::Path::new("/").join(path.strip_prefix("localhost").ok()?)
+    };
+    // arboard decodes text/uri-list by splitting on LF, leaving the CR in
+    // CRLF records. Prefer the original if it is an actual filename.
+    if let Some(bytes) = path.as_os_str().as_bytes().strip_suffix(b"\r") {
+        if matches!(path.try_exists(), Ok(false)) {
+            let without_cr = PathBuf::from(OsStr::from_bytes(bytes));
+            if without_cr.try_exists().unwrap_or(false) {
+                return Some(without_cr);
+            }
+        }
+    }
+    Some(path)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clipboard_file_path(path: PathBuf) -> Option<PathBuf> {
+    Some(path)
+}
+
 fn clipboard_data(allow_attachments: bool) -> anyhow::Result<ClipboardData> {
     let Ok(mut clipboard) = arboard::Clipboard::new() else {
         return Ok(ClipboardData::Unavailable);
     };
     if allow_attachments {
-        if let Ok(files) = clipboard.get().file_list() {
-            if !files.is_empty() {
-                return Ok(ClipboardData::Files(files));
-            }
+        let paths = clipboard.get().file_list().unwrap_or_default();
+        let has_files = !paths.is_empty();
+        let files = paths.into_iter().filter_map(clipboard_file_path).collect::<Vec<_>>();
+        if files.iter().any(|path| !matches!(path.try_exists(), Ok(false))) {
+            return Ok(ClipboardData::Files(files));
         }
         if let Ok(image) = clipboard.get().image() {
             return encode_clipboard_image(image);
         }
+        if has_files {
+            return Ok(ClipboardData::MissingFiles);
+        }
     }
-    // Carry the actual text back to the original input instead of dispatching
-    // a second paste action that would read a potentially different clipboard.
     Ok(clipboard.get_text().map(clipboard_text).unwrap_or(ClipboardData::Unavailable))
 }
 
@@ -90,12 +121,27 @@ fn encode_clipboard_image(image: arboard::ImageData<'_>) -> anyhow::Result<Clipb
         && image.bytes.len() as u64 <= 96 * 1024 * 1024, tr("attachments.file_size_limit"));
     let pixels = image::RgbaImage::from_raw(width, height, image.bytes.into_owned())
         .ok_or_else(|| anyhow::anyhow!("{}", tr("viewer.unsupported_image")))?;
+    encode_clipboard_pixels(pixels)
+}
+
+fn encode_clipboard_pixels(pixels: image::RgbaImage) -> anyhow::Result<ClipboardData> {
     let mut encoded = std::io::Cursor::new(Vec::new());
     pixels.write_to(&mut encoded, image::ImageFormat::Png)?;
     let bytes = encoded.into_inner();
     anyhow::ensure!(bytes.len() as u64 <= postline_core::ATTACHMENT_LIMIT,
         tr("attachments.file_size_limit"));
     Ok(ClipboardData::Image(bytes))
+}
+
+fn native_clipboard_image(bytes: &[u8]) -> anyhow::Result<ClipboardData> {
+    anyhow::ensure!(bytes.len() <= 96 * 1024 * 1024, tr("attachments.file_size_limit"));
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    encode_clipboard_pixels(reader.decode()?.into_rgba8())
 }
 
 #[derive(Default)]
@@ -217,39 +263,56 @@ impl Workspace {
         }
         let revision = self.account_revision;
         let allow_attachments = self.accepts_attachment(surface, &channel);
+        let tokio_runtime = self.runtime.clone();
         let job = self.runtime.spawn_blocking(move || clipboard_data(allow_attachments));
         cx.spawn_in(window, async move |view, cx| {
-            let result = job.await.map_err(anyhow::Error::from).and_then(|result| result);
-            let _ = view.update_in(cx, |view, window, cx| {
-                if view.account_revision != revision
-                    || view.channel_id_on_surface(surface) != Some(channel.as_str())
-                    || view.composer_input(surface) != &input
-                    || !input.focus_handle(cx).is_focused(window)
-                    || !window.is_window_active()
-                    || view.modal.is_some()
-                    || view.edit_pending(surface)
-                {
-                    return;
+            let mut result = job.await.map_err(anyhow::Error::from).and_then(|result| result);
+            let still_target = |view: &Workspace, window: &Window, cx: &Context<Workspace>| {
+                view.account_revision == revision
+                    && view.channel_id_on_surface(surface) == Some(channel.as_str())
+                    && view.composer_input(surface) == &input
+                    && input.focus_handle(cx).is_focused(window)
+                    && window.is_window_active()
+                    && view.modal.is_none()
+                    && !view.edit_pending(surface)
+            };
+            let missing_files = matches!(result, Ok(ClipboardData::MissingFiles));
+            if matches!(result, Ok(ClipboardData::Unavailable)) || missing_files {
+                let fallback = view.update_in(cx, |view, window, cx| {
+                    if still_target(view, window, cx) {
+                        cx.read_from_clipboard()
+                    } else { None }
+                }).ok().flatten();
+                if let Some(item) = fallback {
+                    if let Some(text) = item.text().filter(|text| !missing_files && !text.is_empty()) {
+                        result = Ok(clipboard_text(text));
+                    } else if allow_attachments {
+                        let image = item.into_entries().find_map(|entry| match entry {
+                            gpui::ClipboardEntry::Image(image) => Some(image),
+                            _ => None,
+                        });
+                        if let Some(image) = image {
+                            result = tokio_runtime.spawn_blocking(move || native_clipboard_image(&image.bytes))
+                                .await.map_err(anyhow::Error::from).and_then(|result| result);
+                        }
+                    }
                 }
+            }
+            let _ = view.update_in(cx, |view, window, cx| {
+                if !still_target(view, window, cx) { return; }
                 match result {
                     Ok(ClipboardData::Text(text)) => {
                         input.update(cx, |input, cx| input.replace(text, window, cx));
                     }
-                    Ok(ClipboardData::Unavailable) => {
-                        // Some Wayland compositors do not expose data-control to
-                        // arboard. The focused GPUI window can still read text.
-                        // Never replace a selection with an empty/non-text item.
-                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                            if let ClipboardData::Text(text) = clipboard_text(text) {
-                                input.update(cx, |input, cx| input.replace(text, window, cx));
-                            }
-                        }
-                    }
                     Ok(ClipboardData::Files(files)) if view.accepts_attachment(surface, &channel) => {
-                        view.stage_attachment_paths(channel, files, cx);
+                        view.stage_attachment_paths(channel.clone(), files, cx);
                     }
                     Ok(ClipboardData::Image(bytes)) if view.accepts_attachment(surface, &channel) => {
-                        view.stage_attachments(channel, vec![AttachmentInput::Clipboard(Arc::new(bytes))], cx);
+                        view.stage_attachments(channel.clone(), vec![AttachmentInput::Clipboard(Arc::new(bytes))], cx);
+                    }
+                    Ok(ClipboardData::MissingFiles) => {
+                        view.attachment_notice(&channel, tr("attachments.file_unavailable").into());
+                        cx.notify();
                     }
                     Err(error) => {
                         view.attachment_notice(&channel, crate::locale::tf!("attachments.failed", error = error));
@@ -831,7 +894,13 @@ fn attachment_name(path: &std::path::Path) -> String {
 
 fn read_attachment(path: &std::path::Path) -> anyhow::Result<(String, &'static str, Vec<u8>)> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
+    let file = std::fs::File::open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!("{}", tr("attachments.file_unavailable"))
+        } else {
+            error.into()
+        }
+    })?;
     anyhow::ensure!(
         file.metadata()?.is_file(),
         tr("attachments.file_size_limit")
@@ -1225,6 +1294,34 @@ pub(super) fn media_card(
 }
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clipboard_file_paths_handle_crlf_and_local_authority() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("photo with spaces.png");
+        std::fs::write(&file, b"example").unwrap();
+        let with_cr = directory.path().join("photo with spaces.png\r");
+        assert_eq!(clipboard_file_path(with_cr.clone()), Some(file.clone()));
+        let local_uri_path = std::path::Path::new("localhost").join(file.strip_prefix("/").unwrap());
+        assert_eq!(clipboard_file_path(local_uri_path), Some(file));
+        assert_eq!(clipboard_file_path(PathBuf::from("remote.example/photo.png")), None);
+
+        std::fs::write(&with_cr, b"real filename").unwrap();
+        assert_eq!(clipboard_file_path(with_cr.clone()), Some(with_cr));
+    }
+
+    #[test]
+    fn native_clipboard_image_preserves_pixels_and_rejects_invalid_data() {
+        let pixels = image::RgbaImage::from_pixel(2, 1, image::Rgba([15, 60, 200, 190]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let ClipboardData::Image(encoded) = native_clipboard_image(bytes.get_ref()).unwrap() else {
+            panic!("expected PNG clipboard attachment");
+        };
+        assert_eq!(image::load_from_memory(&encoded).unwrap().to_rgba8(), pixels);
+        assert!(native_clipboard_image(b"invalid image").is_err());
+    }
+
     use super::*;
 
     #[test]

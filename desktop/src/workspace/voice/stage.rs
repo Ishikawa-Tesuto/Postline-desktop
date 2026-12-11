@@ -23,7 +23,7 @@ use crate::{
     },
 };
 
-use super::{video, Command, Person, Phase, Workspace};
+use super::{video, Command, Person, Phase, VolumeKind, Workspace};
 
 // A viewer never owns a media track. It only changes where the existing Feed
 // entity is rendered, so opening it cannot start another capture/subscription.
@@ -209,15 +209,15 @@ impl Workspace {
                 .child(div().min_w(px(0.)).flex_1().flex().items_center().gap_2()
                     .child(div().min_w(px(0.)).truncate().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
                     .when(screen, |row| row.child(video::live_badge(cx)))
-                    .child(div().min_w(px(0.)).truncate().text_xs().text_color(colors.muted_foreground)
-                        .child(tr(if screen { "voice.screen_stream" } else { "voice.camera_stream" }))))
+                    .when(!screen, |row| row.child(div().min_w(px(0.)).truncate().text_xs().text_color(colors.muted_foreground)
+                        .child(tr("voice.camera_stream")))))
                 .child(icon_action("voice-stream-fullscreen", tr(if view.fullscreen { "voice.exit_fullscreen" } else { "voice.fullscreen" }), FIT)
                     .selected(view.fullscreen)
                     .on_click(cx.listener(|workspace, _, window, cx| workspace.toggle_stream_fullscreen(window, cx)))))
             .child(div().flex().flex_col().flex_1().min_h(px(0.)).min_w(px(0.)).w_full()
                 .when(!view.fullscreen, |panel| panel.p_2())
-                .child(div().relative().flex_1().min_h(px(0.)).min_w(px(0.)).w_full()
-                    .when(!view.fullscreen, |panel| panel.rounded(radius).border_1().border_color(colors.border))
+                .child(div().relative().flex_1().min_h(px(0.)).min_w(px(0.)).w_full().rounded(radius)
+                    .when(!view.fullscreen, |panel| panel.border_1().border_color(colors.border))
                     .overflow_hidden().bg(colors.sidebar).child(feed.clone())))
     }
 
@@ -465,12 +465,20 @@ impl Workspace {
         let radius = crate::appearance::themes::FrameTarget::VoiceTile.current(cx);
         let stream = id.to_owned();
         let expand_stream = stream.clone();
+        let owner = info.owner_id.clone();
+        let menu_channel = self.voice.channel_id.clone();
         div().id(SharedString::from(format!("voice-stage-stream-{id}")))
             .relative().min_w(px(0.)).w(width).h(width * (9. / 16.))
             .flex_none().rounded(radius).overflow_hidden()
             .bg(colors.sidebar).border_2().border_color(colors.border)
             .cursor_pointer()
             .on_click(cx.listener(move |workspace, _, window, cx| workspace.open_stream_view(&stream, window, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |workspace, event: &MouseDownEvent, window, cx| {
+                if let Some(channel) = menu_channel.as_deref() {
+                    cx.stop_propagation();
+                    workspace.show_voice_participant_menu(channel, &owner, event.position, window, cx);
+                }
+            }))
             .child(feed.clone())
             .child(div().absolute().top_2().right_2().rounded(theme.radius)
                 .bg(colors.background.opacity(0.88)).text_color(colors.foreground)
@@ -485,8 +493,8 @@ impl Workspace {
                     .text_color(colors.foreground).text_sm().font_weight(FontWeight::SEMIBOLD)
                     .child(div().min_w(px(0.)).truncate().child(name.clone()))
                     .when(screen, |row| row.child(video::live_badge(cx)))
-                    .child(div().min_w(px(0.)).truncate().text_xs().text_color(colors.muted_foreground)
-                        .child(tr(if screen { "voice.screen_stream" } else { "voice.camera_stream" }))),
+                    .when(!screen, |row| row.child(div().min_w(px(0.)).truncate().text_xs().text_color(colors.muted_foreground)
+                        .child(tr("voice.camera_stream")))),
             ))
     }
 
@@ -654,8 +662,10 @@ impl Workspace {
                 });
             })
         };
-        let selected_volume = self.participant_volume(&user);
-        let volume_slider = (voice && !own).then(|| {
+        let live = self.voice.participants(&channel).iter().any(|person| person.id == user
+            && self.voice.person_is_live(&channel, person, own));
+        let mut make_slider = |kind: VolumeKind| {
+            let selected_volume = self.participant_volume(&user, kind);
             let slider = cx.new(|_| SliderState::new().step(1.).default_value(f32::from(selected_volume)));
             let user = user.clone();
             let channel = channel.clone();
@@ -669,15 +679,17 @@ impl Workspace {
                 }
                 if let SliderEvent::Change(SliderValue::Single(value)) = event {
                     let requested = value.round().clamp(0., 100.) as u8;
-                    view.set_participant_volume(user.clone(), requested, cx);
-                    let applied = view.participant_volume(&user);
+                    view.set_participant_volume(user.clone(), kind, requested, cx);
+                    let applied = view.participant_volume(&user, kind);
                     if applied != requested {
                         source.update(cx, |slider, cx| slider.set_value(f32::from(applied), window, cx));
                     }
                 }
             }).detach();
             slider
-        });
+        };
+        let volume_slider = (voice && !own).then(|| make_slider(VolumeKind::Microphone));
+        let screen_slider = (voice && !own && live).then(|| make_slider(VolumeKind::Screen));
         let menu = Menu::build(window, cx, |menu, _, _| {
             menu.item(item(
                 tr("voice.open_profile").into(),
@@ -720,6 +732,9 @@ impl Workspace {
             .when_some(volume_slider, |menu, slider| {
                 menu.item(Item::slider(tr("voice.participant_volume_label"), slider))
             })
+            .when_some(screen_slider, |menu, slider| {
+                menu.item(Item::slider(tr("voice.screen_volume_label"), slider))
+            })
             .separator()
             .item(item(
                 tr("account_popup.copy_user_id").into(),
@@ -729,25 +744,23 @@ impl Workspace {
         self.show_context_menu(MenuKind::VoiceParticipant(user.to_owned()), menu, position, window, cx);
     }
 
-    fn participant_volume(&self, user: &str) -> u8 {
+    fn participant_volume(&self, user: &str, kind: VolumeKind) -> u8 {
+        let preferences = &self.voice.settings.preferences;
+        let volumes = match kind {
+            VolumeKind::Microphone => &preferences.participant_volumes,
+            VolumeKind::Screen => &preferences.screen_volumes,
+        };
         self.session
             .as_ref()
-            .and_then(|session| {
-                self.voice
-                    .settings
-                    .preferences
-                    .participant_volumes
-                    .get(&session.user.id)?
-                    .get(user)
-            })
+            .and_then(|session| volumes.get(&session.user.id)?.get(user))
             .copied()
             .unwrap_or(100)
             .min(100)
     }
 
-    fn set_participant_volume(&mut self, id: String, percent: u8, cx: &mut Context<Self>) {
+    fn set_participant_volume(&mut self, id: String, kind: VolumeKind, percent: u8, cx: &mut Context<Self>) {
         let percent = percent.min(100);
-        if self.participant_volume(&id) == percent { return; }
+        if self.participant_volume(&id, kind) == percent { return; }
         let Some(account) = self.session.as_ref().map(|session| session.user.id.clone()) else {
             return;
         };
@@ -755,6 +768,7 @@ impl Workspace {
             commands
                 .send(Command::ParticipantVolume {
                     id: id.clone(),
+                    kind,
                     percent,
                 })
                 .is_ok()
@@ -762,9 +776,11 @@ impl Workspace {
             return;
         }
         let mut preferences = self.voice.settings.preferences.clone();
-        preferences
-            .participant_volumes
-            .entry(account)
+        let volumes = match kind {
+            VolumeKind::Microphone => &mut preferences.participant_volumes,
+            VolumeKind::Screen => &mut preferences.screen_volumes,
+        };
+        volumes.entry(account)
             .or_default()
             .insert(id, percent);
         self.save_voice_preferences(preferences, cx);

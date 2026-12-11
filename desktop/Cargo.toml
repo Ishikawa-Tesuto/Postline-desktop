@@ -32,3 +32,6 @@ tray-icon = { version = "=0.25.1", default-features = false, features = ["ksni"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tray-icon = { version = "=0.25.1", default-features = false }
+
+[build-dependencies]
+cc = "=1.11.1"

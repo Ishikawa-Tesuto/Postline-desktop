@@ -712,7 +712,7 @@ impl Workspace {
             match &modal.content {
                 ModalContent::ThemeWorkshop => (tr(if self.theme_workshop_editing() { "themes.gallery.editor_title" } else { "settings.theme_workshop" }), 1280.0, 820.0),
                 ModalContent::EmbedEditor => ("Embed", 940.0, 680.0),
-                ModalContent::ScreenPicker(_) => (tr("voice.screen_picker.title"), 600.0, if cfg!(target_os = "linux") { 560.0 } else { 460.0 }),
+                ModalContent::ScreenPicker(_) => (tr("voice.screen_picker.title"), 600.0, if cfg!(any(target_os = "linux", target_os = "windows")) { 560.0 } else { 460.0 }),
                 ModalContent::Search => (tr("common.advanced_search"), 940.0, 690.0),
                 ModalContent::ServerAction => match self.server_action {
                     None => (tr("app.add_server"), 420.0, 280.0),

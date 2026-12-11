@@ -17,6 +17,16 @@ $backup = Join-Path $Stage 'previous.exe'
 $hashPath = Join-Path $Stage 'verified-exe.sha256'
 $parentExited = $false
 
+function Get-PostlineSha256([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $sha256 = [Security.Cryptography.SHA256]::Create()
+        try {
+            return [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+        } finally { $sha256.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
 function Verify-FileVersion([string]$Path) {
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = $Path
@@ -53,7 +63,7 @@ try {
         $match = [regex]::Match($line, $pattern)
         if (-not $match.Success) { throw 'Invalid release checksum format.' }
         $expected = $match.Groups[1].Value
-        if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $expected) { throw 'Release checksum mismatch.' }
+        if ((Get-PostlineSha256 $archive) -ine $expected) { throw 'Release checksum mismatch.' }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $zip = [IO.Compression.ZipFile]::OpenRead($archive)
         try {
@@ -76,7 +86,7 @@ try {
             } finally { $inputStream.Dispose() }
         } finally { $zip.Dispose() }
         Verify-FileVersion $staged
-        [IO.File]::WriteAllText($hashPath, (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash)
+        [IO.File]::WriteAllText($hashPath, (Get-PostlineSha256 $staged))
         Remove-Item -LiteralPath $archive,$sidecar -Force
         exit 0
     }
@@ -87,7 +97,7 @@ try {
         if (-not $parent.WaitForExit(60000)) { throw 'Postline did not exit. No files were replaced.' }
     }
     $parentExited = $true
-    if ((Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash -ine [IO.File]::ReadAllText($hashPath).Trim()) { throw 'Staged executable checksum mismatch.' }
+    if ((Get-PostlineSha256 $staged) -ine [IO.File]::ReadAllText($hashPath).Trim()) { throw 'Staged executable checksum mismatch.' }
     # Same-volume atomic replacement, with old executable retained until restart.
     [IO.File]::Replace($staged, $Executable, $backup)
     Start-Process -FilePath $Executable -WorkingDirectory $root -ErrorAction Stop
