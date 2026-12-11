@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, img, px, App, ClipboardItem, Context, FontWeight, IntoElement, MouseButton,
+    div, img, px, App, ClipboardItem, Context, FocusHandle, FontWeight, IntoElement, MouseButton,
     MouseDownEvent, ObjectFit, Pixels, Point, RenderImage, SharedString, Window,
 };
 use gpui_component::{button::ButtonVariants, scroll::ScrollableElement, Selectable, Theme};
@@ -11,7 +11,7 @@ use postline_core::Channel;
 
 use crate::{
     locale::tr,
-    server_icons::{action_icon, decode_banner, FIT, HEADPHONES_OFF, MIC_OFF},
+    server_icons::{action_icon, decode_banner, BACK, FIT, HEADPHONES_OFF, MIC_OFF},
     ui::{
         controls::Button,
         menu::{Item, Menu},
@@ -23,7 +23,25 @@ use crate::{
     },
 };
 
-use super::{Command, Person, Phase, Workspace};
+use super::{video, Command, Person, Phase, Workspace};
+
+// A viewer never owns a media track. It only changes where the existing Feed
+// entity is rendered, so opening it cannot start another capture/subscription.
+pub(super) struct StreamView {
+    stream: String,
+    feed_id: gpui::EntityId,
+    channel: String,
+    generation: u64,
+    focus: FocusHandle,
+    previous_focus: Option<FocusHandle>,
+    fullscreen: bool,
+    owns_fullscreen: bool,
+}
+
+enum StageTile<'a> {
+    Person(&'a Person),
+    Video(&'a str, &'a gpui::Entity<video::Feed>),
+}
 
 #[derive(Clone, Copy)]
 enum ParticipantAction {
@@ -51,7 +69,159 @@ fn stage_grid(width: f32, count: usize) -> (usize, f32) {
 }
 
 impl Workspace {
-    pub(in crate::workspace) fn voice_fullscreen_button(&self, window: &Window) -> Button {
+    fn stage_feed_visible(&self, channel: &str, feed: &gpui::Entity<video::Feed>, cx: &App) -> bool {
+        if self.voice.phase != Phase::Connected || self.voice.channel_id.as_deref() != Some(channel) {
+            return false;
+        }
+        let info = &feed.read(cx).info;
+        self.voice.people.iter().find(|person| person.id == info.owner_id).is_some_and(|person| {
+            info.kind != video::Kind::Screen || self.voice.person_is_live(channel, person, self.is_own_voice_person(&person.id))
+        })
+    }
+
+    fn selected_stage_channel(&self) -> Option<&str> {
+        self.channel.as_ref().and_then(|chat| self.voice_room_for_chat(&chat.id)).map(|room| room.id.as_str())
+    }
+
+    pub(in crate::workspace) fn stream_view_valid(&self, cx: &App) -> bool {
+        self.voice.stream_view.as_ref().is_some_and(|view| {
+            view.generation == self.voice.generation
+                && self.session.is_some()
+                && self.selected_stage_channel() == Some(view.channel.as_str())
+                && self.voice.video_feeds.get(&view.stream).is_some_and(|feed| {
+                    feed.entity_id() == view.feed_id && self.stage_feed_visible(&view.channel, feed, cx)
+                })
+        })
+    }
+
+    fn open_stream_view(&mut self, stream: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stream_view_valid(cx) { return; }
+        let Some(channel) = self.selected_stage_channel().map(str::to_owned) else { return; };
+        let Some(feed) = self.voice.video_feeds.get(stream).filter(|feed| self.stage_feed_visible(&channel, feed, cx)) else { return; };
+        let feed_id = feed.entity_id();
+        let focus = cx.focus_handle();
+        let previous_focus = window.focused(cx);
+        self.voice.stream_view = Some(StreamView {
+            stream: stream.to_owned(), feed_id, channel, generation: self.voice.generation,
+            focus: focus.clone(), previous_focus, fullscreen: false, owns_fullscreen: false,
+        });
+        window.focus(&focus);
+        cx.notify();
+    }
+
+    fn release_stream_fullscreen(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // Wayland applies fullscreen asynchronously. If the viewer closes
+        // before configure arrives, remember to undo our late transition.
+        if window.is_fullscreen() {
+            self.voice.stream_fullscreen_restore_until = None;
+            window.defer(cx, |window, _| {
+                if window.is_fullscreen() { window.toggle_fullscreen(); }
+            });
+        } else {
+            self.voice.stream_fullscreen_restore_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+        }
+    }
+
+    fn toggle_stream_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.stream_view_valid(cx) { return; }
+        let Some(view) = self.voice.stream_view.as_mut() else { return; };
+        let focus = view.focus.clone();
+        if view.fullscreen {
+            let owned = view.owns_fullscreen;
+            view.fullscreen = false;
+            view.owns_fullscreen = false;
+            if owned { self.release_stream_fullscreen(window, cx); }
+        } else {
+            let pending = self.voice.stream_fullscreen_restore_until.take().is_some_and(|until| until > std::time::Instant::now());
+            let native = window.is_fullscreen();
+            view.owns_fullscreen = pending || !native;
+            view.fullscreen = true;
+            if !pending && !native { window.toggle_fullscreen(); }
+        }
+        window.focus(&focus);
+        cx.notify();
+    }
+
+    fn close_stream_view(&mut self, window: &mut Window, cx: &mut Context<Self>, restore_focus: bool) {
+        let Some(view) = self.voice.stream_view.take() else { return; };
+        if view.owns_fullscreen { self.release_stream_fullscreen(window, cx); }
+        if restore_focus {
+            if let Some(previous) = view.previous_focus { window.focus(&previous); }
+            else { window.blur(); }
+        } else if window.focused(cx).is_some_and(|focus| focus == view.focus) {
+            window.blur();
+        }
+        cx.notify();
+    }
+
+    fn stream_view_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.voice.stream_view.as_ref().is_some_and(|view| view.fullscreen) {
+            self.toggle_stream_fullscreen(window, cx);
+        } else {
+            self.close_stream_view(window, cx, true);
+        }
+    }
+
+    // Called even if the cached base surface is not currently being rendered.
+    // Leave fullscreen on room changes, unpublish, disconnect, or feed removal.
+    pub(in crate::workspace) fn sync_voice_stream_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(until) = self.voice.stream_fullscreen_restore_until {
+            if until <= std::time::Instant::now() {
+                self.voice.stream_fullscreen_restore_until = None;
+            } else if window.is_fullscreen() {
+                self.release_stream_fullscreen(window, cx);
+            }
+        }
+        if self.voice.stream_view.is_some() && !self.stream_view_valid(cx) {
+            self.close_stream_view(window, cx, false);
+        }
+    }
+
+    pub(in crate::workspace) fn voice_stream_fullscreen_layer(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let view = self.voice.stream_view.as_ref().filter(|view| view.fullscreen)?;
+        let feed = self.voice.video_feeds.get(&view.stream)?;
+        Some(self.stream_view_content(view, feed, cx).into_any_element())
+    }
+
+    fn stream_view_content(&self, view: &StreamView, feed: &gpui::Entity<video::Feed>, cx: &Context<Self>) -> impl IntoElement {
+        let theme = Theme::global(cx);
+        let colors = theme.colors;
+        let info = &feed.read(cx).info;
+        let name = self.authors.get(&info.owner_id).or_else(|| self.voice.people.iter()
+            .find(|person| person.id == info.owner_id).map(|person| &person.name)).unwrap_or(&info.name);
+        let screen = info.kind == video::Kind::Screen;
+        let radius = crate::appearance::themes::FrameTarget::VoiceTile.current(cx);
+        div().id("voice-stream-view").w_full().min_w(px(0.)).min_h(px(0.))
+            .when(view.fullscreen, |root| root.h_full())
+            .when(!view.fullscreen, |root| root.flex_1())
+            .flex().flex_col().bg(colors.background).text_color(colors.foreground)
+            .track_focus(&view.focus).key_context("PostlineVoiceStreamView")
+            .on_key_down(cx.listener(|workspace, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    workspace.stream_view_back(window, cx);
+                }
+            }))
+            .child(div().w_full().flex_shrink_0().flex().items_center().gap_2().px_3().py_2()
+                .border_b_1().border_color(colors.border)
+                .when(!view.fullscreen, |header| header.child(icon_action("voice-stream-back", tr("voice.stream_back_to_stage"), BACK)
+                    .on_click(cx.listener(|workspace, _, window, cx| workspace.stream_view_back(window, cx)))))
+                .child(div().min_w(px(0.)).flex_1().flex().items_center().gap_2()
+                    .child(div().min_w(px(0.)).truncate().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
+                    .when(screen, |row| row.child(video::live_badge(cx)))
+                    .child(div().min_w(px(0.)).truncate().text_xs().text_color(colors.muted_foreground)
+                        .child(tr(if screen { "voice.screen_stream" } else { "voice.camera_stream" }))))
+                .child(icon_action("voice-stream-fullscreen", tr(if view.fullscreen { "voice.exit_fullscreen" } else { "voice.fullscreen" }), FIT)
+                    .selected(view.fullscreen)
+                    .on_click(cx.listener(|workspace, _, window, cx| workspace.toggle_stream_fullscreen(window, cx)))))
+            .child(div().flex().flex_col().flex_1().min_h(px(0.)).min_w(px(0.)).w_full()
+                .when(!view.fullscreen, |panel| panel.p_2())
+                .child(div().relative().flex_1().min_h(px(0.)).min_w(px(0.)).w_full()
+                    .when(!view.fullscreen, |panel| panel.rounded(radius).border_1().border_color(colors.border))
+                    .overflow_hidden().bg(colors.sidebar).child(feed.clone())))
+    }
+
+    pub(in crate::workspace) fn voice_fullscreen_button(&self, window: &Window, cx: &Context<Self>) -> Button {
         let fullscreen = window.is_fullscreen();
         let label = if fullscreen {
             tr("voice.exit_fullscreen")
@@ -60,7 +230,10 @@ impl Workspace {
         };
         icon_action("voice-stage-fullscreen", label, FIT)
             .selected(fullscreen)
-            .on_click(|_, window, _| window.toggle_fullscreen())
+            .on_click(cx.listener(|workspace, _, window, cx| {
+                workspace.voice.stream_fullscreen_restore_until = None;
+                window.toggle_fullscreen();
+            }))
     }
 
     pub(in crate::workspace) fn voice_stage(
@@ -69,6 +242,13 @@ impl Workspace {
         width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        if let Some(view) = self.voice.stream_view.as_ref().filter(|view| !view.fullscreen && view.channel == room.id) {
+            if self.stream_view_valid(cx) {
+                if let Some(feed) = self.voice.video_feeds.get(&view.stream) {
+                    return self.stream_view_content(view, feed, cx).into_any_element();
+                }
+            }
+        }
         let colors = Theme::global(cx).colors;
         let active = self.voice.channel_id.as_deref() == Some(room.id.as_str());
         let connected = active && self.voice.phase == Phase::Connected;
@@ -79,7 +259,13 @@ impl Workspace {
         } else {
             &[]
         };
-        let (columns, tile_width) = stage_grid(width, people.len());
+        let mut tiles: Vec<_> = people.iter().map(StageTile::Person).collect();
+        if connected {
+            tiles.extend(self.voice.video_feeds.iter().filter_map(|(id, feed)| {
+                self.stage_feed_visible(&room.id, feed, cx).then_some(StageTile::Video(id.as_str(), feed))
+            }));
+        }
+        let (columns, tile_width) = stage_grid(width, tiles.len());
         let join_room = room.clone();
 
         let stage_content = div()
@@ -90,7 +276,6 @@ impl Workspace {
             .p(px(STAGE_PADDING))
             .flex()
             .flex_col()
-            .children(connected.then(|| self.voice_video_panel()).flatten())
             .child(div().flex_1().min_h(px(0.)))
             .child(
                 div()
@@ -99,11 +284,12 @@ impl Workspace {
                     .flex_col()
                     .flex_shrink_0()
                     .gap(px(TILE_GAP))
-                    .children(people.chunks(columns).map(|row| {
+                    .children(tiles.chunks(columns).map(|row| {
                         div().w_full().flex().flex_shrink_0().justify_center()
                             .gap(px(TILE_GAP))
-                            .children(row.iter().map(|person| {
-                                self.voice_tile(room, person, px(tile_width), cx)
+                            .children(row.iter().map(|tile| match tile {
+                                StageTile::Person(person) => self.voice_tile(room, person, px(tile_width), cx).into_any_element(),
+                                StageTile::Video(id, feed) => self.voice_stream_tile(id, feed, px(tile_width), cx).into_any_element(),
                             }))
                     }))
                     .when(people.is_empty() && !connected, |grid| {
@@ -151,6 +337,7 @@ impl Workspace {
             .min_w(px(0.))
             .child(stage_content)
             .vertical_scrollbar(&self.voice.stage_scroll)
+            .into_any_element()
     }
 
     fn voice_tile(
@@ -232,6 +419,7 @@ impl Workspace {
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(div().min_w(px(0.)).truncate().child(name.clone()))
+                        .when(self.voice.person_is_live(&room.id, person, own), |row| row.child(video::live_badge(cx)))
                         .when(microphone_muted, |row| {
                             row.child(
                                 div()
@@ -258,6 +446,48 @@ impl Workspace {
                     view.show_voice_participant_menu(&channel, &user, event.position, window, cx);
                 }),
             )
+    }
+
+    fn voice_stream_tile(
+        &self,
+        id: &str,
+        feed: &gpui::Entity<video::Feed>,
+        width: Pixels,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let theme = Theme::global(cx);
+        let colors = theme.colors;
+        let info = &feed.read(cx).info;
+        let screen = info.kind == video::Kind::Screen;
+        let name = self.authors.get(&info.owner_id).or_else(|| self.voice.people.iter()
+            .find(|person| person.id == info.owner_id).map(|person| &person.name))
+            .unwrap_or(&info.name);
+        let radius = crate::appearance::themes::FrameTarget::VoiceTile.current(cx);
+        let stream = id.to_owned();
+        let expand_stream = stream.clone();
+        div().id(SharedString::from(format!("voice-stage-stream-{id}")))
+            .relative().min_w(px(0.)).w(width).h(width * (9. / 16.))
+            .flex_none().rounded(radius).overflow_hidden()
+            .bg(colors.sidebar).border_2().border_color(colors.border)
+            .cursor_pointer()
+            .on_click(cx.listener(move |workspace, _, window, cx| workspace.open_stream_view(&stream, window, cx)))
+            .child(feed.clone())
+            .child(div().absolute().top_2().right_2().rounded(theme.radius)
+                .bg(colors.background.opacity(0.88)).text_color(colors.foreground)
+                .child(icon_action("voice-stream-expand", tr("voice.stream_expand"), FIT)
+                    .on_click(cx.listener(move |workspace, _, window, cx| {
+                        cx.stop_propagation();
+                        workspace.open_stream_view(&expand_stream, window, cx);
+                    }))))
+            .child(div().absolute().bottom_2().left_2().right_2().flex().child(
+                div().min_w(px(0.)).max_w_full().px_2().py_1().flex().items_center().gap_2()
+                    .rounded(theme.radius).bg(colors.background.opacity(0.88))
+                    .text_color(colors.foreground).text_sm().font_weight(FontWeight::SEMIBOLD)
+                    .child(div().min_w(px(0.)).truncate().child(name.clone()))
+                    .when(screen, |row| row.child(video::live_badge(cx)))
+                    .child(div().min_w(px(0.)).truncate().text_xs().text_color(colors.muted_foreground)
+                        .child(tr(if screen { "voice.screen_stream" } else { "voice.camera_stream" }))),
+            ))
     }
 
     pub(super) fn prefetch_voice_banners(&mut self, cx: &mut Context<Self>) {
@@ -601,6 +831,12 @@ mod tests {
         assert_eq!(stage_grid(1600., 2), (2, 778.));
         assert_eq!(stage_grid(1600., 1), (1, 1568.));
         assert_eq!(stage_grid(400., 2), (1, 368.));
+    }
+
+    #[test]
+    fn screen_stream_counts_as_an_extra_stage_tile() {
+        assert_eq!(stage_grid(710., 1 + 1), (2, 333.));
+        assert_eq!(stage_grid(400., 1 + 1), (1, 368.));
     }
 
     #[test]

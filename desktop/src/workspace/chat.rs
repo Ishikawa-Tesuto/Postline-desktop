@@ -333,7 +333,7 @@ impl Workspace {
                         ).disabled(self.call_button_disabled())
                             .on_click(cx.listener(|view, _, window, cx| view.start_direct_call(window, cx))))
                     })
-                    .when(voice_room.is_some(), |tools| tools.child(self.voice_fullscreen_button(window)))
+                    .when(voice_room.is_some() && !self.stream_view_valid(cx), |tools| tools.child(self.voice_fullscreen_button(window, cx)))
                     .child(self.conversation_tools(width, window, cx)),
             )
     }
@@ -390,7 +390,7 @@ impl Workspace {
                         .child(tr("messages.no_messages_yet")),
                 )
             })
-            .children(self.direct_call_shows_video(&channel.id).then(|| self.voice_video_panel()).flatten())
+            .children(self.direct_call_shows_video(&channel.id).then(|| self.voice_video_panel(cx)).flatten())
             // The scrim blocks interaction with the history while its paint is
             // reused on frames driven by the modal.
             .child(if self.modal.is_some() {

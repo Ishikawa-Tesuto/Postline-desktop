@@ -20,6 +20,11 @@ use crate::{
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _perf = gpui::postline_perf::span("ui.workspace");
+        self.sync_voice_stream_view(window, cx);
+        // Do not render a second copy of the Feed in the cached base surface.
+        if let Some(stream) = self.voice_stream_fullscreen_layer(cx) {
+            return stream;
+        }
         self.sync_dock_reveal(cx);
         if self.display_user().is_none() {
             self.members_reveal = Default::default();
@@ -108,6 +113,7 @@ impl Render for Workspace {
                 root.child(deferred(self.profile_menu_surface.clone()).with_priority(3))
             })
             .children(crate::title_bar::resize_handles(window))
+            .into_any_element()
     }
 }
 

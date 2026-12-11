@@ -64,11 +64,16 @@ pub(super) struct OpenModal {
     motion: Motion,
 }
 
+impl OpenModal {
+    pub(super) fn is_closing(&self) -> bool { self.motion.closing() }
+}
+
 pub(super) enum ModalContent {
     ServerAction,
     RulesChannel,
     Search,
     EmbedEditor,
+    ScreenPicker(super::voice::video::ScreenPicker),
     ThemeWorkshop,
     ServerSettings(ServerSettings),
     Layout(LayoutDialog),
@@ -414,6 +419,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_system_screen_picker(cx);
         self.clear_microphone_test(cx);
         let refresh_voice = matches!(&content, ModalContent::Settings(SettingsTab::VoiceVideo));
         // Opening a child of Settings remembers where to return. Keep the
@@ -514,6 +520,7 @@ impl Workspace {
             }
         }
         if self.block_close_for_unsaved_layout(cx) { return; }
+        self.cancel_system_screen_picker(cx);
         self.clear_microphone_test(cx);
         let Some(modal) = &mut self.modal else { return };
         if modal.motion.closing() {
@@ -634,6 +641,7 @@ impl Workspace {
             ModalContent::EmbedEditor => self
                 .embed_editor_body(modal_inner_width(window, 940.), window, cx)
                 .into_any_element(),
+            ModalContent::ScreenPicker(picker) => self.screen_picker_body(picker, cx).into_any_element(),
             ModalContent::ServerAction => self.server_action_body(cx).into_any_element(),
             ModalContent::RulesChannel => self.rules_channel_body(cx).into_any_element(),
             ModalContent::Search => self.search_body(cx).into_any_element(),
@@ -682,6 +690,7 @@ impl Workspace {
                 | ModalContent::Search
                 | ModalContent::Settings(_)
                 | ModalContent::EmbedEditor
+                | ModalContent::ScreenPicker(_)
                 | ModalContent::ThemeWorkshop
                 | ModalContent::Proxy
                 | ModalContent::ReactiveImages { .. }
@@ -703,6 +712,7 @@ impl Workspace {
             match &modal.content {
                 ModalContent::ThemeWorkshop => (tr(if self.theme_workshop_editing() { "themes.gallery.editor_title" } else { "settings.theme_workshop" }), 1280.0, 820.0),
                 ModalContent::EmbedEditor => ("Embed", 940.0, 680.0),
+                ModalContent::ScreenPicker(_) => (tr("voice.screen_picker.title"), 600.0, if cfg!(target_os = "linux") { 560.0 } else { 460.0 }),
                 ModalContent::Search => (tr("common.advanced_search"), 940.0, 690.0),
                 ModalContent::ServerAction => match self.server_action {
                     None => (tr("app.add_server"), 420.0, 280.0),
@@ -802,6 +812,9 @@ impl Workspace {
                     }
                     // The chooser has no default action. Do not send a message
                     // or submit a stale server form behind the modal.
+                    cx.stop_propagation();
+                } else if matches!(view.modal.as_ref().map(|modal| &modal.content), Some(ModalContent::ScreenPicker(_))) {
+                    // A source must be explicitly confirmed, never start capture on a global Enter.
                     cx.stop_propagation();
                 } else if matches!(view.modal.as_ref().map(|modal| &modal.content), Some(ModalContent::ServerRemoval(_))) {
                     // Destructive operations require an explicit button activation.

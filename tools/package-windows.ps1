@@ -16,6 +16,8 @@ if ($env:OS -ne 'Windows_NT') {
     throw 'Windows packaging must run on Windows with the MSVC toolchain (native machine or GitHub Actions windows-latest).'
 }
 
+. (Join-Path $PSScriptRoot 'windows/Invoke-PostlineCheck.ps1')
+
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 
 function Find-Fxc {
@@ -94,8 +96,9 @@ try {
     if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
         throw "Windows Release executable was not found: $binary"
     }
-    $builtVersion = @(& $binary --version)
-    if ($LASTEXITCODE -ne 0 -or $builtVersion.Count -ne 1 -or $builtVersion[0] -cne $cargoVersion) {
+    Assert-PostlineGuiSubsystem $binary
+    $builtVersion = Invoke-PostlineCheck -Executable $binary -Check Version
+    if ($builtVersion -cne $cargoVersion) {
         throw "Postline.exe did not report the Cargo version '$cargoVersion'. Rebuild the client before packaging."
     }
 
@@ -108,8 +111,7 @@ try {
 
     Copy-Item -LiteralPath $binary -Destination (Join-Path $staging 'Postline.exe')
     Install-Libmpv $staging
-    & (Join-Path $staging 'Postline.exe') --check-media (Join-Path $PSScriptRoot 'windows/playback-smoke.mp4')
-    if ($LASTEXITCODE -ne 0) { throw 'Packaged Postline could not decode the MP4 smoke fixture.' }
+    Invoke-PostlineCheck -Executable (Join-Path $staging 'Postline.exe') -Check Media -MediaPath (Join-Path $PSScriptRoot 'windows/playback-smoke.mp4')
     [IO.File]::WriteAllText((Join-Path $staging 'postline-portable-v1'), '1')
     Copy-Item -LiteralPath (Join-Path $Root 'desktop\assets\postline.ico') -Destination (Join-Path $staging 'postline.ico')
     Copy-Item -LiteralPath (Join-Path $Root 'tools\windows\Register-PostlineProtocol.ps1') -Destination $staging

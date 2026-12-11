@@ -11,7 +11,7 @@ The workflow builds the desktop client with MSVC and produces an unsigned Inno S
 
 Pushing a version tag such as `v0.1.0` also starts this workflow. The tag must match the Cargo version. Both triggers produce Actions artifacts for download.
 
-The installer includes libmpv, a Start menu shortcut and a Windows uninstall entry. The setup wizard offers a desktop shortcut and registration of `postline://` links for the current user. Run a newer installer to upgrade an installed copy. CI checks silent installation, the invitation handler, MP4 decoding and uninstallation before uploading the packages.
+A fresh installation defaults to `%LOCALAPPDATA%\Postline`, without administrator rights. Existing installations retain their previous directory for upgrades. Release builds use the Windows GUI subsystem and do not open a console on normal launch; debug builds keep console diagnostics. The installer includes libmpv, a Start menu shortcut and a Windows uninstall entry. The setup wizard offers a desktop shortcut and registration of `postline://` links for the current user. Run a newer installer to upgrade an installed copy. CI checks the default installation directory and GUI PE subsystem, silent installation, the invitation handler, MP4 decoding and uninstallation before uploading the packages.
 
 If the workflow fails, check the first error in the failing step. The workflow validates translations, tests Core in Release (mandatory on version tags, optional on manual runs), compiles the client in Release and packages the resulting executable. Core and Desktop may still have different dependency feature sets, so not every compilation unit can be shared. The release optimization settings and static MSVC CRT are unchanged.
 
@@ -69,7 +69,7 @@ The application always shows an invitation preview and still requires user confi
 
 ## Known alpha limitations
 
-- This is **not** an MSI/MSIX installer; it is an unsigned portable ZIP.
+- The Inno Setup installer and portable ZIP are unsigned (not MSI/MSIX).
 - Windows notification integration is still missing in the current desktop code (`desktop_notifications.rs` only implements `notify-send` on Linux).
 - A real Windows build and runtime test are required before calling this platform supported.
 - The default API currently points to Postline's deployed endpoint; it can be overridden using `POSTLINE_API_BASE_URL` and `POSTLINE_WS_BASE_URL` if necessary.

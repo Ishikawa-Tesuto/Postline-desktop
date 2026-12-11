@@ -21,7 +21,8 @@ mod microphone_test;
 use cues::Cue;
 mod settings;
 mod stage;
-mod video;
+mod screen_audio;
+pub(super) mod video;
 use settings::{
     AudioDevices, AudioPreferences, AudioRoutes, DeviceChange, MicProcessing, RouteUpdate,
     VoiceSettings, VoiceEncoding, playback_gain, input_level_percent,
@@ -40,6 +41,7 @@ pub(super) struct Person {
     pub name: String,
     pub speaking: bool,
     pub microphone_muted: bool,
+    pub screen_sharing: bool,
 }
 
 pub(super) fn speaking_avatar(
@@ -58,7 +60,8 @@ pub(super) fn speaking_avatar(
 #[derive(Debug)]
 enum Command {
     Leave,
-    ToggleVideo(video::Kind),
+    StartVideo(video::Kind, Option<video::ScreenTarget>),
+    StopVideo(video::Kind),
     Microphone(bool),
     Deafened(bool),
     MuteParticipant { id: String, muted: bool },
@@ -87,7 +90,7 @@ enum Event {
     Unavailable,
     Disconnected,
     VideoStatus(video::Kind, bool, Option<String>),
-    VideoSubscribed(String, String, tokio::sync::watch::Receiver<Option<Arc<gpui::RenderImage>>>),
+    VideoSubscribed(String, video::FeedInfo, tokio::sync::watch::Receiver<Option<Arc<gpui::RenderImage>>>),
     VideoUnsubscribed(String),
 }
 
@@ -103,6 +106,8 @@ pub(super) struct Voice {
     video_readers: BTreeMap<String, gpui::Task<()>>,
     video_error: Option<String>,
     stage_scroll: gpui::ScrollHandle,
+    stream_view: Option<stage::StreamView>,
+    stream_fullscreen_restore_until: Option<Instant>,
     banners: BTreeMap<String, Option<Arc<gpui::RenderImage>>>,
     muted_participants: BTreeSet<String>,
     pub microphone_muted: bool,
@@ -137,6 +142,8 @@ impl Default for Voice {
             video_readers: BTreeMap::new(),
             video_error: None,
             stage_scroll: gpui::ScrollHandle::default(),
+            stream_view: None,
+            stream_fullscreen_restore_until: None,
             banners: BTreeMap::new(),
             muted_participants: BTreeSet::new(),
             microphone_muted: true,
@@ -178,6 +185,11 @@ impl Voice {
 
     fn sound_muted_for(&self, id: &str, own: bool) -> bool {
         (own && self.deafened) || self.muted_participants.contains(id)
+    }
+
+    fn person_is_live(&self, channel_id: &str, person: &Person, own: bool) -> bool {
+        self.phase == Phase::Connected && self.channel_id.as_deref() == Some(channel_id)
+            && if own { self.video_active.contains(&video::Kind::Screen) } else { person.screen_sharing }
     }
 
     fn participants(&self, channel_id: &str) -> &[Person] {
@@ -234,6 +246,7 @@ impl Voice {
             others.retain(|person| person.id != own_id);
             for person in &mut others {
                 person.speaking = false;
+                person.screen_sharing = false; // roster endpoint has no publication state
             }
             self.rosters.insert(channel.clone(), others);
             self.roster_queued |= self.roster_pending;
@@ -282,6 +295,7 @@ fn list_people(room: &Room) -> Vec<Person> {
         name: if local_name.is_empty() { local_id } else { local_name },
         speaking: false,
         microphone_muted: false,
+        screen_sharing: false,
     });
     for (_, participant) in room.remote_participants() {
         let identity = participant.identity().to_string();
@@ -296,6 +310,8 @@ fn list_people(room: &Room) -> Vec<Person> {
             name: if label.is_empty() { identity } else { label },
             speaking: false,
             microphone_muted,
+            screen_sharing: publications.values().any(|track|
+                track.source() == TrackSource::Screenshare && !track.is_muted()),
         });
     }
     people.into_values().collect()
@@ -315,10 +331,14 @@ fn set_remote_subscriptions(room: &Room, deafened: bool, muted: &BTreeSet<String
 
 fn apply_participant_volume(participant: &RemoteParticipant, percent: u8, output: u8) {
     for (_, publication) in participant.track_publications() {
-        if publication.source() == TrackSource::Microphone {
-            if let Some(RemoteTrack::Audio(track)) = publication.track() {
-                track.rtc_track().set_volume(playback_gain(percent, output));
-            }
+        let gain = match publication.source() {
+            TrackSource::Microphone => playback_gain(percent, output),
+            // Screen audio follows the master output but not mic volume.
+            TrackSource::ScreenshareAudio => playback_gain(100, output),
+            _ => continue,
+        };
+        if let Some(RemoteTrack::Audio(track)) = publication.track() {
+            track.rtc_track().set_volume(gain);
         }
     }
 }
@@ -508,11 +528,16 @@ async fn run_room(
             biased;
             command = commands.recv() => match command {
                 Some(Command::Leave) | None => break,
-                Some(Command::ToggleVideo(kind)) => {
+                Some(Command::StartVideo(kind, target)) => {
+                    if !video_tracks.get(&kind).is_some_and(|track| !track.finished()) {
+                        video_tracks.insert(kind, video::publish(kind, target, room.local_participant(), events.clone()));
+                    }
+                }
+                Some(Command::StopVideo(kind)) => {
                     if let Some(active) = video_tracks.get(&kind).filter(|track| !track.finished()) {
                         active.stop();
                     } else {
-                        video_tracks.insert(kind, video::publish(kind, room.local_participant(), events.clone()));
+                        let _ = events.send(Event::VideoStatus(kind, false, None));
                     }
                 }
                 Some(Command::Microphone(muted)) => {
@@ -592,13 +617,28 @@ async fn run_room(
                     let _ = events.send(Event::People(list_people(&room)));
                 }
                 Some(RoomEvent::TrackSubscribed { track: RemoteTrack::Audio(track), publication, participant })
-                    if publication.source() == TrackSource::Microphone => {
-                    let percent = volumes.get(participant.identity().as_str()).copied().unwrap_or(100);
-                    track.rtc_track().set_volume(playback_gain(percent, output_volume));
+                    if matches!(publication.source(), TrackSource::Microphone | TrackSource::ScreenshareAudio) => {
+                    if deafened || muted_participants.contains(participant.identity().as_str()) {
+                        track.rtc_track().set_volume(0.0);
+                        publication.set_subscribed(false);
+                    } else {
+                        let percent = if publication.source() == TrackSource::Microphone {
+                            volumes.get(participant.identity().as_str()).copied().unwrap_or(100)
+                        } else { 100 };
+                        track.rtc_track().set_volume(playback_gain(percent, output_volume));
+                    }
                 }
                 Some(RoomEvent::TrackSubscribed { track: RemoteTrack::Video(track), publication, participant }) => {
-                    let name = participant.name();
-                    let _ = events.send(Event::VideoSubscribed(publication.sid().to_string(), name, video::receive(track)));
+                    let info = video::FeedInfo {
+                        owner_id: participant.identity().to_string(),
+                        name: participant.name(),
+                        kind: if publication.source() == TrackSource::Screenshare { video::Kind::Screen } else { video::Kind::Camera },
+                    };
+                    let frames = video::receive(track, info.kind);
+                    let _ = events.send(Event::VideoSubscribed(publication.sid().to_string(), info, frames));
+                    if publication.source() == TrackSource::Screenshare {
+                        let _ = events.send(Event::People(list_people(&room)));
+                    }
                 }
                 Some(RoomEvent::TrackUnsubscribed { track: RemoteTrack::Video(_), publication, .. }) => {
                     let _ = events.send(Event::VideoUnsubscribed(publication.sid().to_string()));
@@ -608,17 +648,21 @@ async fn run_room(
                     if publication.kind() == TrackKind::Audio && (deafened || locally_muted) {
                         publication.set_subscribed(false);
                     }
-                    if publication.source() == TrackSource::Microphone {
+                    if matches!(publication.source(), TrackSource::Microphone | TrackSource::Screenshare) {
                         let _ = events.send(Event::People(list_people(&room)));
                     }
                 }
                 Some(RoomEvent::TrackMuted { publication, .. } | RoomEvent::TrackUnmuted { publication, .. })
-                    if publication.source() == TrackSource::Microphone => {
+                    if matches!(publication.source(), TrackSource::Microphone | TrackSource::Screenshare) => {
                     let _ = events.send(Event::People(list_people(&room)));
                 }
-                Some(RoomEvent::TrackUnpublished { publication, .. })
-                    if publication.source() == TrackSource::Microphone => {
-                    let _ = events.send(Event::People(list_people(&room)));
+                Some(RoomEvent::TrackUnpublished { publication, .. }) => {
+                    if publication.kind() == TrackKind::Video {
+                        let _ = events.send(Event::VideoUnsubscribed(publication.sid().to_string()));
+                    }
+                    if matches!(publication.source(), TrackSource::Microphone | TrackSource::Screenshare) {
+                        let _ = events.send(Event::People(list_people(&room)));
+                    }
                 }
                 Some(RoomEvent::ConnectionQualityChanged { participant, quality })
                     if participant.identity() == room.local_participant().identity() => {
@@ -635,6 +679,7 @@ async fn run_room(
                     let _ = events.send(Event::Reconnecting(false));
                     set_remote_subscriptions(&room, deafened, &muted_participants);
                     apply_room_volume(&room, &volumes, output_volume);
+                    let _ = events.send(Event::People(list_people(&room)));
                 }
                 Some(RoomEvent::Disconnected { .. }) | None => break,
                 _ => {},
@@ -738,6 +783,7 @@ impl Workspace {
                                 name: person.name,
                                 speaking: false,
                                 microphone_muted: false,
+                                screen_sharing: false,
                             })
                             .collect();
                         people.sort_unstable_by(|left, right| left.id.cmp(&right.id));
@@ -831,9 +877,16 @@ impl Workspace {
                         Event::VideoStatus(kind, active, error) => {
                             view.voice.video_pending.remove(&kind);
                             if active { view.voice.video_active.insert(kind); } else { view.voice.video_active.remove(&kind); }
+                            if kind == video::Kind::Screen {
+                                if !active {
+                                    view.voice.video_readers.remove(video::LOCAL_SCREEN_FEED);
+                                    view.remove_voice_feed(video::LOCAL_SCREEN_FEED, cx);
+                                }
+                                view.update_system_screen_picker_error(error.clone());
+                            }
                             view.voice.video_error = error;
                         }
-                        Event::VideoSubscribed(id, name, frames) => view.attach_voice_feed(id, name, frames, cx),
+                        Event::VideoSubscribed(id, info, frames) => view.attach_voice_feed(id, info, frames, cx),
                         Event::VideoUnsubscribed(id) => {
                             view.voice.video_readers.remove(&id);
                             view.remove_voice_feed(&id, cx);
@@ -881,6 +934,21 @@ impl Workspace {
                                 Some(person.id.as_str()) != own_id
                                     && !people.iter().any(|next| next.id == person.id)
                             });
+                            if left {
+                                // Do not retain video or its textures if a participant leaves
+                                // without an explicit TrackUnsubscribed event.
+                                let departed_feeds: Vec<_> = view.voice.video_feeds.iter()
+                                    .filter(|(_, feed)| {
+                                        let owner = &feed.read(cx).info.owner_id;
+                                        view.voice.people.iter().any(|person| &person.id == owner)
+                                            && !people.iter().any(|person| &person.id == owner)
+                                    })
+                                    .map(|(id, _)| id.clone()).collect();
+                                for id in departed_feeds {
+                                    view.voice.video_readers.remove(&id);
+                                    view.remove_voice_feed(&id, cx);
+                                }
+                            }
                             view.voice.update_people(people);
                             view.prefetch_voice_banners(cx);
                             if view.voice.phase == Phase::Connected {
@@ -1245,7 +1313,9 @@ impl Workspace {
                             .when(
                                 self.voice.sound_muted_for(&id, self.is_own_voice_person(&id)),
                                 |row| row.child(div().flex_shrink_0().child(action_icon(HEADPHONES_OFF).size(px(13.)))),
-                            ),
+                            )
+                            .when(self.voice.person_is_live(channel_id, person, self.is_own_voice_person(&id)),
+                                |row| row.child(video::live_badge(cx))),
                     )
                     .on_click(cx.listener(move |view, event, window, cx| {
                         view.show_voice_person_profile(
@@ -1369,6 +1439,29 @@ mod tests {
         assert_eq!(format_elapsed(Duration::from_secs(3661)), "01:01:01");
     }
     #[test]
+    fn live_badge_requires_active_room_and_confirmed_screen_share() {
+        let mut voice = Voice::default();
+        let mut person = Person { id: "user".into(), name: "User".into(), speaking: false,
+            microphone_muted: false, screen_sharing: true };
+        assert!(!voice.person_is_live("room", &person, false));
+        voice.phase = Phase::Connected;
+        voice.channel_id = Some("room".into());
+        assert!(voice.person_is_live("room", &person, false));
+        assert!(!voice.person_is_live("other", &person, false));
+        assert!(!voice.person_is_live("room", &person, true));
+        voice.video_pending.insert(video::Kind::Screen);
+        assert!(!voice.person_is_live("room", &person, true));
+        voice.video_active.insert(video::Kind::Camera);
+        assert!(!voice.person_is_live("room", &person, true));
+        voice.video_active.insert(video::Kind::Screen);
+        assert!(voice.person_is_live("room", &person, true));
+        voice.video_active.remove(&video::Kind::Screen);
+        assert!(!voice.person_is_live("room", &person, true));
+        person.screen_sharing = false;
+        assert!(!voice.person_is_live("room", &person, false));
+    }
+
+    #[test]
     fn live_people_override_the_preview_only_for_the_connected_room() {
         let mut voice = Voice::default();
         let person = Person {
@@ -1376,6 +1469,7 @@ mod tests {
             name: "Remote".into(),
             speaking: false,
             microphone_muted: false,
+            screen_sharing: false,
         };
         voice.rosters.insert("one".into(), vec![person.clone()]);
         voice.rosters.insert("two".into(), vec![person.clone()]);
@@ -1401,12 +1495,14 @@ mod tests {
             name: "Own".into(),
             speaking: true,
             microphone_muted: false,
+            screen_sharing: false,
         };
         let remote = Person {
             id: "remote".into(),
             name: "Remote".into(),
             speaking: true,
             microphone_muted: false,
+            screen_sharing: false,
         };
         let mut voice = Voice::default();
         voice.rosters.insert("room".into(), vec![own.clone()]);
@@ -1432,8 +1528,8 @@ mod tests {
     fn own_speaking_is_local_and_remote_speakers_follow_livekit() {
         let mut voice = Voice::default();
         voice.people = vec![
-            Person { id: "own".into(), name: "Own".into(), speaking: false, microphone_muted: false },
-            Person { id: "remote".into(), name: "Remote".into(), speaking: false, microphone_muted: false },
+            Person { id: "own".into(), name: "Own".into(), speaking: false, microphone_muted: false, screen_sharing: false },
+            Person { id: "remote".into(), name: "Remote".into(), speaking: false, microphone_muted: false, screen_sharing: false },
         ];
         assert!(!voice.update_local_speaking(Some("own"), true), "muted microphone");
         voice.microphone_muted = false;
@@ -1442,8 +1538,8 @@ mod tests {
         assert!(voice.people[1].speaking);
         assert!(voice.update_local_speaking(Some("own"), true));
         voice.update_people(vec![
-            Person { id: "own".into(), name: "Renamed".into(), speaking: false, microphone_muted: false },
-            Person { id: "remote".into(), name: "Remote".into(), speaking: false, microphone_muted: false },
+            Person { id: "own".into(), name: "Renamed".into(), speaking: false, microphone_muted: false, screen_sharing: false },
+            Person { id: "remote".into(), name: "Remote".into(), speaking: false, microphone_muted: false, screen_sharing: false },
         ]);
         assert!(voice.people.iter().all(|person| person.speaking), "roster refresh preserves active speech");
         let mut roster = voice.people.clone();

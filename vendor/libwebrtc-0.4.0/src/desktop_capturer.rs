@@ -129,6 +129,21 @@ impl DesktopCapturer {
         self.handle.start(inner_callback);
     }
 
+    /// Starts capture only if the requested source was successfully selected.
+    /// A failed selection must never silently capture a different screen.
+    pub fn try_start_capture<T>(&mut self, source: Option<CaptureSource>, callback: T) -> bool
+    where
+        T: FnMut(Result<DesktopFrame, CaptureError>) + Send + 'static,
+    {
+        if let Some(source) = source {
+            if !self.handle.select_source(source.sys_handle.id()) {
+                return false;
+            }
+        }
+        self.start_capture(None, callback);
+        true
+    }
+
     /// Captures a single frame.
     ///
     /// You must call [`start_capture`](Self::start_capture) before calling this method.

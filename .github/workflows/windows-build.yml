@@ -163,15 +163,18 @@ jobs:
         run: |
           $version = $env:POSTLINE_EXPECTED_VERSION
           $installer = (Resolve-Path "dist/Postline-$version-windows-x64-setup.exe").Path
-          $destination = Join-Path $env:RUNNER_TEMP 'Postline install smoke'
-          $process = Start-Process -FilePath $installer -ArgumentList "/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$destination`" /TASKS=postlineprotocol" -PassThru -Wait
+          . ./tools/windows/Invoke-PostlineCheck.ps1
+          $destination = Join-Path $env:LOCALAPPDATA 'Postline'
+          if (Test-Path -LiteralPath $destination) { throw 'Default installation directory already exists on the runner.' }
+          $process = Start-Process -FilePath $installer -ArgumentList "/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=postlineprotocol" -PassThru -Wait
           if ($process.ExitCode -ne 0) { throw "Installer failed ($($process.ExitCode))." }
           $exe = Join-Path $destination 'Postline.exe'
           $uninstaller = Join-Path $destination 'unins000.exe'
           $commandKey = 'HKCU:\Software\Classes\postline\shell\open\command'
           try {
-            $reportedVersion = @(& $exe --version)
-            if ($LASTEXITCODE -ne 0 -or $reportedVersion.Count -ne 1 -or $reportedVersion[0] -cne $version) {
+            Assert-PostlineGuiSubsystem $exe
+            $reportedVersion = Invoke-PostlineCheck -Executable $exe -Check Version
+            if ($reportedVersion -cne $version) {
               throw 'Installed Postline reported the wrong version.'
             }
             if ((Get-Item -LiteralPath $commandKey).GetValue('') -cne ('"{0}" "%1"' -f $exe)) {
@@ -180,8 +183,7 @@ jobs:
             if (Test-Path -LiteralPath (Join-Path $destination 'postline-portable-v1')) {
               throw 'Installed client must use installer updates.'
             }
-            & $exe --check-media (Resolve-Path tools/windows/playback-smoke.mp4).Path
-            if ($LASTEXITCODE -ne 0) { throw 'Installed Postline could not decode the MP4 fixture.' }
+            Invoke-PostlineCheck -Executable $exe -Check Media -MediaPath 'tools/windows/playback-smoke.mp4'
           } finally {
             $process = Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait
             if ($process.ExitCode -ne 0) { throw "Uninstaller failed ($($process.ExitCode))." }
