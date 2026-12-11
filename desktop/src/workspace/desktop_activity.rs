@@ -11,7 +11,7 @@ use gpui_component::{
 };
 use postline_core::{Api, Session};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{Workspace, controls, modals::settings_card};
 use crate::locale::tr;
@@ -27,6 +27,7 @@ struct Program {
 #[serde(default)]
 struct Preferences {
     enabled: bool,
+    history_accounts: BTreeSet<String>,
     programs: Vec<Program>,
 }
 
@@ -36,12 +37,22 @@ struct State {
     session: Option<(Api, Session)>,
 }
 
+struct ClearHistory {
+    api: Api,
+    session: Session,
+    done: oneshot::Sender<anyhow::Result<()>>,
+}
+
 pub(super) struct DesktopActivity {
     preferences: Preferences,
     process: Entity<InputState>,
     name: Entity<InputState>,
     game: bool,
     sender: Option<watch::Sender<State>>,
+    clear_history: Option<mpsc::UnboundedSender<ClearHistory>>,
+    clearing_history: bool,
+    history_cleared: bool,
+    history_error: Option<String>,
     published: Option<String>,
     detected: BTreeSet<String>,
     scanning: bool,
@@ -75,6 +86,10 @@ impl DesktopActivity {
             name: cx.new(|cx| InputState::new(window, cx).placeholder(tr("activity.name"))),
             game: true,
             sender: None,
+            clear_history: None,
+            clearing_history: false,
+            history_cleared: false,
+            history_error: None,
             published: None,
             detected: BTreeSet::new(),
             scanning: false,
@@ -148,10 +163,14 @@ fn process_key(process: &str) -> String {
 async fn monitor(
     mut state: watch::Receiver<State>,
     status: mpsc::UnboundedSender<Result<Option<String>, String>>,
+    mut history: mpsc::UnboundedReceiver<ClearHistory>,
 ) {
-    let mut previous: Option<(Api, Session, Program, Instant)> = None;
+    let mut previous: Option<(Api, Session, Program, Instant, bool)> = None;
     loop {
         let current = state.borrow_and_update().clone();
+        let record_history = current.session.as_ref().is_some_and(|(api, session)| {
+            current.preferences.history_accounts.contains(&crate::accounts::credential_key(api, &session.user.id))
+        });
         let wanted = match current
             .session
             .filter(|_| current.preferences.enabled && !current.preferences.programs.is_empty())
@@ -182,24 +201,24 @@ async fn monitor(
         };
         if previous
             .as_ref()
-            .is_some_and(|(_, session, _, _)| !same_session(session))
+            .is_some_and(|(_, session, _, _, _)| !same_session(session))
         {
-            if let Some((api, session, _, _)) = previous.take() {
+            if let Some((api, session, _, _, _)) = previous.take() {
                 let _ = api.publish_desktop_activity(&session, None).await;
             }
             let _ = status.send(Ok(None));
         }
         if let Some((api, session, program)) = wanted {
-            if previous.as_ref().is_none_or(|(_, _, last, time)| {
-                *last != program || time.elapsed() >= Duration::from_secs(40)
+            if previous.as_ref().is_none_or(|(_, _, last, time, recorded)| {
+                *last != program || *recorded != record_history || time.elapsed() >= Duration::from_secs(40)
             }) {
                 match api
-                    .publish_desktop_activity(&session, Some((&program.name, program.game)))
+                    .publish_desktop_activity_with_history(&session, Some((&program.name, program.game)), record_history)
                     .await
                 {
                     Ok(()) => {
                         let _ = status.send(Ok(Some(program.name.clone())));
-                        previous = Some((api, session, program, Instant::now()));
+                        previous = Some((api, session, program, Instant::now(), record_history));
                     }
                     Err(error) => {
                         let _ = status.send(Err(error.to_string()));
@@ -208,6 +227,10 @@ async fn monitor(
             }
         }
         tokio::select! {
+            biased;
+            Some(clear) = history.recv() => {
+                let _ = clear.done.send(clear.api.clear_desktop_activity_history(&clear.session).await);
+            }
             result = state.changed() => if result.is_err() { break; },
             _ = tokio::time::sleep(Duration::from_secs(4)) => {}
         }
@@ -218,9 +241,11 @@ impl Workspace {
     pub(super) fn start_desktop_activity(&mut self, cx: &mut Context<Self>) {
         let (sender, receiver) = watch::channel(State::default());
         let (status, mut updates) = mpsc::unbounded_channel();
+        let (clear_history, history) = mpsc::unbounded_channel();
+        self.desktop_activity.clear_history = Some(clear_history);
         self.desktop_activity.sender = Some(sender);
         self.sync_desktop_activity();
-        self.runtime.spawn(monitor(receiver, status));
+        self.runtime.spawn(monitor(receiver, status, history));
         cx.spawn(async move |entity, cx| {
             while let Some(status) = updates.recv().await {
                 if entity
@@ -269,6 +294,34 @@ impl Workspace {
         cx.notify();
     }
 
+    fn clear_recent_games(&mut self, cx: &mut Context<Self>) {
+        if self.desktop_activity.clearing_history { return; }
+        let Some(session) = self.session.clone() else { return; };
+        let Some(sender) = self.desktop_activity.clear_history.clone() else { return; };
+        let (done, reply) = oneshot::channel();
+        self.desktop_activity.preferences.history_accounts.remove(&crate::accounts::credential_key(&self.api, &session.user.id));
+        self.desktop_activity.history_cleared = false;
+        self.desktop_activity.history_error = None;
+        self.commit_desktop_activity(cx);
+        if sender.send(ClearHistory { api: self.api.clone(), session, done }).is_err() { return; }
+        let account = self.account_revision;
+        self.desktop_activity.clearing_history = true;
+        cx.spawn(async move |view, cx| {
+            let result = reply.await;
+            let _ = view.update(cx, |view, cx| {
+                view.desktop_activity.clearing_history = false;
+                if view.account_revision == account {
+                    match result {
+                        Ok(Ok(())) => view.desktop_activity.history_cleared = true,
+                        Ok(Err(error)) => view.desktop_activity.history_error = Some(error.to_string()),
+                        Err(error) => view.desktop_activity.history_error = Some(error.to_string()),
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     fn scan_desktop_programs(&mut self, cx: &mut Context<Self>) {
         if self.desktop_activity.scanning {
             return;
@@ -296,6 +349,9 @@ impl Workspace {
 
     pub(super) fn desktop_activity_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let state = &self.desktop_activity;
+        let record_history = self.session.as_ref().is_some_and(|session| {
+            state.preferences.history_accounts.contains(&crate::accounts::credential_key(&self.api, &session.user.id))
+        });
         let search = process_key(state.process.read(cx).value().trim());
         let candidates = state
             .detected
@@ -341,6 +397,27 @@ impl Workspace {
                             .map(|error| div().text_sm().child(error.clone())),
                     ),
             )
+            .child(settings_card(tr("activity.recent_games"), Some(tr("activity.history_hint")), cx)
+                .child(controls::switch_row(
+                    "activity-record-history", tr("activity.record_history"), record_history, cx,
+                ).disabled(state.clearing_history || self.session.is_none()).on_click(cx.listener(|view, _, _, cx| {
+                    let Some(session) = &view.session else { return; };
+                    let account = crate::accounts::credential_key(&view.api, &session.user.id);
+                    let history = &mut view.desktop_activity.preferences.history_accounts;
+                    if !history.remove(&account) {
+                        history.insert(account);
+                    }
+                    view.desktop_activity.history_cleared = false;
+                    view.desktop_activity.history_error = None;
+                    view.commit_desktop_activity(cx);
+                })))
+                .child(controls::labelled_action("activity-clear-history", tr("activity.clear_history"))
+                    .disabled(state.clearing_history || self.session.is_none())
+                    .on_click(cx.listener(|view, _, _, cx| view.clear_recent_games(cx))))
+                .when(state.history_cleared, |card| card.child(div().text_sm().child(tr("activity.history_cleared"))))
+                .children(state.history_error.as_ref().map(|error| {
+                    div().text_sm().text_color(gpui_component::Theme::global(cx).colors.danger).child(error.clone())
+                })))
             .child(
                 settings_card(tr("activity.programs"), None, cx)
                     .child(

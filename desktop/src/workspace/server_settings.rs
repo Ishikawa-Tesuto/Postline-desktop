@@ -24,11 +24,25 @@ use gpui_component::{
 use postline_core::{Member, OnboardingSettings, OfficialInvite, Role, Server, ServerPatch};
 use rules::RulesEditor;
 
-use super::{artwork::ArtworkTarget, menus::MenuKind, modals::ModalContent, Workspace};
+use super::{artwork::{ArtworkTarget, SERVER_BANNER_ASPECT_RATIO}, menus::MenuKind, modals::ModalContent, Workspace};
 use crate::{
     appearance::AppearancePreferences,
-    server_icons::{action_icon, decode_banner, initial, COPY, SETTINGS},
+    server_icons::{action_icon, decode_banner, initial, COPY},
 };
+
+pub(super) const SERVER_SETTINGS_WIDTH: f32 = 1010.;
+
+fn loading_cards(cx: &gpui::App) -> impl IntoElement {
+    let colors = Theme::global(cx).colors;
+    div().w_full().flex().flex_col().gap_3()
+        .child(div().text_sm().text_color(colors.muted_foreground).child(tr("common.loading")))
+        .children([0.45, 0.72, 0.58].map(|width| {
+            div().w_full().rounded(Theme::global(cx).radius).border_1()
+                .border_color(colors.border).p_3()
+                .child(div().h(px(12.)).w(gpui::relative(width))
+                    .rounded(Theme::global(cx).radius).bg(colors.muted))
+        }))
+}
 
 pub(super) struct ServerSettings {
     original: Server,
@@ -42,6 +56,8 @@ pub(super) struct ServerSettings {
     onboarding_tab: bool,
     rules_tab: bool,
     rules_editor: RulesEditor,
+    onboarding_loading: bool,
+    onboarding_error: Option<String>,
     onboarding_original: Option<OnboardingSettings>,
     onboarding_edit: Option<OnboardingSettings>,
     onboarding_channel_picker: bool,
@@ -55,9 +71,15 @@ pub(super) struct ServerSettings {
     official_error: Option<String>,
     official_confirm_delete: bool,
     roles: Vec<Role>,
+    roles_loaded: bool,
+    roles_loading: bool,
+    roles_error: Option<String>,
     new_role: Entity<InputState>,
     role_search: Entity<InputState>,
     role_members: Vec<Member>,
+    role_members_loaded: bool,
+    role_members_loading: bool,
+    role_members_error: Option<String>,
     role_editor: Option<role_editor::RoleEditor>,
     preview_icon: Option<Arc<RenderImage>>,
     preview_banner: Option<Arc<RenderImage>>,
@@ -229,10 +251,11 @@ impl Workspace {
         .detach();
     }
 
-    pub(super) fn server_header(&self, width: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn server_header(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let server = self.server.as_ref()?;
         let colors = Theme::global(cx).colors;
         let banner = self.server_banner.clone();
+        let has_banner = server.banner_url.is_some() || banner.is_some();
         let over_art = banner.is_some();
         let foreground = if over_art {
             rgba(0xfffaf4ff).into()
@@ -284,18 +307,18 @@ impl Workspace {
                 .relative()
                 .w_full()
                 .flex_shrink_0()
-                .h(px(if over_art {
-                    (width / 2.35).clamp(90.0, 160.0)
-                } else {
-                    42.0
-                }))
+                .when(has_banner, |mut header| {
+                    header.style().aspect_ratio = Some(SERVER_BANNER_ASPECT_RATIO);
+                    header
+                })
+                .when(!has_banner, |header| header.h(px(42.)))
                 .rounded_tl(banner_radius)
                 .rounded_tr(banner_radius)
                 .overflow_hidden()
                 .border_b_1()
                 .border_color(colors.border)
                 .when_some(banner, |header, image| {
-                    let art = img(image).size_full().rounded_tl(banner_radius).rounded_tr(banner_radius).object_fit(ObjectFit::Cover)
+                    let art = img(image).absolute().inset_0().size_full().rounded_tl(banner_radius).rounded_tr(banner_radius).object_fit(ObjectFit::Cover)
                         .id("server-header-banner-image");
                     header
                         .child(if animated {
@@ -543,6 +566,8 @@ impl Workspace {
                 onboarding_tab,
                 rules_tab,
                 rules_editor: RulesEditor::default(),
+                onboarding_loading: false,
+                onboarding_error: None,
                 onboarding_original: None,
                 onboarding_edit: None,
                 onboarding_channel_picker: false,
@@ -556,9 +581,15 @@ impl Workspace {
                 official_error: None,
                 official_confirm_delete: false,
                 roles: Vec::new(),
+                roles_loaded: false,
+                roles_loading: false,
+                roles_error: None,
                 new_role,
                 role_search,
                 role_members: Vec::new(),
+                role_members_loaded: false,
+                role_members_loading: false,
+                role_members_error: None,
                 role_editor: None,
                 preview_icon,
                 preview_banner,
@@ -566,14 +597,20 @@ impl Workspace {
             window,
             cx,
         );
-        if roles_tab {
-            self.load_settings_roles(false, window, cx);
-        } else if onboarding_tab {
-            self.load_onboarding_settings(window, cx);
-            self.load_official_invite(window, cx);
-        } else if rules_tab {
-            self.load_rules_editor(window, cx);
-        }
+        let sequence = self.modal_sequence;
+        let view = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            let _ = view.update(cx, |view, cx| {
+                if !view.modal.as_ref().is_some_and(|modal| {
+                    modal.sequence == sequence && matches!(modal.content, ModalContent::ServerSettings(_))
+                }) { return; }
+                view.load_settings_roles(false, window, cx);
+                view.load_settings_role_members(window, cx);
+                view.load_onboarding_settings(window, cx);
+                view.load_official_invite(window, cx);
+                view.load_rules_editor(window, cx);
+            });
+        });
     }
 
     pub(super) fn load_settings_roles(&mut self, create: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -586,7 +623,7 @@ impl Workspace {
         let ModalContent::ServerSettings(settings) = &mut modal.content else {
             return;
         };
-        if settings.pending {
+        if settings.pending || settings.roles_loading || (create && !settings.roles_loaded) {
             return;
         }
         let name = settings.new_role.read(cx).value().trim().to_owned();
@@ -595,20 +632,23 @@ impl Workspace {
         }
         let id = settings.original.id.clone();
         let sequence = modal.sequence;
+        let revision = self.server_revision;
         let api = self.api.clone();
-        settings.pending = true;
-        settings.error = None;
+        if create {
+            settings.pending = true;
+            settings.error = None;
+        } else {
+            settings.roles_loading = true;
+            settings.roles_error = None;
+        }
         let task = self.runtime.spawn(async move {
-            if create {
-                let role = api.create_role(&session, &id, &name).await?;
-                let roles = api.server_roles(&session, &id).await?;
-                return Ok((roles, None, Some(role.id)));
-            }
-            tokio::try_join!(
-                api.server_roles(&session, &id),
-                api.server_members(&session, &id)
-            )
-            .map(|(roles, members)| (roles, Some(members), None))
+            let created = if create {
+                Some(api.create_role(&session, &id, &name).await?.id)
+            } else {
+                None
+            };
+            let roles = api.server_roles(&session, &id).await?;
+            Ok::<_, anyhow::Error>((roles, created))
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = task
@@ -616,6 +656,7 @@ impl Workspace {
                 .map_err(anyhow::Error::from)
                 .and_then(|result| result);
             let _ = view.update_in(cx, |view, window, cx| {
+                if view.server_revision != revision { return; }
                 let Some(modal) = view
                     .modal
                     .as_mut()
@@ -626,9 +667,9 @@ impl Workspace {
                 let ModalContent::ServerSettings(settings) = &mut modal.content else {
                     return;
                 };
-                settings.pending = false;
+                if create { settings.pending = false; } else { settings.roles_loading = false; }
                 match result {
-                    Ok((roles, None, Some(created))) => {
+                    Ok((roles, Some(created))) => {
                         settings.roles = roles;
                         settings.normalize_roles();
                         settings
@@ -636,21 +677,51 @@ impl Workspace {
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         view.open_role(Some(created), window, cx);
                     }
-                    Ok((roles, Some(members), _)) => {
+                    Ok((roles, None)) => {
                         settings.roles = roles;
                         settings.normalize_roles();
-                        settings.role_members = members;
+                        settings.roles_loaded = true;
                     }
-                    Ok((roles, None, None)) => {
-                        settings.roles = roles;
-                        settings.normalize_roles();
-                    }
-                    Err(error) => settings.error = Some(error.to_string()),
+                    Err(error) if create => settings.error = Some(error.to_string()),
+                    Err(error) => settings.roles_error = Some(error.to_string()),
                 }
                 cx.notify();
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    fn load_settings_role_members(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !(self.can_manage_server() || self.server_access.manage_roles) { return; }
+        let (Some(session), Some(modal)) = (self.session.clone(), self.modal.as_mut()) else { return; };
+        let ModalContent::ServerSettings(settings) = &mut modal.content else { return; };
+        if settings.role_members_loading || settings.role_members_loaded { return; }
+        settings.role_members_loading = true;
+        settings.role_members_error = None;
+        let server_id = settings.original.id.clone();
+        let sequence = modal.sequence;
+        let revision = self.server_revision;
+        let api = self.api.clone();
+        let request = self.runtime.spawn(async move { api.server_members(&session, &server_id).await });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = request.await;
+            let _ = view.update_in(cx, |view, _, cx| {
+                if view.server_revision != revision { return; }
+                let Some(modal) = view.modal.as_mut().filter(|modal| modal.sequence == sequence) else { return; };
+                let ModalContent::ServerSettings(settings) = &mut modal.content else { return; };
+                settings.role_members_loading = false;
+                match result {
+                    Ok(Ok(members)) => {
+                        settings.role_members = members;
+                        settings.role_members_loaded = true;
+                    }
+                    Ok(Err(error)) => settings.role_members_error = Some(error.to_string()),
+                    Err(error) => settings.role_members_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        }).detach();
         cx.notify();
     }
 
@@ -771,7 +842,7 @@ impl Workspace {
     ) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let pending = settings.pending;
-        let overview = div()
+        let overview = || div()
             .w_full()
             .min_w(px(0.))
             .flex()
@@ -817,7 +888,7 @@ impl Workspace {
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .child(tr("servers.icon")),
                                 )
-                                .child(super::controls::field_action(
+                                .child(
                                     div()
                                         .size(px(84.))
                                         .rounded(super::people::portrait_radius(px(84.), cx))
@@ -842,17 +913,13 @@ impl Workspace {
                                                     .into_any_element()
                                             },
                                         )),
-                                    super::controls::icon_action(
-                                        "choose-server-icon",
-                                        tr("servers.change_icon"),
-                                        crate::server_icons::IMAGE,
-                                    )
-                                    .bg(colors.background)
+                                )
+                                .child(super::controls::labelled_action("choose-server-icon", tr("servers.change_icon"))
                                     .disabled(pending || self.artwork_loading)
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.choose_artwork(ArtworkTarget::ServerIcon, window, cx)
                                     })),
-                                )),
+                                ),
                         )
                         .child(
                             div()
@@ -865,21 +932,18 @@ impl Workspace {
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .child(tr("servers.banner")),
                                 )
-                                .child(super::controls::field_action(
-                                    self.server_art_preview(settings, cx),
-                                    super::controls::icon_action(
-                                        "choose-server-banner",
-                                        tr("common.change_banner"),
-                                        crate::server_icons::IMAGE,
-                                    )
-                                    .bg(colors.background)
+                                .child(self.server_art_preview(settings, cx))
+                                .child(super::controls::labelled_action("choose-server-banner", tr("common.change_banner"))
                                     .disabled(pending || self.artwork_loading)
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.choose_artwork(ArtworkTarget::ServerBanner, window, cx)
                                     })),
-                                )),
+                                ),
                         ),
-                ),
+                )
+                .when(self.artwork_loading, |card| {
+                    card.child(div().text_sm().text_color(colors.muted_foreground).child(tr("artwork.opening_image")))
+                }),
             );
         let tabs = div()
             .flex()
@@ -910,7 +974,12 @@ impl Workspace {
                 .map(|(tab, label, _)| {
                     super::modals::settings_icon_nav_button(
                         label,
-                        if tab == 1 { crate::server_icons::PEOPLE } else { SETTINGS },
+                        match tab {
+                            1 => crate::server_icons::PEOPLE,
+                            2 => crate::server_icons::JOIN,
+                            3 => crate::server_icons::SHIELD,
+                            _ => crate::server_icons::IMAGE,
+                        },
                     )
                     .selected(match tab {
                         1 => settings.roles_tab,
@@ -923,30 +992,36 @@ impl Workspace {
                         let mut load_roles = false;
                         let mut load_onboarding = false;
                         let mut load_rules = false;
-                        if let Some(ModalContent::ServerSettings(settings)) =
-                            view.modal.as_mut().map(|modal| &mut modal.content)
-                        {
+                        if let Some(modal) = &mut view.modal {
+                            let ModalContent::ServerSettings(settings) = &mut modal.content else { return; };
                             let old_tab = if settings.roles_tab { 1 } else if settings.onboarding_tab { 2 }
                                 else if settings.rules_tab { 3 } else { 0 };
                             if old_tab == tab {
-                                return;
-                            }
-                            if settings.block_close_for_unsaved_changes(cx) {
+                                modal.settings_nav_open = false;
                                 cx.notify();
                                 return;
                             }
+                            if settings.block_close_for_unsaved_changes(cx) {
+                                modal.settings_nav_open = false;
+                                cx.notify();
+                                return;
+                            }
+                            modal.settings_nav_open = false;
                             settings.unsaved_prompt = false;
                             settings.roles_tab = tab == 1;
                             settings.onboarding_tab = tab == 2;
                             settings.rules_tab = tab == 3;
                             settings.onboarding_channel_picker = false;
                             settings.error = None;
-                            load_roles = tab == 1 && settings.role_editor.is_none();
+                            load_roles = tab == 1 && !settings.roles_loaded;
                             load_onboarding = tab == 2 && settings.onboarding_original.is_none();
                             load_rules = tab == 3 && !settings.rules_editor.loaded;
                         }
                         if load_roles {
                             view.load_settings_roles(false, window, cx);
+                        }
+                        if tab == 1 {
+                            view.load_settings_role_members(window, cx);
                         }
                         if load_onboarding {
                             view.load_onboarding_settings(window, cx);
@@ -961,6 +1036,15 @@ impl Workspace {
                     }))
                 }),
             );
+        let width = super::modals::modal_inner_width(window, SERVER_SETTINGS_WIDTH);
+        let current_label = if settings.roles_tab { tr("common.roles") }
+            else if settings.onboarding_tab { tr("onboarding.title") }
+            else if settings.rules_tab { tr("rules.title") }
+            else { tr("servers.server_profile") };
+        let (tabs, picker) = self.settings_navigation(tabs.into_any_element(), current_label, width, window, cx);
+        if let Some(picker) = picker {
+            return super::modals::entity_settings_with_footer(Some(tabs), picker, None, width, window, cx).into_any_element();
+        }
         let body = div()
             .w_full()
             .min_w(px(0.))
@@ -972,17 +1056,17 @@ impl Workspace {
             }))
             .child(if settings.roles_tab {
                 self.role_settings_body(settings, super::modals::settings_content_width(
-                    super::modals::modal_inner_width(window, 1010.), f32::from(window.rem_size())),
+                    width, f32::from(window.rem_size())),
                     f32::from(window.rem_size()), cx)
             } else if settings.onboarding_tab {
                 self.onboarding_settings_body(settings, cx)
             } else if settings.rules_tab {
                 self.rules_editor_body(settings, cx)
             } else {
-                overview.into_any_element()
+                overview().into_any_element()
             });
         let footer = self.server_settings_actions(settings, cx);
-        super::modals::entity_settings_with_footer(Some(tabs), body, footer, super::modals::modal_inner_width(window, 1010.), window, cx)
+        super::modals::entity_settings_with_footer(Some(tabs), body, footer, width, window, cx).into_any_element()
     }
 
     fn reset_server_settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1060,7 +1144,10 @@ impl Workspace {
             .max_w_full()
             .overflow_hidden()
             .rounded(Theme::global(cx).radius)
-            .h(px(118.))
+            .map(|mut preview| {
+                preview.style().aspect_ratio = Some(SERVER_BANNER_ASPECT_RATIO);
+                preview
+            })
             .bg(colors.sidebar)
             .border_1()
             .border_color(colors.border)

@@ -719,6 +719,18 @@ impl Workspace {
         self.social_action(SocialAction::OpenDm(id), window, cx);
     }
 
+    pub(super) fn profile_relationship(&self, user: &str) -> Option<RelationshipType> {
+        self.home.friends.iter().find(|entry| entry.user_id == user).map(|entry| entry.relationship_type)
+    }
+
+    pub(super) fn profile_friend_action(&mut self, user: String, username: String, window: &mut Window, cx: &mut Context<Self>) {
+        match self.profile_relationship(&user) {
+            Some(RelationshipType::PendingReceived) => self.social_action(SocialAction::Accept(user), window, cx),
+            None => self.social_action(SocialAction::Add { username }, window, cx),
+            _ => {}
+        }
+    }
+
     pub(super) fn social_busy(&self) -> bool {
         self.home.busy || self.home.loading
     }

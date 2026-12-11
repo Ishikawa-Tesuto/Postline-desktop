@@ -1,5 +1,5 @@
 pub(super) const PROFILE_WIDTH: f32 = 300.;
-pub(super) const PROFILE_BANNER_HEIGHT: f32 = PROFILE_WIDTH * 240. / 600.;
+pub(super) const PROFILE_BANNER_ASPECT_RATIO: f32 = 600. / 240.;
 
 mod menu;
 mod mini;
@@ -206,6 +206,24 @@ impl Workspace {
             card.prepare(fallback, nickname, compact.then(|| user.clone()), cx);
         });
         card
+    }
+
+    pub(super) fn profile_friend_button(&self, user: &str, card: &Entity<ProfileCard>, cx: &Context<Self>) -> Option<crate::ui::controls::Button> {
+        use postline_core::RelationshipType;
+        let username = card.read(cx).result.as_ref()?.as_ref().ok()?.username.clone();
+        let user = user.to_owned();
+        let (label, icon, passive) = match self.profile_relationship(&user) {
+            Some(RelationshipType::Friend) => ("profiles.already_friends", crate::server_icons::CHECK, true),
+            Some(RelationshipType::PendingSent) => ("profiles.friend_request_pending", crate::server_icons::CHECK, true),
+            Some(RelationshipType::PendingReceived) => ("home.accept", crate::server_icons::CHECK, false),
+            None => ("home.add_friend", crate::server_icons::ADD, false),
+            Some(RelationshipType::Unknown) => return None,
+        };
+        Some(super::controls::icon_action("profile-friend", tr(label), icon)
+            .disabled(passive || self.social_busy())
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.profile_friend_action(user.clone(), username.clone(), window, cx);
+            })))
     }
 
     pub(super) fn profile_busy(&self) -> bool {

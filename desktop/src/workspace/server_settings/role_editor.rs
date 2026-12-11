@@ -536,6 +536,21 @@ impl Workspace {
         }
         let colors = Theme::global(cx).colors;
         let search = settings.role_search.read(cx).value().trim().to_lowercase();
+        if !settings.roles_loaded {
+            return div().w_full().flex().flex_col().gap_3()
+                .child(super::super::modals::settings_page_intro(
+                    tr("common.roles"), Some(tr("roles.manage_permissions_and_assign_roles_to_members")), cx,
+                ))
+                .when(settings.roles_loading, |page| page.child(super::loading_cards(cx)))
+                .children(settings.roles_error.as_ref().map(|error| {
+                    div().text_sm().text_color(colors.danger).child(error.clone())
+                }))
+                .when(!settings.roles_loading, |page| page.child(
+                    super::super::controls::labelled_action("server-roles-retry", tr("common.retry"))
+                        .on_click(cx.listener(|view, _, window, cx| view.load_settings_roles(false, window, cx))),
+                ))
+                .into_any_element();
+        }
         let mut content = div()
             .flex()
             .flex_col()
@@ -599,9 +614,6 @@ impl Workspace {
                 ),
         );
         content
-            .when(settings.pending && settings.roles.is_empty(), |body| {
-                body.child(tr("common.loading"))
-            })
             .when(
                 !settings.pending && matched.is_empty() && !search.is_empty(),
                 |body| body.child(tr("roles.no_roles_found")),
@@ -710,7 +722,11 @@ impl Workspace {
                                     .text_xs()
                                     .flex_shrink_0()
                                     .text_color(colors.muted_foreground)
-                                    .child(crate::locale::plural("roles.members", count as u64)),
+                                    .child(if settings.role_members_loaded {
+                                        crate::locale::plural("roles.members", count as u64)
+                                    } else {
+                                        "—".to_owned()
+                                    }),
                             ),
                     )
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -1095,8 +1111,20 @@ impl Workspace {
         settings: &ServerSettings,
         editor: &RoleEditor,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let colors = Theme::global(cx).colors;
+        if !settings.role_members_loaded {
+            return div().w_full().flex().flex_col().gap_3()
+                .when(settings.role_members_loading, |page| page.child(super::loading_cards(cx)))
+                .children(settings.role_members_error.as_ref().map(|error| {
+                    div().text_sm().text_color(colors.danger).child(error.clone())
+                }))
+                .when(!settings.role_members_loading, |page| page.child(
+                    super::super::controls::labelled_action("role-members-retry", tr("common.retry"))
+                        .on_click(cx.listener(|view, _, window, cx| view.load_settings_role_members(window, cx))),
+                ))
+                .into_any_element();
+        }
         let query = editor.member_search.read(cx).value().trim().to_lowercase();
         let count = settings
             .role_members
@@ -1214,6 +1242,7 @@ impl Workspace {
                         .child(tr("roles.refine_your_search_to_find_more_members")),
                 )
             })
+            .into_any_element()
     }
 }
 

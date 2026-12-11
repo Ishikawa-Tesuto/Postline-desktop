@@ -35,14 +35,14 @@ impl Workspace {
         let ModalContent::ServerSettings(settings) = &mut modal.content else {
             return;
         };
-        if settings.pending || !settings.onboarding_tab {
+        if settings.pending || settings.onboarding_loading || settings.has_unsaved_onboarding() {
             return;
         }
         let server_id = settings.original.id.clone();
         let sequence = modal.sequence;
         let server_revision = self.server_revision;
-        settings.pending = true;
-        settings.error = None;
+        settings.onboarding_loading = true;
+        settings.onboarding_error = None;
         settings.onboarding_channel_picker = false;
         let api = self.api.clone();
         let request = self.runtime.spawn(async move {
@@ -61,15 +61,15 @@ impl Workspace {
                 let ModalContent::ServerSettings(settings) = &mut modal.content else {
                     return;
                 };
-                settings.pending = false;
+                settings.onboarding_loading = false;
                 match result {
                     Ok(loaded) => {
                         settings.onboarding_edit = Some(loaded.clone());
                         settings.onboarding_original = Some(loaded);
-                        settings.error = None;
+                        settings.onboarding_error = None;
                     }
                     Err(error) => {
-                        settings.error = Some(crate::locale::tf!(
+                        settings.onboarding_error = Some(crate::locale::tf!(
                             "onboarding.load_failed", error = error.to_string()
                         ));
                     }
@@ -199,7 +199,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = Theme::global(cx).colors;
-        let pending = settings.pending;
+        let pending = settings.pending || settings.onboarding_loading;
         let Some(edited) = settings.onboarding_edit.as_ref() else {
             return div()
                 .w_full()
@@ -209,13 +209,14 @@ impl Workspace {
                 .child(super::super::modals::settings_page_intro(
                     tr("onboarding.title"), tr("onboarding.description"), cx
                 ))
-                .child(div().text_sm().text_color(colors.muted_foreground)
-                    .child(tr("onboarding.loading")))
-                .child(super::super::controls::labelled_action(
-                    "reload-server-onboarding", tr("onboarding.reload")
-                ).disabled(pending || settings.has_unsaved_onboarding() || settings.has_unsaved_official_invite(cx)).on_click(cx.listener(|view, _, window, cx| {
-                    view.load_onboarding_settings(window, cx)
-                })))
+                .when(settings.onboarding_loading, |page| page.child(super::loading_cards(cx)))
+                .children(settings.onboarding_error.as_ref().map(|error| {
+                    div().text_sm().text_color(colors.danger).child(error.clone())
+                }))
+                .when(!settings.onboarding_loading, |page| page.child(
+                    super::super::controls::labelled_action("reload-server-onboarding", tr("common.retry"))
+                        .on_click(cx.listener(|view, _, window, cx| view.load_onboarding_settings(window, cx))),
+                ))
                 .into_any_element();
         };
 
@@ -330,10 +331,13 @@ impl Workspace {
             .when(self.owns_selected_server(), |page| page.child(
                 self.official_invite_settings_body(settings, cx)
             ))
+            .children(settings.onboarding_error.as_ref().map(|error| {
+                div().text_sm().text_color(colors.danger).child(error.clone())
+            }))
             .child(div().flex().flex_wrap().justify_end().gap_2().pt_1()
                 .child(super::super::controls::labelled_action(
                     "reload-onboarding", tr("onboarding.reload")
-                ).disabled(pending).on_click(cx.listener(|view, _, window, cx| {
+                ).disabled(pending || settings.has_unsaved_onboarding()).on_click(cx.listener(|view, _, window, cx| {
                     view.load_onboarding_settings(window, cx)
                 }))))
             .into_any_element()

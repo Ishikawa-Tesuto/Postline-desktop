@@ -209,7 +209,32 @@ pub struct RichPresence {
     pub details: String,
     pub state: Option<String>,
     pub expires_at: i64,
+    #[serde(default)]
+    pub buttons: Vec<RichPresenceButton>,
 }
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct RichPresenceButton {
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProfileActivity {
+    pub activity: Option<RichPresence>,
+    pub recent_games: Vec<RecentGame>,
+    pub mutual_friends: u64,
+    pub mutual_servers: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentGame {
+    pub name: String,
+    pub played_at: i64,
+}
+
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1200,17 +1225,31 @@ impl Api {
     }
 
     pub async fn rich_presence(&self, session: &Session, user_id: &str) -> Result<Option<RichPresence>> {
-        #[derive(Deserialize)]
-        struct Reply { activity: Option<RichPresence> }
-        let reply: Reply = response(self.get(session, &["integrations", "v1", "users", user_id, "activity"]).await?).await?;
+        let reply: ProfileActivity = response(self.get(session, &["integrations", "v1", "users", user_id, "activity"]).await?).await?;
         Ok(reply.activity)
     }
 
+    pub async fn profile_activity(&self, session: &Session, user_id: &str) -> Result<ProfileActivity> {
+        response(self.get(session, &["integrations", "v1", "users", user_id, "activity"])
+            .await?.query(&[("profile", "1")])).await
+    }
+
+    pub async fn clear_desktop_activity_history(&self, session: &Session) -> Result<()> {
+        self.client.delete(append(&self.base, &["integrations", "v1", "me", "activity", "history"]))
+            .bearer_auth(self.access_token(session).await?).send().await?.error_for_status()?;
+        Ok(())
+    }
+
     pub async fn publish_desktop_activity(&self, session: &Session, activity: Option<(&str, bool)>) -> Result<()> {
+        self.publish_desktop_activity_with_history(session, activity, false).await
+    }
+
+    pub async fn publish_desktop_activity_with_history(&self, session: &Session, activity: Option<(&str, bool)>, record_history: bool) -> Result<()> {
         let url = append(&self.base, &["integrations", "v1", "me", "activity"]);
         let request = match activity {
             Some((name, game)) => self.client.put(url).json(&json!({
                 "name": name, "kind": if game { "game" } else { "application" },
+                "recordHistory": record_history,
             })),
             None => self.client.delete(url),
         };

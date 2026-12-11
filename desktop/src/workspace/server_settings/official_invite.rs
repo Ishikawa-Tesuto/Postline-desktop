@@ -24,7 +24,7 @@ impl Workspace {
         if !self.owns_selected_server() { return; }
         let (Some(session), Some(modal)) = (self.session.clone(), self.modal.as_mut()) else { return; };
         let ModalContent::ServerSettings(settings) = &mut modal.content else { return; };
-        if !settings.onboarding_tab || settings.official_loading || settings.official_busy || settings.official_loaded { return; }
+        if settings.official_loading || settings.official_busy || settings.official_loaded { return; }
         settings.official_loading = true;
         settings.official_error = None;
         let server_id = settings.original.id.clone();
@@ -137,7 +137,7 @@ impl Workspace {
     pub(super) fn official_invite_settings_body(&self,
         settings: &ServerSettings, cx: &mut Context<Self>) -> AnyElement {
         let colors = Theme::global(cx).colors;
-        let busy = settings.official_loading || settings.official_busy;
+        let busy = !settings.official_loaded || settings.official_busy;
         let saved = settings.official_invite.as_ref();
         let slug = settings.official_slug.read(cx).value().trim().to_owned();
         let chosen_channel = settings.official_channel_id.as_ref().and_then(|id|
@@ -189,6 +189,10 @@ impl Workspace {
                 .child(tr("onboarding.loading"))))
         .children(settings.official_error.iter().cloned().map(|error|
             div().text_sm().text_color(colors.danger).child(error)))
+        .when(!settings.official_loaded && !settings.official_loading, |section| section.child(
+            super::super::controls::labelled_action("official-invite-retry", tr("common.retry"))
+                .on_click(cx.listener(|view, _, window, cx| view.load_official_invite(window, cx))),
+        ))
         .when(settings.official_confirm_delete, |section| section.child(
             div().text_sm().child(tr("invitations.delete_confirmation"))))
         .child(div().flex().flex_wrap().gap_2()

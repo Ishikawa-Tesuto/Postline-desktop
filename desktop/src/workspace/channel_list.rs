@@ -198,7 +198,7 @@ impl Workspace {
     }
 
     pub(super) fn channel_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let header = self.server_header(width, cx);
+        let header = self.server_header(cx);
         let items = self.channel_sidebar_items();
         let focus = self.channel_list_target(&items).map(|row| row.channel.id.as_str());
         let channels = sidebar("channels", tr("app.channels"), width, cx)

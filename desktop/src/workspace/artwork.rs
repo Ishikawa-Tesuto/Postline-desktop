@@ -19,6 +19,10 @@ use image::{
 
 use super::{modals::ModalContent, Workspace};
 
+const SERVER_BANNER_DIMENSIONS: (u32, u32) = (960, 540);
+pub(super) const SERVER_BANNER_ASPECT_RATIO: f32 =
+    SERVER_BANNER_DIMENSIONS.0 as f32 / SERVER_BANNER_DIMENSIONS.1 as f32;
+
 #[derive(Clone, Copy)]
 pub(super) enum ArtworkTarget {
     ServerIcon,
@@ -39,7 +43,7 @@ impl ArtworkTarget {
     fn dimensions(self) -> (u32, u32) {
         match self {
             Self::ServerIcon => (512, 512),
-            Self::ServerBanner => (960, 540),
+            Self::ServerBanner => SERVER_BANNER_DIMENSIONS,
             Self::Avatar => (256, 256),
             Self::ProfileBanner => (600, 240),
         }

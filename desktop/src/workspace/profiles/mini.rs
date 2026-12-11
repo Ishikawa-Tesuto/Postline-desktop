@@ -136,6 +136,7 @@ impl Workspace {
                 }
             })
         });
+        self.clear_social_feedback();
         self.mini_profile = Some(MiniProfile {
             target,
             card: card.clone(),
@@ -430,6 +431,7 @@ impl Workspace {
                                     .text_color(colors.danger)
                                     .child(error.clone())
                             }))
+                            .children(mini.card.read(cx).profile_activity_body(true, cx))
                             .when_some(scope.member.as_ref(), |body, member| {
                                 body.child(
                                     div().flex().flex_wrap().gap_1().children(
@@ -462,21 +464,34 @@ impl Workspace {
                     .children(mini.message_error.iter().map(|error|
                         div().mt_1().text_xs().text_color(colors.danger).child(error.clone()))))
             })
-            .when(own, |body| {
-                body.child(
-                    div().absolute().top_2().right_2().child(
-                        super::super::controls::icon_action(
-                            "edit-mini-profile",
-                            tr("common.edit_profile"),
-                            crate::server_icons::EDIT,
-                        )
-                        .bg(style.background)
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.expand_mini_profile(true, window, cx)
-                        })),
-                    ),
-                )
-            })
+            .child(div().absolute().top_2().right_2().flex().gap_1()
+                .child(super::super::controls::icon_action(
+                    "expand-mini-profile", tr("profiles.open_full_profile"), crate::server_icons::FIT,
+                ).bg(style.background).on_click(cx.listener(|view, _, window, cx| {
+                    view.expand_mini_profile(false, window, cx);
+                })))
+                .when(own, |actions| {
+                    actions.child(super::super::controls::icon_action(
+                        "edit-mini-profile", tr("common.edit_profile"), crate::server_icons::EDIT,
+                    ).bg(style.background).on_click(cx.listener(|view, _, window, cx| {
+                        view.expand_mini_profile(true, window, cx);
+                    })))
+                })
+                .when(!own, |actions| {
+                    actions.children(self.profile_friend_button(&mini.target.user, &mini.card, cx)
+                        .map(|button| button.bg(style.background)))
+                })
+                .when_some(mini.card.read(cx).tag(), |actions, tag| {
+                    actions.child(super::super::controls::icon_action(
+                        "copy-mini-profile-tag", tr("common.copy_tag"), crate::server_icons::COPY,
+                    ).bg(style.background).on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(tag.clone()));
+                    }))
+                }))
+            .children(self.social_error().map(|error| {
+                div().px(style.padding).pb(style.padding).text_xs()
+                    .text_color(colors.danger).child(error.to_owned())
+            }))
             .when(mini.motion.closing(), |body| {
                 body.child(div().absolute().inset_0().occlude())
             });

@@ -23,6 +23,8 @@ pub(super) struct RulesEditorSection {
 #[derive(Default)]
 pub(super) struct RulesEditor {
     pub(super) loaded: bool,
+    loading: bool,
+    prefetched: Option<ServerRules>,
     pub(super) busy: bool,
     pub(super) error: Option<String>,
     pub(super) status: Option<String>,
@@ -30,6 +32,9 @@ pub(super) struct RulesEditor {
     sections: Vec<RulesEditorSection>,
     saved: Option<RulesDocument>,
     history: Vec<RulesRevisionSummary>,
+    history_request: u64,
+    history_loading: bool,
+    history_error: Option<String>,
     history_preview: Option<RulesRevision>,
     next_id: u64,
 }
@@ -75,7 +80,7 @@ fn initial_document() -> RulesDocument {
 }
 
 impl RulesEditor {
-    fn install(&mut self, data: ServerRules, history: Vec<RulesRevisionSummary>,
+    fn install(&mut self, data: ServerRules,
         window: &mut Window, cx: &mut Context<Workspace>) {
         let doc = data.draft.as_ref().map(|d| d.document.clone())
             .or_else(|| data.published.as_ref().map(|p| p.document.clone()))
@@ -88,7 +93,6 @@ impl RulesEditor {
         self.busy = false;
         self.error = None;
         self.status = None;
-        self.history = history;
         self.history_preview = None;
         self.next_id = 0;
     }
@@ -138,15 +142,20 @@ impl Workspace {
         if !self.can_manage_rules() { return; }
         let (Some(session), Some(modal)) = (self.session.clone(), self.modal.as_mut()) else { return; };
         let ModalContent::ServerSettings(settings) = &mut modal.content else { return; };
-        if !settings.rules_tab || settings.rules_editor.busy || settings.has_unsaved_rules(cx) { return; }
-        settings.rules_editor.busy = true;
+        if settings.rules_editor.loading || settings.rules_editor.busy || settings.has_unsaved_rules(cx) { return; }
+        if let Some(data) = settings.rules_editor.prefetched.take() {
+            settings.rules_editor.install(data, window, cx);
+            cx.notify();
+            return;
+        }
+        settings.rules_editor.loading = true;
         settings.rules_editor.error = None;
         let id = settings.original.id.clone();
         let sequence = modal.sequence;
         let revision = self.server_revision;
         let api = self.api.clone();
         let request = self.runtime.spawn(async move {
-            tokio::try_join!(api.server_rules(&session, &id), api.rules_revisions(&session, &id))
+            api.server_rules(&session, &id).await
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = request.await;
@@ -154,14 +163,19 @@ impl Workspace {
                 if view.server_revision != revision { return; }
                 let Some(modal) = view.modal.as_mut().filter(|m| m.sequence == sequence) else { return; };
                 let ModalContent::ServerSettings(settings) = &mut modal.content else { return; };
+                settings.rules_editor.loading = false;
                 match result {
-                    Ok(Ok((data, history))) => settings.rules_editor.install(data, history, window, cx),
-                    Ok(Err(error)) => { settings.rules_editor.busy = false; settings.rules_editor.error = Some(error.to_string()); },
-                    Err(error) => { settings.rules_editor.busy = false; settings.rules_editor.error = Some(error.to_string()); },
+                    Ok(Ok(data)) if settings.rules_tab || settings.rules_editor.loaded => {
+                        settings.rules_editor.install(data, window, cx);
+                    }
+                    Ok(Ok(data)) => settings.rules_editor.prefetched = Some(data),
+                    Ok(Err(error)) => settings.rules_editor.error = Some(error.to_string()),
+                    Err(error) => settings.rules_editor.error = Some(error.to_string()),
                 }
                 cx.notify();
             });
         }).detach();
+        self.load_rules_editor_history(window, cx);
         cx.notify();
     }
 
@@ -169,7 +183,7 @@ impl Workspace {
         if !self.can_manage_rules() { return; }
         let (Some(session), Some(modal)) = (self.session.clone(), self.modal.as_mut()) else { return; };
         let ModalContent::ServerSettings(settings) = &mut modal.content else { return; };
-        if !settings.rules_tab || settings.rules_editor.busy || !settings.rules_editor.loaded { return; }
+        if !settings.rules_tab || settings.rules_editor.loading || settings.rules_editor.busy || !settings.rules_editor.loaded { return; }
         let doc = match settings.rules_editor.validate(cx) {
             Ok(doc) => doc,
             Err(error) => { settings.rules_editor.error = Some(error.to_owned()); cx.notify(); return; },
@@ -219,7 +233,7 @@ impl Workspace {
         if !self.can_manage_rules() { return; }
         let (Some(session), Some(modal)) = (self.session.clone(), self.modal.as_mut()) else { return; };
         let ModalContent::ServerSettings(settings) = &mut modal.content else { return; };
-        if !settings.rules_tab || settings.rules_editor.busy || settings.has_unsaved_rules(cx) { return; }
+        if !settings.rules_tab || settings.rules_editor.loading || settings.rules_editor.busy || settings.has_unsaved_rules(cx) { return; }
         let Some(snapshot) = &settings.rules_editor.snapshot else { return; };
         let Some(draft) = &snapshot.draft else { return; };
         let expected_draft = draft.revision;
@@ -268,9 +282,14 @@ impl Workspace {
     }
 
     fn load_rules_editor_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(session), Some(modal)) = (self.session.clone(), self.modal.as_ref()) else { return; };
-        let ModalContent::ServerSettings(settings) = &modal.content else { return; };
-        if !settings.rules_tab { return; }
+        if !self.can_manage_rules() { return; }
+        let (Some(session), Some(modal)) = (self.session.clone(), self.modal.as_mut()) else { return; };
+        let ModalContent::ServerSettings(settings) = &mut modal.content else { return; };
+        let editor = &mut settings.rules_editor;
+        editor.history_request += 1;
+        editor.history_loading = true;
+        editor.history_error = None;
+        let request_id = editor.history_request;
         let id = settings.original.id.clone();
         let sequence = modal.sequence;
         let revision = self.server_revision;
@@ -281,12 +300,19 @@ impl Workspace {
             let _ = view.update_in(cx, |view, _, cx| {
                 if view.server_revision != revision { return; }
                 let Some(modal) = view.modal.as_mut().filter(|m| m.sequence == sequence) else { return; };
-                if let ModalContent::ServerSettings(settings) = &mut modal.content {
-                    if let Ok(Ok(history)) = result { settings.rules_editor.history = history; }
-                    cx.notify();
+                let ModalContent::ServerSettings(settings) = &mut modal.content else { return; };
+                let editor = &mut settings.rules_editor;
+                if editor.history_request != request_id { return; }
+                editor.history_loading = false;
+                match result {
+                    Ok(Ok(history)) => editor.history = history,
+                    Ok(Err(error)) => editor.history_error = Some(error.to_string()),
+                    Err(error) => editor.history_error = Some(error.to_string()),
                 }
+                cx.notify();
             });
         }).detach();
+        cx.notify();
     }
 
     fn open_rules_history_revision(&mut self, number: u64,
@@ -294,7 +320,7 @@ impl Workspace {
         if !self.can_manage_rules() { return; }
         let (Some(session), Some(modal)) = (self.session.clone(), self.modal.as_mut()) else { return; };
         let ModalContent::ServerSettings(settings) = &mut modal.content else { return; };
-        if !settings.rules_tab || settings.rules_editor.busy { return; }
+        if !settings.rules_tab || settings.rules_editor.loading || settings.rules_editor.busy { return; }
         settings.rules_editor.busy = true;
         let id = settings.original.id.clone();
         let revision = self.server_revision;
@@ -323,7 +349,7 @@ impl Workspace {
         if !self.can_manage_rules() { return; }
         let (Some(session), Some(modal)) = (self.session.clone(), self.modal.as_mut()) else { return; };
         let ModalContent::ServerSettings(settings) = &mut modal.content else { return; };
-        if !settings.rules_tab || settings.rules_editor.busy || settings.rules_editor.snapshot
+        if !settings.rules_tab || settings.rules_editor.loading || settings.rules_editor.busy || settings.rules_editor.snapshot
             .as_ref().is_some_and(|s| s.channel.is_some()) { return; }
         settings.rules_editor.busy = true;
         let id = settings.original.id.clone();
@@ -448,7 +474,7 @@ impl Workspace {
     pub(super) fn discard_rules_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ModalContent::ServerSettings(settings)) =
             self.modal.as_mut().map(|m| &mut m.content) else { return; };
-        if !settings.rules_tab || settings.rules_editor.busy { return; }
+        if !settings.rules_tab || settings.rules_editor.loading || settings.rules_editor.busy { return; }
         if let Some(saved) = settings.rules_editor.saved.clone() {
             settings.rules_editor.sections = saved.sections.into_iter()
                 .map(|section| RulesEditorSection::new(section, window, cx)).collect();
@@ -463,14 +489,16 @@ impl Workspace {
         cx: &mut Context<Self>) -> AnyElement {
         let colors = Theme::global(cx).colors;
         let editor = &settings.rules_editor;
+        let busy = editor.busy || editor.loading;
         if !editor.loaded {
             return div().w_full().flex().flex_col().gap_3()
                 .child(super::super::modals::settings_page_intro(tr("rules.title"), tr("rules.description"), cx))
-                .child(tr("common.loading"))
+                .when(editor.loading, |page| page.child(super::loading_cards(cx)))
                 .children(editor.error.iter().map(|error| div().text_sm().text_color(colors.danger).child(error.clone())))
-                .child(super::super::controls::labelled_action("rules-retry", tr("onboarding.reload"))
-                    .disabled(editor.busy)
-                    .on_click(cx.listener(|view, _, window, cx| view.load_rules_editor(window, cx))))
+                .when(!editor.loading, |page| page.child(
+                    super::super::controls::labelled_action("rules-retry", tr("common.retry"))
+                        .on_click(cx.listener(|view, _, window, cx| view.load_rules_editor(window, cx))),
+                ))
                 .into_any_element();
         }
         let doc_changed = editor.changed(cx);
@@ -483,7 +511,7 @@ impl Workspace {
             .when(!has_channel, |page| page.child(super::super::modals::settings_card(
                 tr("rules.channel_title"), tr("rules.channel_description"), cx)
                 .child(super::super::controls::labelled_action("rules-create-channel", tr("rules.create_channel"))
-                    .disabled(editor.busy)
+                    .disabled(busy)
                     .on_click(cx.listener(|view, _, window, cx| view.create_rules_channel(window, cx)))))
             )
             .when(has_channel, |page| page.child(div().text_xs().text_color(colors.muted_foreground)
@@ -494,10 +522,10 @@ impl Workspace {
             .children(editor.error.iter().map(|error| div().text_sm().text_color(colors.danger).child(error.clone())))
             .children(editor.status.iter().map(|status| div().text_sm().child(status.clone())))
             .children(editor.sections.iter().enumerate().map(|(i, section)|
-                self.rules_section_body(section, i, editor.busy, cx)))
+                self.rules_section_body(section, i, busy, cx)))
             .child(div().flex().flex_wrap().gap_2()
                 .child(super::super::controls::labelled_action("rules-add-section", tr("rules.add_section"))
-                    .disabled(editor.busy || editor.sections.len() >= 24)
+                    .disabled(busy || editor.sections.len() >= 24)
                     .on_click(cx.listener(|view, _, window, cx| {
                         if let Some(ModalContent::ServerSettings(settings)) = view.modal.as_mut().map(|m| &mut m.content) {
                             settings.rules_editor.append_section(window, cx);
@@ -505,24 +533,31 @@ impl Workspace {
                         }
                     })))
                 .child(super::super::controls::labelled_action("rules-reload", tr("onboarding.reload"))
-                    .disabled(editor.busy || doc_changed)
+                    .disabled(busy || doc_changed)
                     .on_click(cx.listener(|view, _, window, cx| view.load_rules_editor(window, cx))))
                 .child(super::super::controls::labelled_action("rules-publish", tr("rules.publish"))
                     .primary()
-                    .disabled(editor.busy || doc_changed || !has_draft)
+                    .disabled(busy || doc_changed || !has_draft)
                     .on_click(cx.listener(|view, _, window, cx| view.publish_rules_editor(window, cx)))))
             .when_some(editor.snapshot.as_ref().and_then(|s| s.published.as_ref()), |page, revision| {
                 page.child(super::super::modals::settings_card(tr("rules.published_title"),
                     tr("rules.published_description"), cx)
                     .child(Self::rules_document_view(&revision.document, cx)))
             })
-            .when(!editor.history.is_empty(), |page| page.child(
+            .when(editor.history_loading || editor.history_error.is_some() || !editor.history.is_empty(), |page| page.child(
                 super::super::modals::settings_card(tr("rules.history"), tr("rules.history_description"), cx)
+                    .when(editor.history_loading, |card| card.child(
+                        div().text_sm().text_color(colors.muted_foreground).child(tr("common.loading"))
+                    ))
+                    .when_some(editor.history_error.as_ref(), |card, error| card
+                        .child(div().text_sm().text_color(colors.danger).child(error.clone()))
+                        .child(super::super::controls::labelled_action("rules-history-retry", tr("common.retry"))
+                            .on_click(cx.listener(|view, _, window, cx| view.load_rules_editor_history(window, cx)))))
                     .children(editor.history.iter().enumerate().map(|(index, entry)| {
                         let number = entry.revision;
                         super::super::controls::navigation_row(("rules-revision", index),
                             format!("#{} · {}", number, entry.published_by))
-                            .disabled(editor.busy)
+                            .disabled(busy)
                             .on_click(cx.listener(move |view, _, window, cx|
                                 view.open_rules_history_revision(number, window, cx)))
                     }))

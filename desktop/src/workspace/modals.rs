@@ -62,7 +62,7 @@ pub(super) struct OpenModal {
     pub(super) return_to_settings: Option<SettingsTab>,
     pub(super) sequence: usize,
     motion: Motion,
-    settings_nav_open: bool,
+    pub(super) settings_nav_open: bool,
 }
 
 impl OpenModal {
@@ -513,7 +513,10 @@ impl Workspace {
             return;
         }
         if self.dismiss_color_picker(cx) { return; }
-        if !settings_wide(modal_inner_width(window, SETTINGS_WIDTH), f32::from(window.rem_size())) {
+        let settings_width = if matches!(self.modal.as_ref().map(|modal| &modal.content), Some(ModalContent::ServerSettings(_))) {
+            super::server_settings::SERVER_SETTINGS_WIDTH
+        } else { SETTINGS_WIDTH };
+        if !settings_wide(modal_inner_width(window, settings_width), f32::from(window.rem_size())) {
             if let Some(modal) = self.modal.as_mut().filter(|modal| modal.settings_nav_open) {
                 modal.settings_nav_open = false;
                 cx.notify();
@@ -741,7 +744,7 @@ impl Workspace {
                     },
                     dialog.window_height(),
                 ),
-                ModalContent::ServerSettings(_) => (tr("common.server_settings"), 1010.0, 700.0),
+                ModalContent::ServerSettings(_) => (tr("common.server_settings"), super::server_settings::SERVER_SETTINGS_WIDTH, 700.0),
                 ModalContent::RulesChannel => (tr("rules.title"), 750.0, 650.0),
                 ModalContent::Settings(_) => (tr("common.settings"), SETTINGS_WIDTH, 780.0),
                 ModalContent::Proxy => (tr("proxy.network"), 560.0, 560.0),
@@ -1138,6 +1141,27 @@ impl Workspace {
         }
     }
 
+    pub(super) fn settings_navigation(
+        &self, list: AnyElement, label: &'static str, width: f32, window: &Window, cx: &Context<Self>,
+    ) -> (AnyElement, Option<AnyElement>) {
+        if settings_wide(width, f32::from(window.rem_size())) {
+            return (list, None);
+        }
+        let open = self.modal.as_ref().is_some_and(|modal| modal.settings_nav_open);
+        let button = super::controls::row_button("settings-section-picker")
+            .w_full().justify_between().selected(open)
+            .child(div().min_w(px(0.)).truncate().child(if open { tr("settings.choose_section") } else { label }))
+            .child(div().flex_shrink_0().child(if open { "▴" } else { "▾" }))
+            .on_click(cx.listener(|view, _, _, cx| {
+                if let Some(modal) = &mut view.modal {
+                    modal.settings_nav_open = !modal.settings_nav_open;
+                    cx.notify();
+                }
+            }))
+            .into_any_element();
+        (button, open.then_some(list))
+    }
+
     fn settings_body(&self, selected: SettingsTab, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let started = std::time::Instant::now();
         let colors = Theme::global(cx).colors;
@@ -1158,34 +1182,9 @@ impl Workspace {
         }));
 
         let width = modal_inner_width(window, SETTINGS_WIDTH);
-        let compact = !settings_wide(width, f32::from(window.rem_size()));
-        let mut tabs = Some(tabs.into_any_element());
-        let mut picker = None;
-        if compact {
-            let open = self.modal.as_ref().is_some_and(|modal| modal.settings_nav_open);
-            if open {
-                picker = tabs.take();
-            }
-            tabs = Some(
-                super::controls::row_button("settings-section-picker")
-                    .w_full().justify_between().selected(open)
-                    .child(div().min_w(px(0.)).truncate().child(if open {
-                        tr("settings.choose_section")
-                    } else {
-                        selected.label()
-                    }))
-                    .child(div().flex_shrink_0().child(if open { "▴" } else { "▾" }))
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        if let Some(modal) = &mut view.modal {
-                            modal.settings_nav_open = !modal.settings_nav_open;
-                            cx.notify();
-                        }
-                    }))
-                    .into_any_element(),
-            );
-        }
+        let (tabs, picker) = self.settings_navigation(tabs.into_any_element(), selected.label(), width, window, cx);
         if let Some(picker) = picker {
-            return entity_settings_with_footer(tabs, picker, None, width, window, cx)
+            return entity_settings_with_footer(Some(tabs), picker, None, width, window, cx)
                 .into_any_element();
         }
 
@@ -1287,7 +1286,7 @@ impl Workspace {
 
         let footer = (selected == SettingsTab::Network).then(|| self.proxy_action_dock(cx).into_any_element());
         let result = entity_settings_with_footer(
-            tabs,
+            Some(tabs),
             motion::reveal(
                 content.when(save_error, |body| {
                     body.child(
@@ -1328,8 +1327,13 @@ impl Workspace {
         let colors = Theme::global(cx).colors;
         let user_id = user_id.to_owned();
         let editing = self.profile_editor.is_some();
+        let friend_button = (!own).then(|| self.profile_friend_button(&user_id, card, cx)).flatten();
         let width = modal_inner_width(window, 700.);
-        let show_activity = width >= super::profiles::PROFILE_WIDTH + 180. + f32::from(window.rem_size());
+        let wide = width >= super::profiles::PROFILE_WIDTH + 220. + f32::from(window.rem_size());
+        let activity = (!editing).then(|| card.read(cx).profile_activity_body(false, cx)).flatten();
+        let (activity_side, activity_inline) = if wide { (activity, None) } else { (None, activity) };
+        let profile_width = if activity_side.is_some() { super::profiles::PROFILE_WIDTH } else { width };
+        let avatar_action_top = px(profile_width / super::profiles::PROFILE_BANNER_ASPECT_RATIO + 12.);
         div().w(px(width))
             .flex()
             .flex_wrap()
@@ -1337,7 +1341,7 @@ impl Workspace {
             .gap_4()
             .child(
                 div()
-                    .w(px(super::profiles::PROFILE_WIDTH.min(width)))
+                    .w(px(profile_width))
                     .max_w_full()
                     .min_w(px(0.))
                     .rounded(Theme::global(cx).radius)
@@ -1369,7 +1373,7 @@ impl Workspace {
                                     ),
                                 )
                                 .child(
-                                    div().absolute().left(px(72.)).top(px(132.)).child(
+                                    div().absolute().left(px(72.)).top(avatar_action_top).child(
                                         super::controls::icon_action(
                                             "choose-avatar",
                                             tr("settings.change_avatar"),
@@ -1415,11 +1419,9 @@ impl Workspace {
                                     .gap_2()
                                     .when(own && !editing, |row| {
                                         row.child(
-                                            super::controls::icon_action(
-                                                "open-profile-editor",
-                                                tr("common.edit_profile"),
-                                                crate::server_icons::EDIT,
-                                            )
+                                            super::controls::labelled_action(
+                                                "open-profile-editor", tr("common.edit_profile"),
+                                            ).primary()
                                             .on_click(
                                                 cx.listener(|view, _, window, cx| {
                                                     view.open_profile_editor(window, cx)
@@ -1429,11 +1431,9 @@ impl Workspace {
                                     })
                                     .when(!own, |row| {
                                         row.child(
-                                            super::controls::icon_action(
-                                                "profile-message",
-                                                tr("common.message"),
-                                                crate::server_icons::CHAT,
-                                            )
+                                            super::controls::labelled_action(
+                                                "profile-message", tr("common.message"),
+                                            ).primary()
                                             .disabled(self.social_busy())
                                             .on_click(
                                                 cx.listener(move |view, _, window, cx| {
@@ -1446,6 +1446,7 @@ impl Workspace {
                                             ),
                                         )
                                     })
+                                    .children(friend_button)
                                     .child(
                                         super::controls::icon_action(
                                             "profile-more",
@@ -1471,15 +1472,16 @@ impl Workspace {
                                 self.profile_editor_body(cx)
                             } else {
                                 self.profile_details(card, scope, cx)
-                            }),
+                            })
+                            .children(activity_inline),
                     ),
             )
-            // Reserved for activity and RPC. No personal description belongs here.
-            .when(show_activity, |row| row.child(
-                div().id("profile-activity").flex_1().min_w(px(180.)).min_h(px(260.)),
-            ))
+            .children(activity_side.map(|panel| {
+                div().id("profile-activity").flex_1().min_w(px(220.)).child(panel)
+            }))
             .children(self.social_error().map(|error| {
                 div()
+                    .w_full()
                     .text_sm()
                     .text_color(colors.danger)
                     .child(error.to_owned())
@@ -1574,11 +1576,10 @@ impl Workspace {
             loop {
                 let request = runtime.spawn({
                     let (api, session, user_id) = (api.clone(), session.clone(), user_id.clone());
-                    async move { api.rich_presence(&session, &user_id).await }
+                    async move { api.profile_activity(&session, &user_id).await }
                 });
                 let result = request.await.ok().and_then(Result::ok);
                 supported |= result.is_some();
-                let activity = result.flatten();
                 let visible = view.update(cx, |view, cx| {
                     if view.account_revision != account { return false; }
                     let Some(card) = card.upgrade() else { return false; };
@@ -1588,13 +1589,23 @@ impl Workspace {
                             matches!(&modal.content, ModalContent::Profile { card, .. } if card.entity_id() == id)
                         });
                     let polling = visible && supported;
-                    card.update(cx, |card, cx| {
+                    let changed = card.update(cx, |card, cx| {
                         card.activity_polling = polling;
-                        if card.activity != activity {
+                        if let Some(activity) = result.filter(|activity| card.activity != *activity) {
                             card.activity = activity;
                             cx.notify();
+                            true
+                        } else if card.activity.activity.as_ref().is_some_and(|activity| {
+                            activity.expires_at <= chrono::Utc::now().timestamp_millis()
+                        }) {
+                            card.activity.activity = None;
+                            cx.notify();
+                            true
+                        } else {
+                            false
                         }
                     });
+                    if visible && changed { cx.notify(); }
                     polling
                 }).unwrap_or(false);
                 if !visible { break; }
@@ -1707,7 +1718,7 @@ pub(super) struct ProfileCard {
     pub(super) name_override: Option<String>,
     pub(super) generation: usize,
     profile_fetched_at: Option<std::time::Instant>,
-    activity: Option<postline_core::RichPresence>,
+    activity: postline_core::ProfileActivity,
     activity_polling: bool,
     pub(super) compact_user: Option<String>,
     avatar: Option<Arc<RenderImage>>,
@@ -1716,6 +1727,67 @@ pub(super) struct ProfileCard {
 }
 
 impl ProfileCard {
+    pub(super) fn profile_activity_body(&self, compact: bool, cx: &App) -> Option<gpui::Div> {
+        let colors = Theme::global(cx).colors;
+        let now = chrono::Utc::now().timestamp_millis();
+        let activity = self.activity.activity.as_ref().filter(|activity| activity.expires_at > now);
+        let recent: Vec<_> = self.activity.recent_games.iter()
+            .filter(|game| activity.is_none_or(|active| active.application != game.name))
+            .take(if compact { 1 } else { 3 })
+            .collect();
+        let mutual = self.activity.mutual_friends > 0 || self.activity.mutual_servers > 0;
+        if activity.is_none() && recent.is_empty() && !mutual { return None; }
+        Some(div().w_full().min_w(px(0.)).flex().flex_col().gap_3()
+            .when_some(activity, |panel, activity| {
+                panel.child(settings_card(tr(match activity.kind.as_deref() {
+                    Some("game") => "activity.playing",
+                    Some("application") => "activity.using_app",
+                    _ => "activity.current",
+                }), None, cx)
+                    .child(div().min_w(px(0.)).flex().items_center().gap_2()
+                        .child(action_icon(crate::server_icons::MONITOR).size(px(20.)))
+                        .child(div().min_w(px(0.)).flex_1().text_sm().font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(activity.application.clone())))
+                    .when(!activity.details.is_empty(), |card| {
+                        card.child(div().text_sm().child(activity.details.clone()))
+                    })
+                    .children(activity.state.as_ref().filter(|state| !state.is_empty()).map(|state| {
+                        div().text_xs().text_color(colors.muted_foreground).child(state.clone())
+                    }))
+                    .when(!activity.buttons.is_empty(), |card| {
+                        card.child(div().flex().flex_wrap().gap_1().children(
+                            activity.buttons.iter().filter(|button| {
+                                !button.label.trim().is_empty() && button.url.starts_with("https://")
+                                    && postline_core::valid_url(&button.url)
+                            }).take(2).enumerate().map(|(index, button)| {
+                                let url = button.url.clone();
+                                super::controls::labelled_action(("profile-activity-link", index), button.label.clone())
+                                    .tooltip(url.clone()).on_click(move |_, _, cx| cx.open_url(&url))
+                            }),
+                        ))
+                    }))
+            })
+            .when(!recent.is_empty(), |panel| {
+                panel.child(settings_card(tr("activity.recent_games"), None, cx)
+                    .children(recent.into_iter().map(|game| {
+                        let time = chrono::DateTime::from_timestamp_millis(game.played_at)
+                            .map(|time| crate::locale::date(&time.with_timezone(&chrono::Local), crate::locale::DateStyle::ShortDateTime));
+                        div().w_full().min_w(px(0.)).flex().flex_col().gap_1()
+                            .child(div().text_sm().child(game.name.clone()))
+                            .children(time.map(|time| div().text_xs().text_color(colors.muted_foreground).child(time)))
+                    })))
+            })
+            .when(mutual, |panel| {
+                panel.child(div().flex().flex_wrap().gap_2().text_xs().text_color(colors.muted_foreground)
+                    .when(self.activity.mutual_friends > 0, |row| {
+                        row.child(crate::locale::plural("profiles.mutual_friends", self.activity.mutual_friends))
+                    })
+                    .when(self.activity.mutual_servers > 0, |row| {
+                        row.child(crate::locale::plural("profiles.mutual_servers", self.activity.mutual_servers))
+                    }))
+            }))
+    }
+
     pub(super) fn prepare(
         &mut self,
         name: String,
@@ -1753,7 +1825,7 @@ impl ProfileCard {
             name_override: None,
             generation: 0,
             profile_fetched_at: None,
-            activity: None,
+            activity: Default::default(),
             activity_polling: false,
             compact_user: None,
             preview_style: None,
@@ -1847,10 +1919,14 @@ impl Render for ProfileCard {
             .child(
                 div()
                     .relative()
-                    .h(px(168.))
+                    .pb(px(48.))
                     .child(
                         div()
-                            .h(px(super::profiles::PROFILE_BANNER_HEIGHT))
+                            .w_full()
+                            .map(|mut banner| {
+                                banner.style().aspect_ratio = Some(super::profiles::PROFILE_BANNER_ASPECT_RATIO);
+                                banner
+                            })
                             .rounded(banner_radius)
                             .overflow_hidden()
                             .bg(accent)
@@ -2007,17 +2083,6 @@ impl Render for ProfileCard {
                             }))
                     })),
             )
-            .when_some(self.activity.as_ref().filter(|activity| {
-                activity.expires_at > chrono::Utc::now().timestamp_millis()
-            }), |body, activity| {
-                body.child(div().mx(identity_padding).p_2().rounded(radius)
-                    .bg(colors.list_hover).flex().flex_col().gap_1()
-                    .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(activity.application.clone()))
-                    .children((!activity.details.is_empty()).then(|| div().text_sm().child(activity.details.clone())))
-                    .children(activity.kind.as_deref().map(|kind| div().text_sm().child(tr(if kind == "game" { "activity.game" } else { "activity.application" }))))
-                    .children(activity.state.as_ref().map(|state|
-                        div().text_xs().text_color(colors.muted_foreground).child(state.clone()))))
-            })
             .children(match &self.result {
                 None => None,
                 Some(Err(_)) => Some(
