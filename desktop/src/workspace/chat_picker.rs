@@ -1,4 +1,6 @@
 use std::{
+    collections::HashMap,
+    ops::Range,
     rc::Rc,
     sync::{Arc, OnceLock},
 };
@@ -13,6 +15,8 @@ use gpui_component::{
     scroll::ScrollableElement,
     Disableable, Selectable,
 };
+
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::{media_player::Surface, Workspace};
 use crate::{
@@ -86,13 +90,16 @@ impl Emoji {
         PACK.get(start..start + len)
     }
 
-    fn visual(&self, size: Pixels) -> gpui::AnyElement {
-        let image = self.image.get_or_init(|| {
+    fn image(&self) -> Option<Arc<RenderImage>> {
+        self.image.get_or_init(|| {
             self.image_bytes()
                 .and_then(crate::server_icons::decode_attachment_ref)
-        });
-        if let Some(image) = image {
-            img(image.clone())
+        }).clone()
+    }
+
+    fn visual(&self, size: Pixels) -> gpui::AnyElement {
+        if let Some(image) = self.image() {
+            img(image)
                 .size(size)
                 .object_fit(gpui::ObjectFit::Contain)
                 .into_any_element()
@@ -112,6 +119,33 @@ impl Emoji {
             self.english
         }
     }
+}
+
+pub(super) fn emoji_text(content: &str) -> gpui::StyledText {
+    gpui::StyledText::new(content.to_owned()).with_inline_images(inline_emoji_images(content))
+}
+
+fn inline_emoji_images(content: &str) -> Vec<(Range<usize>, Arc<RenderImage>)> {
+    static LOOKUP: OnceLock<HashMap<&'static str, &'static Emoji>> = OnceLock::new();
+    if content.is_ascii() {
+        return Vec::new();
+    }
+    let catalog = LOOKUP.get_or_init(|| {
+        let mut lookup: HashMap<_, _> = emoji_catalog().iter().map(|emoji| (emoji.glyph, emoji)).collect();
+        for emoji in emoji_catalog() {
+            if let Some(glyph) = emoji.glyph.strip_suffix('\u{fe0f}') {
+                lookup.entry(glyph).or_insert(emoji);
+            }
+        }
+        lookup
+    });
+    content.grapheme_indices(true)
+        .filter_map(|(index, grapheme)| {
+            let emoji = catalog.get(grapheme).or_else(|| {
+                grapheme.strip_suffix('\u{fe0f}').and_then(|plain| catalog.get(plain))
+            })?;
+            Some((index..index + grapheme.len(), emoji.image()?))
+        }).collect()
 }
 
 fn normalize_query(query: &str) -> String {
@@ -676,6 +710,18 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inline_emoji_uses_picker_artwork_and_preserves_utf8_ranges() {
+        let text = "Текст 😃\n👋🏽 и 🚀";
+        let images = inline_emoji_images(text);
+        let glyphs: Vec<_> = images.iter().map(|(range, _)| &text[range.clone()]).collect();
+        assert_eq!(glyphs, ["😃", "👋🏽", "🚀"]);
+        for (glyph, (_, image)) in glyphs.into_iter().zip(images) {
+            let item = emoji_catalog().iter().find(|item| item.glyph == glyph).unwrap();
+            assert!(Arc::ptr_eq(&image, &item.image().unwrap()));
+        }
+    }
+
     use super::*;
 
     #[test]

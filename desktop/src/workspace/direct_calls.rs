@@ -26,6 +26,12 @@ pub(super) struct State {
 }
 
 impl Workspace {
+    pub(super) fn direct_call_shows_video(&self, channel: &str) -> bool {
+        self.direct_calls.call.as_ref().is_some_and(|call| {
+            call.channel_id == channel && self.direct_calls.connected_call.as_deref() == Some(call.id.as_str())
+        })
+    }
+
     pub(super) fn can_start_direct_call(&self) -> bool {
         self.server.is_none() && self.conversation_profile_target().is_some()
     }

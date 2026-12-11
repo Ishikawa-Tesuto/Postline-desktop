@@ -58,7 +58,7 @@ enum TrayCommand {
 /// The tray's GPUI task stays alive after the visible Window is destroyed.
 /// Event callbacks are thread-safe and *only* enqueue commands. GPUI operations
 /// run on its foreground executor, never on D-Bus/Win32 threads.
-pub(crate) fn run(cx: &mut App, session: TraySession, open_window: impl Fn(&mut App) + 'static, before_quit: impl Fn(&mut App) + 'static) {
+pub(crate) fn run(cx: &mut App, session: TraySession, open_window: impl Fn(&mut App) + 'static) {
     let (tx, mut rx) = mpsc::unbounded_channel::<TrayCommand>();
     let menu_tx = tx.clone();
     let open_id = session.open_id.clone();
@@ -94,10 +94,7 @@ pub(crate) fn run(cx: &mut App, session: TraySession, open_window: impl Fn(&mut 
         while let Some(command) = rx.recv().await {
             match command {
                 TrayCommand::Quit => {
-                    let _ = cx.update(|cx| {
-                        before_quit(cx);
-                        cx.quit();
-                    });
+                    let _ = cx.update(|cx| cx.quit());
                     return;
                 }
                 TrayCommand::Open if last_open.elapsed() >= Duration::from_millis(300) => {

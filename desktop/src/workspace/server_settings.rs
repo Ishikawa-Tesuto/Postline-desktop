@@ -219,6 +219,7 @@ impl Workspace {
                             == Some(&source)
                     {
                         view.server_banner = Some(image);
+                        view.schedule_startup_checkpoint(cx);
                         cx.notify();
                     }
                 });

@@ -5,6 +5,7 @@ mod desktop_notifications;
 mod instance;
 mod locale;
 mod navigation;
+mod obs_rpc;
 mod server_icons;
 mod tray;
 mod title_bar;
@@ -250,6 +251,13 @@ fn main() -> Result<()> {
             // The shell is kept alive by the event-driven tray task; it doesn't
             // retain the Workspace entity or a window-specific task.
             let shell = AppShell::new(background, runtime_handle);
+            let shutdown_shell = shell.clone();
+            cx.on_app_quit(move |cx| {
+                if let Some(workspace) = shutdown_shell.workspace.borrow().clone() {
+                    workspace.update(cx, |workspace, _| workspace.persist_navigation());
+                }
+                std::future::ready(())
+            }).detach();
             let close_shell = shell.clone();
             cx.on_action(move |_: &title_bar::CloseToTray, cx| {
                 let shell = close_shell.clone();
@@ -319,18 +327,9 @@ fn main() -> Result<()> {
 
             if let Some(tray) = tray {
                 let open_shell = shell.clone();
-                let quit_shell = shell.clone();
                 tray::run(cx, tray, move |cx| {
                     if let Err(error) = open_shell.open(cx) {
                         eprintln!("Postline could not restore its window: {error:#}");
-                    }
-                }, move |cx| {
-                    // Quit from the tray does not necessarily invoke the
-                    // native window-close callback. Save its last navigation.
-                    if let Some(workspace) = quit_shell.workspace.borrow().clone() {
-                        let _ = workspace.update(cx, |workspace, _| {
-                            workspace.persist_navigation();
-                        });
                     }
                 });
             }

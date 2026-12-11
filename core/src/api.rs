@@ -147,7 +147,7 @@ pub struct AccountInfo {
     pub last_username_change_at: Option<i64>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct User {
     pub id: String,
@@ -204,6 +204,7 @@ struct ProfileReply {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RichPresence {
+    pub kind: Option<String>,
     pub application: String,
     pub details: String,
     pub state: Option<String>,
@@ -452,7 +453,7 @@ pub struct ServerPatch {
     pub banner_url: Option<Option<String>>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Channel {
     pub id: String,
@@ -551,7 +552,7 @@ pub struct VoiceChannelRoster {
     pub participants: Vec<VoiceParticipant>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Category {
     pub id: String,
     pub name: String,
@@ -963,7 +964,7 @@ pub fn is_unauthorized(error: &anyhow::Error) -> bool {
         .is_some_and(|error| error.status == reqwest::StatusCode::UNAUTHORIZED)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Member {
     pub user_id: String,
@@ -1203,6 +1204,41 @@ impl Api {
         struct Reply { activity: Option<RichPresence> }
         let reply: Reply = response(self.get(session, &["integrations", "v1", "users", user_id, "activity"]).await?).await?;
         Ok(reply.activity)
+    }
+
+    pub async fn publish_desktop_activity(&self, session: &Session, activity: Option<(&str, bool)>) -> Result<()> {
+        let url = append(&self.base, &["integrations", "v1", "me", "activity"]);
+        let request = match activity {
+            Some((name, game)) => self.client.put(url).json(&json!({
+                "name": name, "kind": if game { "game" } else { "application" },
+            })),
+            None => self.client.delete(url),
+        };
+        request.bearer_auth(self.access_token(session).await?).send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn reactive_image(&self, session: &Session, user: &str, slot: &str) -> Result<Option<Vec<u8>>> {
+        let mut reply = self.get(session, &["users", user, "reactive-images", slot]).await?.send().await?;
+        if reply.status() == reqwest::StatusCode::NOT_FOUND { return Ok(None); }
+        reply.error_for_status_ref()?;
+        const LIMIT: usize = 2 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = reply.chunk().await? {
+            ensure!(bytes.len() + chunk.len() <= LIMIT, "Reactive image exceeds the download limit");
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(Some(bytes))
+    }
+
+    pub async fn publish_reactive_image(&self, session: &Session, slot: &str, image: Option<Vec<u8>>) -> Result<()> {
+        let url = append(&self.base, &["me", "reactive-images", slot]);
+        let request = match image {
+            Some(bytes) => self.client.put(url).header(reqwest::header::CONTENT_TYPE, "application/octet-stream").body(bytes),
+            None => self.client.delete(url),
+        };
+        request.bearer_auth(self.access_token(session).await?).send().await?.error_for_status()?;
+        Ok(())
     }
 
     pub async fn update_profile(

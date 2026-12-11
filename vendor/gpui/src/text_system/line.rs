@@ -1,11 +1,11 @@
 use crate::{
-    App, Bounds, Half, Hsla, LineLayout, Pixels, Point, Result, SharedString, StrikethroughStyle,
+    App, Bounds, Corners, Half, Hsla, LineLayout, Pixels, Point, RenderImage, Result, SharedString, StrikethroughStyle,
     TextAlign, UnderlineStyle, Window, WrapBoundary, WrappedLineLayout, black, fill, point, px,
     size,
 };
 use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 /// Set the text decoration for a run of text.
 #[derive(Debug, Clone)]
@@ -75,6 +75,7 @@ impl ShapedLine {
             None,
             &self.decoration_runs,
             &[],
+            &[],
             window,
             cx,
         )?;
@@ -134,6 +135,19 @@ impl WrappedLine {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<()> {
+        self.paint_with_images(origin, line_height, align, bounds, &[], window, cx)
+    }
+
+    pub(crate) fn paint_with_images(
+        &self,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        align: TextAlign,
+        bounds: Option<Bounds<Pixels>>,
+        images: &[(Range<usize>, Arc<RenderImage>)],
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<()> {
         let align_width = match bounds {
             Some(bounds) => Some(bounds.size.width),
             None => self.layout.wrap_width,
@@ -147,6 +161,7 @@ impl WrappedLine {
             align_width,
             &self.decoration_runs,
             &self.wrap_boundaries,
+            images,
             window,
             cx,
         )?;
@@ -193,6 +208,7 @@ fn paint_line(
     align_width: Option<Pixels>,
     decoration_runs: &[DecorationRun],
     wrap_boundaries: &[WrapBoundary],
+    images: &[(Range<usize>, Arc<RenderImage>)],
     window: &mut Window,
     cx: &mut App,
 ) -> Result<()> {
@@ -227,6 +243,7 @@ fn paint_line(
         let mut prev_glyph_position = Point::default();
         let mut max_glyph_size = size(px(0.), px(0.));
         let mut first_glyph_x = origin.x;
+        let mut painted_image = None;
         for (run_ix, run) in layout.runs.iter().enumerate() {
             max_glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
 
@@ -360,6 +377,20 @@ fn paint_line(
                         glyph_origin.x - strikethrough_origin.x,
                         &strikethrough_style,
                     );
+                }
+
+                let index = images.partition_point(|(range, _)| range.end <= glyph.index);
+                if let Some((range, image)) = images.get(index).filter(|(range, _)| range.contains(&glyph.index)) {
+                    if painted_image != Some(index) {
+                        let advance = (layout.x_for_index(range.end) - glyph.position.x).abs();
+                        let side = advance.min(layout.font_size).min(line_height);
+                        if side > px(0.) {
+                            let image_origin = glyph_origin + point((advance - side) / 2., (line_height - side) / 2.);
+                            window.paint_image(Bounds::new(image_origin, size(side, side)), Corners::default(), image.clone(), 0, false)?;
+                        }
+                        painted_image = Some(index);
+                    }
+                    continue;
                 }
 
                 let max_glyph_bounds = Bounds {

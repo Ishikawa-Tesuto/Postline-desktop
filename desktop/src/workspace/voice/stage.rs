@@ -90,6 +90,7 @@ impl Workspace {
             .p(px(STAGE_PADDING))
             .flex()
             .flex_col()
+            .children(connected.then(|| self.voice_video_panel()).flatten())
             .child(div().flex_1().min_h(px(0.)))
             .child(
                 div()

@@ -113,29 +113,9 @@ impl Workspace {
                 match result {
                     Ok(mut members) => {
                         members.sort_by_cached_key(|member| member.label().to_lowercase());
-                        view.authors = members
-                            .iter()
-                            .map(|member| (member.user_id.clone(), member.label().to_owned()))
-                            .collect();
-                        view.author_colors = members
-                            .iter()
-                            .filter_map(|member| {
-                                let color =
-                                    member.role_color.as_deref().and_then(parse_role_color)?;
-                                Some((member.user_id.clone(), color))
-                            })
-                            .collect();
-                        view.author_avatars = members
-                            .iter()
-                            .map(|member| (member.user_id.clone(), member.avatar_url.clone()))
-                            .collect();
-                        view.prefetch_avatars(
-                            members
-                                .iter()
-                                .filter_map(|member| member.avatar_url.clone()),
-                            cx,
-                        );
-                        view.server_members = Some(Ok(members));
+                        view.prefetch_avatars(members.iter().filter_map(|member| member.avatar_url.clone()), cx);
+                        view.install_member_snapshot(members);
+                        view.schedule_startup_checkpoint(cx);
                     }
                     Err(error) if !matches!(view.server_members, Some(Ok(_))) => {
                         view.server_members = Some(Err(error));
@@ -146,6 +126,16 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    pub(super) fn install_member_snapshot(&mut self, members: Vec<postline_core::Member>) {
+        self.authors = members.iter().map(|member| (member.user_id.clone(), member.label().to_owned())).collect();
+        self.author_colors = members.iter().filter_map(|member| {
+            let color = member.role_color.as_deref().and_then(parse_role_color)?;
+            Some((member.user_id.clone(), color))
+        }).collect();
+        self.author_avatars = members.iter().map(|member| (member.user_id.clone(), member.avatar_url.clone())).collect();
+        self.server_members = Some(Ok(members));
     }
 
     pub(super) fn member_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {

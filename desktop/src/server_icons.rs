@@ -201,6 +201,7 @@ pub(crate) const ID: &str = "rail/id.svg";
 pub(crate) const EYE: &str = "rail/eye.svg";
 pub(crate) const CROWN: &str = "rail/crown.svg";
 
+pub(crate) const CAMERA: &str = "rail/camera.svg";
 pub(crate) const MONITOR: &str = "rail/monitor.svg";
 
 pub(crate) const MOBILE: &str = "rail/mobile.svg";
@@ -257,6 +258,7 @@ impl AssetSource for RailAssets {
             ID => include_bytes!("rail/id.svg").as_slice(),
             EYE => include_bytes!("rail/eye.svg").as_slice(),
             CROWN => include_bytes!("rail/crown.svg").as_slice(),
+            CAMERA => include_bytes!("rail/camera.svg").as_slice(),
             MONITOR => include_bytes!("rail/monitor.svg").as_slice(),
             MOBILE => include_bytes!("rail/mobile.svg").as_slice(),
             _ => return Ok(None),

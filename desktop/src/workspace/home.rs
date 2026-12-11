@@ -22,7 +22,6 @@ use serde_json::json;
 
 use super::{
     motion,
-    panels::PanelLayout,
     render::{icon_button, navigation, notice},
     smooth_scroll::VerticalRegion,
     Workspace,
@@ -54,13 +53,6 @@ enum Tab {
     All,
     Requests,
     Add,
-}
-
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-pub(super) enum HomeView {
-    #[default]
-    Chats,
-    Friends,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -105,7 +97,6 @@ pub(super) struct HomeSnapshot {
 }
 
 pub(super) struct Home {
-    pub(super) view: HomeView,
     tab: Tab,
     friend_username: Entity<InputState>,
     friend_search: Entity<InputState>,
@@ -307,7 +298,6 @@ impl Home {
 
     pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         Self {
-            view: HomeView::Friends,
             tab: Tab::All,
             friend_username: cx
                 .new(|cx| InputState::new(window, cx).placeholder(tr("home.username_placeholder"))),
@@ -459,21 +449,12 @@ impl Workspace {
     }
 
     pub(super) fn show_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_home_view(HomeView::Friends, window, cx);
-    }
-
-    pub(super) fn show_home_view(&mut self, page: HomeView, window: &mut Window, cx: &mut Context<Self>) {
-        if self.server.is_none() && self.channel.is_none() && self.pending_dm_restore.is_none()
-            && self.home.view == page
-        {
+        if self.server.is_none() && self.channel.is_none() && self.pending_dm_restore.is_none() {
             return;
         }
-        self.record_title_navigation(super::title_navigation::Destination::Home {
-            friends: page == HomeView::Friends,
-        });
+        self.record_title_navigation(super::title_navigation::Destination::Home);
         self.pending_dm_restore = None;
         self.clear_server(window, cx);
-        self.home.view = page;
         self.home.folder_menu_open = false;
         self.refresh_home_if_stale(window, cx);
         cx.notify();
@@ -1000,7 +981,7 @@ impl Workspace {
             .find(|dm| dm.is_group && dm.id == channel.id)
     }
 
-    fn sync_conversation_people(&mut self, dm: &DirectMessage) {
+    pub(super) fn sync_conversation_people(&mut self, dm: &DirectMessage) {
         let mut names = std::collections::HashMap::new();
         let mut avatars = std::collections::HashMap::new();
         for user in &dm.recipients {
@@ -1066,7 +1047,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.record_title_navigation(super::title_navigation::Destination::Dm(dm.id.clone()));
-        if self.live && self.server.is_none() && self.home.view == HomeView::Chats
+        if self.live && self.server.is_none()
             && self.channel.as_ref().is_some_and(|channel| channel.id == dm.id) {
             return;
         }
@@ -1081,7 +1062,6 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.pending_dm_restore = None;
-        self.home.view = HomeView::Chats;
         if self.server.is_some() {
             self.clear_server(window, cx);
         }
@@ -1140,7 +1120,6 @@ impl Workspace {
             .session
             .as_ref()
             .map(|session| session.user.id.as_str());
-        let friends_selected = self.channel.is_none() && self.home.view == HomeView::Friends;
         let folder_popup_surface = self.folder_popup_surface.entity_id();
         let folder_trigger = self.home.folder_trigger.clone();
 
@@ -1158,7 +1137,7 @@ impl Workspace {
                 crate::appearance::themes::Surface::Panel,
                 cx,
             ))
-            // Search, Friends and folder controls share a single toolbar.
+            // Search and folder controls share a single toolbar.
             .child(
                 div()
                     .flex()
@@ -1170,16 +1149,6 @@ impl Workspace {
                             Input::new(&self.home.conversation_search)
                                 .prefix(action_icon(SEARCH).size(px(16.0))),
                         ),
-                    )
-                    .child(
-                        Button::new("sidebar-friends")
-                            .ghost()
-                            .size(px(30.0))
-                            .p_0()
-                            .flex_shrink_0()
-                            .selected(friends_selected)
-                            .child(action_icon(PEOPLE).size(px(17.0)))
-                            .on_click(cx.listener(|view, _, window, cx| view.show_home(window, cx))),
                     )
                     .child(
                         div()
@@ -1255,7 +1224,6 @@ impl Workspace {
                                 .on_click(cx.listener(
                                     |view, _, _, cx| {
                                         view.home.chat_filter = ChatFilter::All;
-                                        view.home.view = HomeView::Chats;
                                         view.home.manage_dm = None;
                                         view.home.folder_menu_open = false;
                                         cx.notify();
@@ -1269,7 +1237,6 @@ impl Workspace {
                                     .flex_shrink_0()
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.home.chat_filter = ChatFilter::Folder(id.clone());
-                                        view.home.view = HomeView::Chats;
                                         view.home.manage_dm = None;
                                         view.home.folder_menu_open = false;
                                         cx.notify();
@@ -1286,7 +1253,6 @@ impl Workspace {
                                 .on_click(cx.listener(
                                     |view, _, _, cx| {
                                         view.home.chat_filter = ChatFilter::Archived;
-                                        view.home.view = HomeView::Chats;
                                         view.home.manage_dm = None;
                                         view.home.folder_menu_open = false;
                                         cx.notify();
@@ -1697,7 +1663,6 @@ impl Workspace {
                                     view.home.chat_filter = ChatFilter::Folder(id.clone());
                                     view.home.folder_menu_open = false;
                                     view.home.folder_edit = None;
-                                    view.home.view = HomeView::Chats;
                                     cx.notify();
                                 },
                             ))
@@ -1855,14 +1820,7 @@ impl Workspace {
         })
     }
 
-    pub(super) fn home_page(
-        &self,
-        _layout: &PanelLayout,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        if self.home.view == HomeView::Chats {
-            return self.chats_empty_page(cx).into_any_element();
-        }
+    pub(super) fn home_page(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let colors = Theme::global(cx).colors;
         let unavailable = self.home.loading || self.home.busy;
         let tab = self.home.tab;
@@ -2079,50 +2037,6 @@ impl Workspace {
                     .child(self.vertical_wheel_mask(VerticalRegion::Friends, cx)),
             )
             .into_any_element()
-    }
-
-    // Telegram-style landing state: the DM list is the primary navigation.
-    // Friends management is opened explicitly and never duplicated on the right.
-    fn chats_empty_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Theme::global(cx).colors;
-        div()
-            .id("chats-empty-page")
-            .flex_1()
-            .min_h(px(0.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_3()
-                    .p_6()
-                    .child(action_icon(CHAT).size(px(34.)))
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(tr("home.choose_a_conversation")),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(colors.muted_foreground)
-                            .child(tr(
-                                "home.choose_a_chat_on_the_left_or_find_a_friend_to_start_talking",
-                            )),
-                    )
-                    .child(
-                        Button::new("home-find-friends")
-                            .ghost()
-                            .label(tr("home.open_friends"))
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.show_home(window, cx)),
-                            ),
-                    ),
-            )
     }
 
     fn friend_row(

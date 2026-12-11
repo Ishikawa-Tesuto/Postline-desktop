@@ -131,6 +131,10 @@ impl StartupLayoutRequest {
         Self { server_id, task: Some(task), channel }
     }
 
+    pub(super) fn take_channel(&mut self) -> Option<crate::background::StartupChannel> {
+        self.channel.take()
+    }
+
     fn take_for(mut self, server_id: &str) -> Option<(tokio::task::JoinHandle<LayoutResult>, Option<crate::background::StartupChannel>)> {
         if self.server_id != server_id { return None; }
         self.task.take().map(|task| (task, self.channel.take()))
@@ -141,6 +145,20 @@ impl Drop for StartupLayoutRequest {
     fn drop(&mut self) {
         if let Some(task) = self.task.take() { task.abort(); }
     }
+}
+
+fn choose_layout_channel<'a>(
+    channels: &'a [postline_core::Channel],
+    preferred: Option<&str>,
+    current: Option<&str>,
+) -> Option<&'a postline_core::Channel> {
+    [preferred, current].into_iter().flatten()
+        .find_map(|id| channels.iter().find(|channel| channel.id == id))
+        .or_else(|| channels.iter().find(|channel| {
+            !channel.is_voice() && !channel.is_rules() && !channels.iter().any(|voice| {
+                voice.is_voice() && voice.linked_text_channel_id.as_deref() == Some(channel.id.as_str())
+            })
+        }))
 }
 
 async fn fetch_layout(api: &Api, session: &Session, id: &str) -> LayoutResult {
@@ -180,6 +198,7 @@ impl Workspace {
             self.layout_refresh_queued = true;
             return;
         }
+        let preferred = preferred.or_else(|| self.pending_server_channel.clone());
         self.layout_refreshing = true;
         self.layout_generation += 1;
         let generation = self.layout_generation;
@@ -212,23 +231,18 @@ impl Workspace {
                         let destination = jump.as_ref().and_then(|target| target.destination(&channels));
                         let main_destination = destination.as_ref().filter(|channel| !channel.is_voice());
                         let current = view.channel.as_ref().map(|channel| channel.id.as_str());
+                        let preferred = preferred.as_deref()
+                            .filter(|_| jump.is_none() && view.channel_revision == channel_revision);
                         let chosen = main_destination
-                            .or_else(|| preferred.as_deref()
-                                .filter(|_| jump.is_none() && view.channel_revision == channel_revision)
-                                .and_then(|id| channels.iter().find(|channel| channel.id == id)))
-                            .or_else(|| {
-                                current
-                                    .and_then(|id| channels.iter().find(|channel| channel.id == id))
-                            })
-                            .or_else(|| channels.iter().find(|ch| !ch.is_voice() && !ch.is_rules()
-                                && !channels.iter().any(|voice| voice.is_voice()
-                                    && voice.linked_text_channel_id.as_deref() == Some(ch.id.as_str()))))
+                            .or_else(|| choose_layout_channel(&channels, preferred, current))
                             .cloned();
                         let same = chosen
                             .as_ref()
                             .is_some_and(|channel| Some(channel.id.as_str()) == current);
                         view.channels = channels;
                         view.categories = categories;
+                        view.schedule_startup_checkpoint(cx);
+                        view.pending_server_channel = None;
                         view.refresh_voice_roster(cx);
                         // Background layout reconciliation is not a new navigation intent.
                         let resolving_jump = view.take_resolving_message_jump();
@@ -1200,5 +1214,20 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.open_layout_editor(LayoutAction::Category(None), window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_keeps_selected_channel_until_it_is_removed() {
+        let channels: Vec<postline_core::Channel> = ["system", "general"].into_iter()
+            .map(|id| serde_json::from_value(serde_json::json!({ "id": id, "name": id, "type": "text" })).unwrap())
+            .collect();
+        assert_eq!(choose_layout_channel(&channels, Some("general"), None).unwrap().id, "general");
+        assert_eq!(choose_layout_channel(&channels, None, Some("general")).unwrap().id, "general");
+        assert_eq!(choose_layout_channel(&channels[..1], None, Some("general")).unwrap().id, "system");
     }
 }

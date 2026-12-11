@@ -32,10 +32,10 @@ The portable ZIP is also available. On Arch Linux, see the
 
 Install the latest stable [Rust toolchain](https://rustup.rs/).
 
-**Linux:** GPUI requires native development libraries, including Fontconfig and libxkbcommon, as well as a working Vulkan driver. On Arch Linux, install the build dependencies with:
+**Linux:** GPUI requires native development libraries, including Fontconfig and libxkbcommon, as well as a working Vulkan driver. WebRTC uses GLib/GIO for Wayland screen capture. On Arch Linux, install the build dependencies with:
 
 ```bash
-sudo pacman -S --needed base-devel pkgconf fontconfig libxkbcommon libxkbcommon-x11 wayland
+sudo pacman -S --needed base-devel pkgconf fontconfig glib2 libxkbcommon libxkbcommon-x11 wayland
 ```
 
 **Windows:** Use the Rust MSVC toolchain and install the C++ Build Tools.
@@ -61,6 +61,48 @@ Set `[workspace.package].version` in `Cargo.toml`, refresh `Cargo.lock` with `ca
 Run `bash tools/package-linux.sh` for a Linux archive or follow the [Windows build guide](tools/WINDOWS_BUILD.md). Pass the expected version to either script to check it while packaging.
 
 In **Settings → About Postline**, select **Check for updates** to look for compatible packages in the public GitHub Releases. Attach the installer and portable ZIP with their checksums to the Windows release. Mark releases with a prerelease version as prereleases on GitHub. Stable clients see stable releases. Prerelease clients see both.
+
+### Rich Presence and video calls
+
+- In **Settings → Rich Presence**, register a running executable, set how it
+  appears on your profile, and enable activity sharing. Detection runs locally
+  on Linux and Windows. The first running program in your registered list is
+  shown. Postline sends its display name and type to the server.
+- In a connected voice channel or direct call, use the camera or monitor button
+  in the call dock. Remote video appears in the voice stage or direct chat.
+  Screen capture uses WebRTC and the system picker on supported Wayland and
+  macOS setups. On Windows and X11 it uses the first capture display.
+- Camera capture requires an FFmpeg executable on the client's PATH with the
+  platform camera input enabled. On Linux it uses `/dev/video0`. On Windows
+  it uses the first DirectShow video device. System audio sharing is separate
+  from microphone audio and is not included.
+- Upgrade Postline Server with migration `0012_desktop_presence.sql` and the
+  updated LiveKit source permissions to use the new activity API and video in
+  direct calls.
+
+### Reactive Images for OBS
+
+1. In Postline, open **Settings → Voice & Video → Reactive Images for OBS → Configure**
+   and enable the local overlay.
+2. On **Images**, create a set and edit its pictures for silence and speech.
+   Select **Apply** on the set to use both pictures in OBS.
+   PNG, JPEG, GIF, and WebP files up to 8 MiB and 4096 × 4096 pixels are accepted.
+   Use **Share with others** to publish the applied set to the Postline server.
+   Other participants' sources use your published pictures or fall back to your avatar.
+3. On **Animations**, set continuous bounce, one bounce per speaking turn, shake,
+   or no animation. Set the idle dimming level globally or for individual participants.
+4. Copy the OBS URL for yourself on **Images**, or create a group or pick an
+   individual on **Groups and links**. A new group with an empty Include list
+   can show everyone in the call. Exclude takes precedence over Include.
+   Groups can set their own animation, dimming, labels, and image spacing.
+5. In [OBS Studio's Browser Source](https://obsproject.com/kb/browser-source),
+   leave **Local file** unchecked and paste the URL. The source is transparent
+   when nobody matches the source and is currently in your voice channel or call.
+   It continues working while Postline is running in the system tray.
+
+The copied URLs use the local JSON-RPC endpoint on port `17845` and contain
+a private key that persists across restarts. Published images require a Postline
+server with the Reactive Images API and migration.
 
 ### Attachment Playback
 

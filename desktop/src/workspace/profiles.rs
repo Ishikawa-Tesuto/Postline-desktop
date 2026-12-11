@@ -173,9 +173,9 @@ impl Workspace {
     }
 
     pub(super) fn global_author_name<'a>(&'a self, user: &str, cx: &'a gpui::App) -> Option<&'a str> {
-        self.session.as_ref()
-            .filter(|session| session.user.id == user)
-            .map(|session| session.user.label())
+        self.display_user()
+            .filter(|profile| profile.id == user)
+            .map(|profile| profile.label())
             .or_else(|| self.profile_cards.get(user)
                 .and_then(|card| card.read(cx).result.as_ref()?.as_ref().ok())
                 .map(|profile| profile.global_name.as_deref().unwrap_or(&profile.username)))

@@ -451,10 +451,12 @@ impl Workspace {
                 view.restore_pending = false;
                 match result {
                     Ok((session, Ok(servers))) => {
+                        view.discard_startup_view(window, cx);
                         view.open_session(session, servers, already_saved, window, cx);
                         view.security.legacy_credential = legacy_credential;
                     }
                     Ok((session, Err(error))) => {
+                        view.discard_startup_view(window, cx);
                         // An outage must not turn an existing in-memory account
                         // into a signed-out login screen just because the UI
                         // window was closed and reopened.
@@ -551,7 +553,7 @@ impl Workspace {
                                     let session = session.clone();
                                     move || super::startup_cache::load(&api, &session)
                                 });
-                                Ok(Some((session, servers, startup_layout, cached.await.ok().flatten().map(std::sync::Arc::new))))
+                                Ok(Some((session, servers, startup_layout, cached.await.ok().flatten())))
                             }
                         })
                         .await
@@ -565,13 +567,13 @@ impl Workspace {
                 ))),
             };
             let result = match prepared {
-                Ok(Some((session, servers, startup_layout, cached))) => {
-                    let _ = view.update_in(cx, |view, _, cx| {
-                        view.startup_preview = cached.clone();
-                        cx.notify();
-                    });
+                Ok(Some((session, servers, startup_layout, Some(cached)))) => {
+                    let initial_servers = cached.servers.clone();
+                    Ok(Some((session, initial_servers, startup_layout, Some(cached), Some(servers))))
+                }
+                Ok(Some((session, servers, startup_layout, None))) => {
                     servers.await.map_err(anyhow::Error::from).and_then(|result| result)
-                        .map(|servers| Some((session, servers, startup_layout, cached)))
+                        .map(|servers| Some((session, servers, startup_layout, None, None)))
                 }
                 Ok(None) => Ok(None),
                 Err(error) => Err(error),
@@ -592,7 +594,7 @@ impl Workspace {
             }
             let mut migrated = false;
             if legacy {
-                if let Ok(Some((session, _, _, _))) = &result {
+                if let Ok(Some((session, _, _, _, _))) = &result {
                     // Commit the new key and directory BEFORE deleting the old key.
                     let scoped_key = accounts::credential_key(&api, &session.user.id);
                     let wrote = match cx.update(|_, cx| {
@@ -619,20 +621,42 @@ impl Workspace {
             let _ = view.update_in(cx, |view, window, cx| {
                 view.login_pending = false;
                 view.restore_pending = false;
+                let verified_preview = result.as_ref().ok().and_then(Option::as_ref)
+                    .is_some_and(|(session, _, _, cached, _)| cached.is_some() && view.startup_preview.as_ref()
+                        .is_some_and(|preview| preview.belongs_to(session)));
+                if !verified_preview {
+                    view.discard_startup_view(window, cx);
+                }
                 view.startup_preview = None;
                 view.saved_accounts = accounts::list(&view.api).unwrap_or_default();
                 match result {
-                    Ok(Some((session, servers, startup_layout, cached))) => {
+                    Ok(Some((session, servers, startup_layout, cached, refresh))) => {
                         view.startup_layout = startup_layout;
-                        if let Some(cached) = cached.and_then(|cached| std::sync::Arc::into_inner(cached)) {
-                            view.startup_history = cached.chat;
-                            if let Some(home) = cached.home {
-                                view.home.restore_snapshot(home);
-                                view.home.dms_from_disk = true;
+                        if let Some(cached) = cached {
+                            if view.channel.is_none() {
+                                view.startup_history = cached.chat;
+                            }
+                            if view.startup_user.is_none() {
+                                if let Some(home) = cached.home {
+                                    view.home.restore_snapshot(home);
+                                    view.home.dms_from_disk = true;
+                                }
                             }
                         }
                         view.open_session(session, servers, true, window, cx);
                         view.security.legacy_credential = legacy && !migrated;
+                        if let Some(refresh) = refresh {
+                            let account = view.account_revision;
+                            let revision = view.server_list_revision;
+                            cx.spawn_in(window, async move |view, cx| {
+                                let Ok(Ok(servers)) = refresh.await else { return };
+                                let _ = view.update_in(cx, |view, window, cx| {
+                                    if view.account_revision == account && view.server_list_revision == revision {
+                                        view.apply_server_list(servers, window, cx);
+                                    }
+                                });
+                            }).detach();
+                        }
                     }
                     Ok(None) if !legacy => {
                         view.notice = Some(tr("security.your_session_has_ended_sign_in_again").into());
@@ -676,10 +700,12 @@ impl Workspace {
             ..Default::default()
         };
         self.account_settings = super::account_settings::AccountSettings::new(window, cx);
-        self.load_account_avatar(session.user.avatar_url.clone(), cx);
         self.saved_accounts = accounts::list(&self.api).unwrap_or_default();
         self.account_add_mode = false;
+        let adopted_startup = self.startup_user.take().is_some();
         self.session = Some(session);
+        self.sync_desktop_activity();
+        self.load_account_avatar(self.session.as_ref().and_then(|session| session.user.avatar_url.clone()), cx);
         // Display the previous Home immediately when switching back to this
         // saved account. Always revalidate below: its Gateway was disconnected.
         if let Some(active) = self.session.as_ref() {
@@ -712,6 +738,20 @@ impl Workspace {
         };
         if let Some(navigation) = navigation {
             self.restore_navigation(navigation, window, cx);
+        }
+        if adopted_startup {
+            gpui::postline_perf::mark("startup.cached_workspace_adopted");
+            if let Some(channel) = self.channel.as_ref().map(|channel| channel.id.clone()) {
+                self.restore_composer_draft(window, cx);
+                let watcher = self.startup_layout.as_mut().and_then(|request| request.take_channel());
+                self.start_channel_watcher(channel, watcher, window, cx);
+            }
+            if self.server.is_some() {
+                self.reload_layout(None, window, cx);
+                if self.server_banner.is_none() { self.load_server_banner(cx); }
+                self.refresh_server_info(cx);
+                self.refresh_server_members(cx);
+            }
         }
         // If the server was removed, the saved selection changed, or navigation
         // couldn't be read, the speculative task is not used and is aborted.
@@ -756,6 +796,7 @@ impl Workspace {
         if let Some(identifier) = self.pending_external_invite.take() {
             self.open_external_invite(identifier, window, cx);
         }
+        self.schedule_startup_checkpoint(cx);
         gpui::postline_perf::first_session();
         if !saved {
             self.notice = Some(
@@ -975,6 +1016,7 @@ impl Workspace {
         self.persist_navigation();
         self.flush_drafts();
         self.account_revision += 1;
+        self.startup_checkpoint_pending = false;
         self.invite_cards = Default::default();
         self.marking_servers.clear();
         self.cancel_media_previews();
@@ -994,6 +1036,7 @@ impl Workspace {
         self.reset_floating_voice_chat(cx);
         self.reset_direct_calls(cx);
         self.voice.leave(None);
+        self.sync_obs_voice();
         self.dock_reveal = Default::default();
         self.members_reveal = Default::default();
         self.clear_video_previews(cx);
@@ -1048,6 +1091,7 @@ impl Workspace {
         self.presence_mode = "online".into();
         self.own_effective_presence = None;
         self.session = None;
+        self.sync_desktop_activity();
         self.restore_pending = false;
         self.embed_drafts.clear();
         self.embed_editor = None;

@@ -21,6 +21,7 @@ mod microphone_test;
 use cues::Cue;
 mod settings;
 mod stage;
+mod video;
 use settings::{
     AudioDevices, AudioPreferences, AudioRoutes, DeviceChange, MicProcessing, RouteUpdate,
     VoiceSettings, VoiceEncoding, playback_gain, input_level_percent,
@@ -57,6 +58,7 @@ pub(super) fn speaking_avatar(
 #[derive(Debug)]
 enum Command {
     Leave,
+    ToggleVideo(video::Kind),
     Microphone(bool),
     Deafened(bool),
     MuteParticipant { id: String, muted: bool },
@@ -84,6 +86,9 @@ enum Event {
     Failed(String),
     Unavailable,
     Disconnected,
+    VideoStatus(video::Kind, bool, Option<String>),
+    VideoSubscribed(String, String, tokio::sync::watch::Receiver<Option<Arc<gpui::RenderImage>>>),
+    VideoUnsubscribed(String),
 }
 
 pub(super) struct Voice {
@@ -92,6 +97,11 @@ pub(super) struct Voice {
     pub channel_name: Option<String>,
     pub channel: Option<Channel>,
     pub people: Vec<Person>,
+    video_active: BTreeSet<video::Kind>,
+    video_pending: BTreeSet<video::Kind>,
+    video_feeds: BTreeMap<String, gpui::Entity<video::Feed>>,
+    video_readers: BTreeMap<String, gpui::Task<()>>,
+    video_error: Option<String>,
     stage_scroll: gpui::ScrollHandle,
     banners: BTreeMap<String, Option<Arc<gpui::RenderImage>>>,
     muted_participants: BTreeSet<String>,
@@ -121,6 +131,11 @@ impl Default for Voice {
             channel_name: None,
             channel: None,
             people: Vec::new(),
+            video_active: BTreeSet::new(),
+            video_pending: BTreeSet::new(),
+            video_feeds: BTreeMap::new(),
+            video_readers: BTreeMap::new(),
+            video_error: None,
             stage_scroll: gpui::ScrollHandle::default(),
             banners: BTreeMap::new(),
             muted_participants: BTreeSet::new(),
@@ -143,6 +158,14 @@ impl Default for Voice {
 }
 
 impl Voice {
+    pub(super) fn obs_voice_state(&self, own_id: Option<&str>) -> crate::obs_rpc::VoiceState {
+        let connected = self.phase == Phase::Connected && !self.settings.reconnecting;
+        let muted = !connected || self.microphone_muted;
+        let speaking = !muted && self.people.iter()
+            .any(|person| Some(person.id.as_str()) == own_id && person.speaking);
+        crate::obs_rpc::VoiceState { connected, speaking, muted, deafened: connected && self.deafened }
+    }
+
     pub(super) fn new() -> Self {
         Self { settings: VoiceSettings::load(), ..Self::default() }
     }
@@ -224,6 +247,11 @@ impl Voice {
         self.channel_name = None;
         self.channel = None;
         self.people.clear();
+        self.video_active.clear();
+        self.video_pending.clear();
+        self.video_readers.clear();
+        self.video_feeds.clear();
+        self.video_error = None;
         self.stage_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.banners.clear();
         self.muted_participants.clear();
@@ -277,7 +305,7 @@ fn set_remote_subscriptions(room: &Room, deafened: bool, muted: &BTreeSet<String
     for (identity, participant) in room.remote_participants() {
         let locally_muted = muted.contains(identity.as_str());
         for (_, publication) in participant.track_publications() {
-            let subscribe = !(deafened || (locally_muted && publication.kind() == TrackKind::Audio));
+            let subscribe = !(publication.kind() == TrackKind::Audio && (deafened || locally_muted));
             if subscribe != publication.is_desired() {
                 publication.set_subscribed(subscribe);
             }
@@ -471,6 +499,7 @@ async fn run_room(
     let mut meter = tokio::time::interval(activity::SAMPLE_INTERVAL);
     meter.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut replacement = None;
+    let mut video_tracks = BTreeMap::<video::Kind, video::Publishing>::new();
     let mut last_meter_update = Instant::now();
     // Use existing WebRTC stats polling; do not capture or record a second stream.
     const METER_UI_INTERVAL: Duration = Duration::from_millis(200);
@@ -479,6 +508,13 @@ async fn run_room(
             biased;
             command = commands.recv() => match command {
                 Some(Command::Leave) | None => break,
+                Some(Command::ToggleVideo(kind)) => {
+                    if let Some(active) = video_tracks.get(&kind).filter(|track| !track.finished()) {
+                        active.stop();
+                    } else {
+                        video_tracks.insert(kind, video::publish(kind, room.local_participant(), events.clone()));
+                    }
+                }
                 Some(Command::Microphone(muted)) => {
                     if muted {
                         microphone.mute();
@@ -560,9 +596,16 @@ async fn run_room(
                     let percent = volumes.get(participant.identity().as_str()).copied().unwrap_or(100);
                     track.rtc_track().set_volume(playback_gain(percent, output_volume));
                 }
+                Some(RoomEvent::TrackSubscribed { track: RemoteTrack::Video(track), publication, participant }) => {
+                    let name = participant.name();
+                    let _ = events.send(Event::VideoSubscribed(publication.sid().to_string(), name, video::receive(track)));
+                }
+                Some(RoomEvent::TrackUnsubscribed { track: RemoteTrack::Video(_), publication, .. }) => {
+                    let _ = events.send(Event::VideoUnsubscribed(publication.sid().to_string()));
+                }
                 Some(RoomEvent::TrackPublished { publication, participant }) => {
                     let locally_muted = muted_participants.contains(participant.identity().as_str());
-                    if deafened || (locally_muted && publication.kind() == TrackKind::Audio) {
+                    if publication.kind() == TrackKind::Audio && (deafened || locally_muted) {
                         publication.set_subscribed(false);
                     }
                     if publication.source() == TrackSource::Microphone {
@@ -614,6 +657,7 @@ async fn run_room(
         }
     }
     drop(replacement);
+    drop(video_tracks);
     microphone.mute();
     let _ = room.close().await;
     drop(audio);
@@ -737,6 +781,7 @@ impl Workspace {
         let Some(session) = self.session.clone() else { return };
         self.voice.leave(Some(&session.user.id));
         self.voice.phase = Phase::Connecting;
+        self.sync_obs_voice();
         self.voice.channel_name = Some(name);
         self.voice.channel_id = channel.as_ref().map(|channel| channel.id.clone());
         self.voice.channel = channel;
@@ -782,6 +827,16 @@ impl Workspace {
                             view.voice.settings.reconnecting = false;
                             view.prefetch_voice_banners(cx);
                             view.play_voice_cue(Cue::Join);
+                        }
+                        Event::VideoStatus(kind, active, error) => {
+                            view.voice.video_pending.remove(&kind);
+                            if active { view.voice.video_active.insert(kind); } else { view.voice.video_active.remove(&kind); }
+                            view.voice.video_error = error;
+                        }
+                        Event::VideoSubscribed(id, name, frames) => view.attach_voice_feed(id, name, frames, cx),
+                        Event::VideoUnsubscribed(id) => {
+                            view.voice.video_readers.remove(&id);
+                            view.remove_voice_feed(&id, cx);
                         }
                         Event::InputLevel(level) => {
                             let level = if view.voice.microphone_muted || view.voice.settings.reconnecting { None } else { level };
@@ -884,6 +939,7 @@ impl Workspace {
                     if done {
                         view.end_current_direct_call(cx);
                     }
+                    view.sync_obs_voice();
                     cx.notify();
                 });
                 if done { break; }
@@ -922,6 +978,7 @@ impl Workspace {
             self.play_voice_cue(Cue::Leave);
         }
         self.voice.leave(self.session.as_ref().map(|session| session.user.id.as_str()));
+        self.sync_obs_voice();
         cx.notify();
     }
 
@@ -953,6 +1010,7 @@ impl Workspace {
             self.voice.update_local_speaking(own_id, false);
         }
         self.remember_voice_microphone(muted, cx);
+        self.sync_obs_voice();
     }
 
     pub(super) fn toggle_voice_deafen(&mut self, cx: &mut Context<Self>) {
@@ -1057,9 +1115,11 @@ impl Workspace {
                                 div()
                                     .text_sm()
                                     .truncate()
-                                    .child(self.voice.channel_name.clone().unwrap_or_default()),
+                                    .child(self.voice.video_error.clone().unwrap_or_else(|| self.voice.channel_name.clone().unwrap_or_default())),
                             ),
-                    ),
+                    )
+                    .child(self.video_button(video::Kind::Camera, cx))
+                    .child(self.video_button(video::Kind::Screen, cx)),
             )
             .child(
                 div()

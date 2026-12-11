@@ -1,7 +1,7 @@
 use crate::{
     ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
     HighlightStyle, Hsla, ShapedLine, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, SharedString, Size, TextOverflow,
     TextRun, TextStyle, TooltipId, WhiteSpace, Window, WrappedLine, WrappedLineLayout,
     point, px, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
@@ -151,6 +151,7 @@ pub struct StyledText {
     delayed_highlights: Option<Vec<(Range<usize>, HighlightStyle)>>,
     trailing_label: Option<(SharedString, Hsla)>,
     wrap_limit: Option<Pixels>,
+    inline_images: Vec<(Range<usize>, Arc<RenderImage>)>,
     layout: TextLayout,
 }
 
@@ -163,6 +164,7 @@ impl StyledText {
             delayed_highlights: None,
             trailing_label: None,
             wrap_limit: None,
+            inline_images: Vec::new(),
             layout: TextLayout::default(),
         }
     }
@@ -180,6 +182,13 @@ impl StyledText {
     /// Unlike a fixed element width, short text keeps its natural size.
     pub fn with_wrap_limit(mut self, width: Option<Pixels>) -> Self {
         self.wrap_limit = width.map(|width| width.max(px(1.)));
+        self
+    }
+
+    /// Paint images in place of shaped text ranges while retaining the original
+    /// wrapping and hit-testing. Pass sorted, non-overlapping UTF-8 byte ranges.
+    pub fn with_inline_images(mut self, images: Vec<(Range<usize>, Arc<RenderImage>)>) -> Self {
+        self.inline_images = images;
         self
     }
 
@@ -317,7 +326,7 @@ impl Element for StyledText {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.layout.paint(&self.text, window, cx)
+        self.layout.paint_with_images(&self.text, &self.inline_images, window, cx)
     }
 }
 
@@ -523,6 +532,10 @@ impl TextLayout {
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
+        self.paint_with_images(text, &[], window, cx);
+    }
+
+    fn paint_with_images(&self, text: &str, mut images: &[(Range<usize>, Arc<RenderImage>)], window: &mut Window, cx: &mut App) {
         let element_state = self.0.borrow();
         let element_state = element_state
             .as_ref()
@@ -536,7 +549,14 @@ impl TextLayout {
         let line_height = element_state.line_height;
         let mut line_origin = bounds.origin;
         let text_style = window.text_style();
+        let mut line_start = 0;
         for line in &element_state.lines {
+            let count = images.partition_point(|(range, _)| range.start < line_start + line.len());
+            let line_images = images[..count].iter().map(|(range, image)| (
+                (range.start - line_start)..(range.end - line_start), image.clone()
+            )).collect::<SmallVec<[_; 4]>>();
+            images = &images[count..];
+            line_start += line.len() + 1;
             line.paint_background(
                 line_origin,
                 line_height,
@@ -546,11 +566,12 @@ impl TextLayout {
                 cx,
             )
             .log_err();
-            line.paint(
+            line.paint_with_images(
                 line_origin,
                 line_height,
                 text_style.text_align,
                 Some(bounds),
+                &line_images,
                 window,
                 cx,
             )

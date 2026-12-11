@@ -4,7 +4,7 @@ use std::ops::Range;
 use gpui::prelude::*;
 use gpui::{
     actions, div, px, App, ClipboardItem, Context, Entity, FocusHandle, HighlightStyle, KeyBinding, MouseButton, Pixels,
-    StyledText, TextLayout,
+    TextLayout,
 };
 use gpui_component::Theme;
 use postline_core::Message;
@@ -163,7 +163,7 @@ pub(super) fn message_text(
     let range = history.selection
         .as_ref()
         .and_then(|selection| selection.range(message));
-    let text = StyledText::new(message.content.clone()).with_wrap_limit(wrap_limit).with_highlights(range.map(|range| {
+    let text = super::chat_picker::emoji_text(&message.content).with_wrap_limit(wrap_limit).with_highlights(range.map(|range| {
         (
             range,
             HighlightStyle {

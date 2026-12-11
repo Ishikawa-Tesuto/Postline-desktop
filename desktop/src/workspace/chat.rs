@@ -264,8 +264,20 @@ impl Workspace {
                 div()
                     .flex()
                     .items_center()
+                    .gap_2()
                     .flex_1()
                     .min_w(px(0.0))
+                    .child(
+                        icon_button("dm-back-to-friends", tr("common.back"), crate::server_icons::BACK)
+                            .size(px(28.))
+                            .p_0()
+                            .flex_shrink_0()
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                if view.session.is_some() && view.server.is_none() && view.modal.is_none() {
+                                    view.show_home(window, cx);
+                                }
+                            })),
+                    )
                     .child(
                         div()
                             .id("dm-profile-header")
@@ -378,6 +390,7 @@ impl Workspace {
                         .child(tr("messages.no_messages_yet")),
                 )
             })
+            .children(self.direct_call_shows_video(&channel.id).then(|| self.voice_video_panel()).flatten())
             // The scrim blocks interaction with the history while its paint is
             // reused on frames driven by the modal.
             .child(if self.modal.is_some() {
@@ -1675,8 +1688,8 @@ fn message_row(
     let time = message_time(message);
     let grouped = previous.is_some_and(|previous| grouped_messages(previous, message));
     let group_continues = next.is_some_and(|next| grouped_messages(message, next));
-    let own_bubble = bubbles && workspace.session.as_ref()
-        .is_some_and(|session| session.user.id == message.author_id);
+    let own_bubble = bubbles && workspace.display_user()
+        .is_some_and(|user| user.id == message.author_id);
     let bubble_on_right = own_bubble && right_align_outgoing(chat_width);
     let show_avatar = if bubbles { !bubble_on_right && !group_continues } else { !grouped };
     let new_day = time.is_some_and(|time| {
@@ -1783,7 +1796,7 @@ fn message_row(
     } else { None };
     let revision = history.viewport_revision;
     let (text, text_layout) = if local {
-        let text = gpui::StyledText::new(message.content.clone()).with_wrap_limit(wrap_limit);
+        let text = super::chat_picker::emoji_text(&message.content).with_wrap_limit(wrap_limit);
         let text = if let Some(label) = bubble_metadata.as_deref().filter(|_| metadata_in_text) {
             text.with_trailing_label(label.to_owned(), colors.muted_foreground)
         } else { text };
@@ -1854,7 +1867,7 @@ fn message_row(
     }).collect::<Vec<_>>();
     let inline_media = if bubbles { Vec::new() } else { std::mem::take(&mut media) };
 
-    let row_key: gpui::ElementId = if workspace.session.as_ref().is_some_and(|session| session.user.id == message.author_id) {
+    let row_key: gpui::ElementId = if workspace.display_user().is_some_and(|user| user.id == message.author_id) {
         message.client_nonce.as_ref().filter(|nonce| !nonce.is_empty())
             .map(|nonce| gpui::SharedString::from(format!("message-nonce-{nonce}")).into())
             .unwrap_or_else(|| ("message", id).into())

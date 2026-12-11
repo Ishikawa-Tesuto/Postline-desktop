@@ -1001,6 +1001,7 @@ impl Workspace {
                         .child(div().w(px(48.)).flex_shrink_0().text_sm().text_right()
                             .child(format!("{output_volume}%"))))))
             .child(self.microphone_test_body(cx))
+            .child(self.obs_overlay_card(cx))
             .child(settings_card(tr("voice.speech_threshold"), Some(tr("voice.speech_threshold_hint")), cx)
                 .child(div().flex().flex_col().gap_1().w_full().min_w(px(0.))
                     .child(div().flex().items_center().justify_between().gap_2().flex_wrap()

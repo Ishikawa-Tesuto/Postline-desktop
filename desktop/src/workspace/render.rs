@@ -21,7 +21,7 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _perf = gpui::postline_perf::span("ui.workspace");
         self.sync_dock_reveal(cx);
-        if self.session.is_none() {
+        if self.display_user().is_none() {
             self.members_reveal = Default::default();
         }
         self.sync_account_popup(window, cx);
@@ -51,7 +51,7 @@ impl Render for Workspace {
             .when(self.layout_editor.editing(), |root| {
                 root.child(self.layout_editor_backdrop())
             })
-            .when(self.session.is_some(), |root| {
+            .when(self.display_user().is_some(), |root| {
                 root.child(self.dock_surface.clone())
             })
             .when(self.voice_chat.open && !self.layout_editor.editing(), |root| {
@@ -87,6 +87,10 @@ impl Render for Workspace {
             })
             .when(self.context_menu.is_some(), |root| {
                 root.child(self.menu_surface.clone())
+            })
+            .when(self.startup_user.is_some() && self.session.is_none(), |root| {
+                let top = if crate::title_bar::client_controls(window) { crate::title_bar::HEIGHT } else { 0. };
+                root.child(deferred(div().absolute().inset_0().top(px(top)).occlude()).with_priority(2))
             })
             .when(self.modal.is_some(), |root| {
                 root.child(deferred(self.modal_surface.clone()).with_priority(2))
@@ -161,6 +165,8 @@ impl Render for WorkspaceSurface {
                         let content = view.workspace(window, surface, cx).into_any_element();
                         gpui::postline_perf::first_authenticated_base();
                         content
+                    } else if view.startup_user.is_some() {
+                        view.workspace(window, surface, cx).into_any_element()
                     } else if view.restore_pending {
                         view.pending_workspace(window, cx).into_any_element()
                     } else {
@@ -175,7 +181,7 @@ impl Render for WorkspaceSurface {
                 .unwrap_or_else(|_| div().into_any_element()),
             Self::Dock(view) => view
                 .update(cx, |view, cx| {
-                    if view.session.is_none() {
+                    if view.display_user().is_none() {
                         return div().into_any_element();
                     }
                     view.sync_dock_reveal(cx);
@@ -273,7 +279,7 @@ impl Workspace {
         let layout = PanelLayout::for_window(width, self.panel_widths(cx), panel, members);
         let cached = self.startup_preview.as_deref();
         let home = cached.and_then(|snapshot| snapshot.home.as_ref());
-        let cached_chat = cached.and_then(|snapshot| snapshot.chat.as_ref())
+        let cached_chat = cached.and_then(|snapshot| snapshot.chat_for(self.startup_channel_hint.as_deref()))
             .filter(|chat| !chat.channel_name.is_empty());
         let nav = div().flex().flex_shrink_0().min_h(px(0.))
             .w(px(RAIL_WIDTH + layout.left))
@@ -318,7 +324,7 @@ impl Workspace {
                             .map(|friend| friend.label().to_owned());
                         div().flex_shrink_0().flex().flex_col().gap_1()
                             .children(name.map(|name| div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(name)))
-                            .child(div().text_sm().whitespace_normal().child(message.content.clone()))
+                            .child(div().text_sm().whitespace_normal().child(super::chat_picker::emoji_text(&message.content)))
                     }))
             })
             .children(if self.restore_server_hint || cached_chat.is_some() { None } else { home }.into_iter()
@@ -599,11 +605,7 @@ impl Workspace {
             (server.name.clone(), icon)
         } else {
             (self.channel.as_ref().map(|channel| channel.name.clone())
-                .unwrap_or_else(|| if self.home.view == super::home::HomeView::Friends {
-                    tr("home.friends").to_owned()
-                } else {
-                    tr("app.home").to_owned()
-                }),
+                .unwrap_or_else(|| tr("home.friends").to_owned()),
                 action_icon(MAIL).size(px(16.)).into_any_element())
         };
         let title = div().flex().items_center().justify_center().min_w(px(0.)).gap_1()
@@ -803,7 +805,7 @@ impl Workspace {
                         .min_h(px(0.))
                         .child(self.invite_feedback(cx))
                         .child(if self.server.is_none() && self.channel.is_none() {
-                            self.home_page(layout, cx).into_any_element()
+                            self.home_page(cx).into_any_element()
                         } else {
                             self.chat(layout.center, window, cx).into_any_element()
                         })
@@ -998,11 +1000,7 @@ impl Workspace {
     }
 
     fn account_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let user = &self
-            .session
-            .as_ref()
-            .expect("account panel requires a session")
-            .user;
+        let user = self.display_user().expect("account panel requires a user");
         let theme = Theme::global(cx);
         let colors = theme.colors;
         let name = user.label().to_owned();

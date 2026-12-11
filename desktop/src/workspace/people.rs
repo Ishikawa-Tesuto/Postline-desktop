@@ -225,6 +225,20 @@ pub(super) fn portrait_radius(size: Pixels, cx: &App) -> Pixels {
 
 /// Independent badge background and glyph colors. The server may override
 /// each one; built-in badges retain distinct high-contrast fallbacks.
+pub(super) fn badge_tooltip(badge: &postline_core::AccountBadge) -> String {
+    let name = match badge.id.as_str() {
+        "founder" => crate::locale::tr("badges.founder"),
+        "developer" => crate::locale::tr("badges.developer"),
+        "tester" => crate::locale::tr("badges.tester"),
+        _ => &badge.name,
+    };
+    if badge.description.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name} — {}", badge.description)
+    }
+}
+
 pub(super) fn badge_colors(badge: &postline_core::AccountBadge) -> (gpui::Hsla, gpui::Hsla) {
     let (fallback_bg, fallback_icon) = match badge.id.as_str() {
         "founder" => (0x563915, 0xffdfa0),
@@ -326,12 +340,8 @@ impl Workspace {
         user: &str,
         fallback: Option<&'a str>,
     ) -> Option<&'a str> {
-        if let Some(session) = self
-            .session
-            .as_ref()
-            .filter(|session| session.user.id == user)
-        {
-            return session.user.avatar_url.as_deref();
+        if let Some(profile) = self.display_user().filter(|profile| profile.id == user) {
+            return profile.avatar_url.as_deref();
         }
         match self.author_avatars.get(user) {
             Some(url) => url.as_deref(),
@@ -353,6 +363,7 @@ impl Workspace {
         decode: fn(Vec<u8>) -> Option<Arc<RenderImage>>,
         cx: &mut Context<Self>,
     ) {
+        if self.session.is_none() { return; }
         let sources: std::collections::HashSet<_> = sources
             .into_iter()
             .filter(|source| !source.is_empty())

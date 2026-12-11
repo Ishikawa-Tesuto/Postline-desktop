@@ -1,4 +1,5 @@
 use crate::locale::tr;
+mod desktop_activity;
 mod account_popover;
 mod account_settings;
 mod artwork;
@@ -32,6 +33,7 @@ mod menus;
 pub(crate) mod modals;
 mod motion;
 mod notifications;
+mod obs_overlay;
 mod panels;
 mod people;
 mod profiles;
@@ -359,6 +361,11 @@ pub struct Workspace {
     startup_layout: Option<channel_layout::StartupLayoutRequest>,
     startup_history: Option<startup_cache::Chat>,
     startup_preview: Option<std::sync::Arc<startup_cache::Snapshot>>,
+    startup_user: Option<postline_core::User>,
+    startup_checkpoint_pending: bool,
+    startup_writer: Arc<startup_cache::Writer>,
+    startup_channel_hint: Option<String>,
+    pending_server_channel: Option<String>,
     restore_retry: bool,
     account_avatar: Option<Arc<RenderImage>>,
     account_mini_details: Option<postline_core::Profile>,
@@ -392,6 +399,8 @@ pub struct Workspace {
     panel_drag: Option<panels::PanelDrag>,
     layout_editor: layout_editor::LayoutEditor,
     voice: voice::Voice,
+    obs_overlay: obs_overlay::ObsOverlay,
+    desktop_activity: desktop_activity::DesktopActivity,
     voice_chat: voice_chat::VoiceChat,
     history: history::ChatHistory,
     // The keystroke observer must follow the actual native window.
@@ -435,9 +444,9 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(api: Api, proxy_settings: postline_core::ProxySettings, runtime: Handle, background: BackgroundGateway, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let selected_account = crate::accounts::selected(&api).ok().flatten();
-        let restore_server_hint = selected_account.as_ref()
-            .and_then(|account| crate::navigation::load(&api, &account.user_id).ok().flatten())
-            .is_some_and(|nav| nav.server_id.is_some());
+        let startup_navigation = selected_account.as_ref()
+            .and_then(|account| crate::navigation::load(&api, &account.user_id).ok().flatten());
+        let restore_server_hint = startup_navigation.as_ref().is_some_and(|nav| nav.server_id.is_some());
         let startup_preview = selected_account.as_ref()
             .and_then(|account| startup_cache::preview(&api, &account.user_id))
             .map(std::sync::Arc::new);
@@ -453,7 +462,11 @@ impl Workspace {
         });
         let weak = workspace.downgrade();
         window.defer(cx, move |window, cx| {
-            let _ = weak.update(cx, |view, cx| view.resume_or_restore(window, cx));
+            let _ = weak.update(cx, |view, cx| {
+                view.resume_or_restore(window, cx);
+                view.restore_obs_overlay(cx);
+                view.start_desktop_activity(cx);
+            });
         });
         let draft = cx.new(|cx| {
             InputState::new(window, cx)
@@ -506,7 +519,7 @@ impl Workspace {
         history.watch_manual_scroll(history::HistoryView::Main, cx);
         let read_window_activation =
             cx.observe_window_activation(window, |_, _, cx| cx.notify());
-        Self {
+        let mut view = Self {
             base_surface: cx.new(|cx| {
                 // Animation surfaces notify themselves, leaving this sibling clean.
                 // Data and appearance changes still rebuild the live interface.
@@ -653,7 +666,12 @@ impl Workspace {
             restore_server_hint,
             startup_layout: None,
             startup_history: None,
-            startup_preview,
+            startup_preview: startup_preview.clone(),
+            startup_user: None,
+            startup_checkpoint_pending: false,
+            startup_writer: Default::default(),
+            startup_channel_hint: startup_navigation.as_ref().and_then(|nav| nav.channel_id.clone()),
+            pending_server_channel: None,
             restore_retry: false,
             account_avatar: None,
             account_mini_details: None,
@@ -687,6 +705,8 @@ impl Workspace {
             panel_drag: None,
             layout_editor: layout_editor::LayoutEditor::new(),
             voice: voice::Voice::new(),
+            obs_overlay: Default::default(),
+            desktop_activity: desktop_activity::DesktopActivity::new(window, cx),
             hide_muted_channels: Default::default(),
             update_check: updates::UpdateCheck::default(),
             voice_chat: voice_chat::VoiceChat::new(window, cx),
@@ -723,6 +743,162 @@ impl Workspace {
             connection: Default::default(),
             attachments: Default::default(),
             notice: None,
+        };
+        if let (Some(snapshot), Some(navigation)) = (startup_preview.as_deref(), startup_navigation) {
+            view.mount_startup_view(snapshot, &navigation, selected_account.as_ref());
+        }
+        view
+    }
+
+    fn mount_startup_view(
+        &mut self,
+        snapshot: &startup_cache::Snapshot,
+        navigation: &crate::navigation::Navigation,
+        account: Option<&crate::accounts::AccountRecord>,
+    ) {
+        let user = snapshot.user.clone().or_else(|| account.map(|account| postline_core::User {
+            id: account.user_id.clone(),
+            username: account.username.clone(),
+            global_name: Some(account.display_name.clone()),
+            avatar_url: account.avatar_url.clone(),
+        }));
+        let Some(user) = user else { return };
+        let channel = if let Some(server_id) = &navigation.server_id {
+            let Some(server) = snapshot.servers.iter().find(|server| &server.id == server_id) else { return };
+            self.server = Some(server.clone());
+            self.pending_server_channel = navigation.channel_id.clone();
+            let layout = snapshot.layout.as_ref().filter(|layout| &layout.server_id == server_id);
+            if let Some(layout) = layout {
+                self.channels.clone_from(&layout.channels);
+                self.categories.clone_from(&layout.categories);
+                if let Some(members) = layout.members.clone() {
+                    self.install_member_snapshot(members);
+                }
+            }
+            navigation.channel_id.as_ref().and_then(|id| {
+                self.channels.iter().find(|channel| &channel.id == id && channel.is_text()).cloned()
+            })
+        } else if let Some(home) = snapshot.home.as_ref() {
+            if navigation.channel_id.is_none() {
+                None
+            } else {
+                let Some(dm) = home.dms.iter().find(|dm| Some(dm.id.as_str()) == navigation.channel_id.as_deref()) else { return };
+                self.sync_conversation_people(dm);
+                Some(dm.channel())
+            }
+        } else {
+            return;
+        };
+        self.startup_user = Some(user);
+        self.servers.clone_from(&snapshot.servers);
+        if let Some(home) = snapshot.home.clone() {
+            self.home.restore_snapshot(home);
+            self.home.dms_from_disk = true;
+        }
+        self.channel = channel;
+        self.install_startup_art(&snapshot.art);
+        if let Some(chat) = snapshot.chat_for(self.channel.as_ref().map(|channel| channel.id.as_str())) {
+            self.history.reset(chat.history.clone());
+            let bookmark = navigation.bookmarks.get(&chat.channel_id).copied()
+                .map(Self::history_bookmark).unwrap_or(HistoryScrollBookmark::Bottom);
+            self.restore_history_scroll(bookmark);
+        }
+        gpui::postline_perf::mark("startup.cached_workspace_mounted");
+    }
+
+    fn install_startup_art(&mut self, art: &[startup_cache::Art]) {
+        use startup_cache::ArtKind;
+        use crate::server_icons::{decode_attachment, decode_spoiler};
+        let Ok(mut cache) = self.image_cache.lock() else { return };
+        for art in art.iter().take(32) {
+            let Some(image) = art.render() else { continue };
+            match art.kind {
+                ArtKind::Banner => {
+                    if self.server.as_ref().and_then(|server| server.banner_url.as_deref()) == Some(&art.source) {
+                        self.server_banner = Some(image);
+                    }
+                }
+                ArtKind::Icon => {
+                    for server in self.servers.iter().filter(|server| server.icon.as_deref() == Some(&art.source)) {
+                        self.server_icons.insert(server.id.clone(), image.clone());
+                    }
+                }
+                ArtKind::Portrait => {
+                    if self.startup_user.as_ref().and_then(|user| user.avatar_url.as_deref()) == Some(&art.source) {
+                        self.account_avatar = Some(image.clone());
+                    }
+                    cache.seed(&art.source, decode_icon, image, None);
+                }
+                ArtKind::Attachment => cache.seed(&art.source, decode_attachment, image, art.original_size),
+                ArtKind::Spoiler => cache.seed(&art.source, decode_spoiler, image, art.original_size),
+            }
+        }
+    }
+
+    fn capture_startup_art(&self, user: &postline_core::User) -> Vec<startup_cache::ArtSource> {
+        use startup_cache::{ArtKind, ArtSource};
+        use crate::server_icons::{decode_attachment, decode_spoiler};
+        let mut art = Vec::new();
+        let mut insert = |kind, source: &str, image: &Arc<RenderImage>, original_size| {
+            if art.len() < 32 && !art.iter().any(|entry: &ArtSource| entry.kind == kind && entry.source == source) {
+                art.push(ArtSource { kind, source: source.to_owned(), image: image.clone(), original_size });
+            }
+        };
+        if let Some((source, image)) = self.server.as_ref().and_then(|server| server.banner_url.as_deref())
+            .zip(self.server_banner.as_ref()) {
+            insert(ArtKind::Banner, source, image, None);
+        }
+        if let Some((source, image)) = user.avatar_url.as_deref().zip(self.account_avatar.as_ref()) {
+            insert(ArtKind::Portrait, source, image, None);
+        }
+        for server in self.servers.iter().take(12) {
+            if let Some((source, image)) = server.icon.as_deref().zip(self.server_icons.get(&server.id)) {
+                insert(ArtKind::Icon, source, image, None);
+            }
+        }
+        if let Ok(mut cache) = self.image_cache.lock() {
+            for message in self.history.timeline.items().iter().rev().take(24) {
+                if let Some(source) = self.author_avatar_source(&message.author_id, message.author_avatar_url.as_deref()) {
+                    if let Some(image) = cache.get(source, decode_icon) {
+                        insert(ArtKind::Portrait, source, &image, None);
+                    }
+                }
+                for media in message.media.iter().filter(|media| media.is_image()) {
+                    let source = media.source();
+                    let (kind, decoder) = if media.spoiler {
+                        (ArtKind::Spoiler, decode_spoiler as people::Decoder)
+                    } else {
+                        (ArtKind::Attachment, decode_attachment as people::Decoder)
+                    };
+                    if let Some(image) = cache.get(source, decoder) {
+                        let size = media.width.zip(media.height);
+                        insert(kind, source, &image, size);
+                    }
+                }
+            }
+            if let Some(Ok(members)) = self.server_members.as_ref() {
+                for source in members.iter().take(18).filter_map(|member| member.avatar_url.as_deref()) {
+                    if let Some(image) = cache.get(source, decode_icon) {
+                        insert(ArtKind::Portrait, source, &image, None);
+                    }
+                }
+            }
+        }
+        art
+    }
+
+    fn display_user(&self) -> Option<&postline_core::User> {
+        self.session.as_ref().map(|session| &session.user).or(self.startup_user.as_ref())
+    }
+
+    fn discard_startup_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.startup_user.take().is_some() {
+            self.clear_server(window, cx);
+            self.server_cache = Default::default();
+            self.servers.clear();
+            self.server_icons.clear();
+            self.account_avatar = None;
+            self.home = home::Home::new(window, cx);
         }
     }
 
@@ -1082,30 +1258,34 @@ impl Workspace {
             let _ = view.update_in(cx, |view, window, cx| {
                 if view.account_revision != account || view.server_list_revision != revision { return; }
                 let Ok(Ok(servers)) = result else { return; };
-                // A missed Gateway event must not leave a removed server's
-                // channel or voice transport active on this device.
-                let removed: Vec<_> = view.servers.iter().filter(|old|
-                    !servers.iter().any(|server| server.id == old.id))
-                    .map(|server| server.id.clone()).collect();
-                for id in removed { view.apply_server_removal(&id, window, cx); }
-                let previous = std::mem::replace(&mut view.servers, servers);
-                view.server_cache.retain_servers(&view.servers);
-                for server in &view.servers {
-                    if !previous.iter().any(|old| old.id == server.id && old.icon == server.icon) {
-                        view.server_icons.remove(&server.id);
-                        view.load_server_icon(server, cx);
-                    }
-                }
-                let active = view.server.as_ref().map(|server| server.id.clone());
-                if let Some(active) = active {
-                    if !view.servers.iter().any(|server| server.id == active) {
-                        view.clear_server(window, cx);
-                        view.server_cache.invalidate(&active);
-                    }
-                }
-                cx.notify();
+                view.apply_server_list(servers, window, cx);
             });
         }).detach();
+    }
+
+    fn apply_server_list(&mut self, servers: Vec<Server>, window: &mut Window, cx: &mut Context<Self>) {
+        // A missed Gateway event must not leave a removed server's
+        // channel or voice transport active on this device.
+        let removed: Vec<_> = self.servers.iter().filter(|old|
+            !servers.iter().any(|server| server.id == old.id))
+            .map(|server| server.id.clone()).collect();
+        for id in removed { self.apply_server_removal(&id, window, cx); }
+        let previous = std::mem::replace(&mut self.servers, servers);
+        self.server_cache.retain_servers(&self.servers);
+        for server in &self.servers {
+            if !previous.iter().any(|old| old.id == server.id && old.icon == server.icon) {
+                self.server_icons.remove(&server.id);
+                self.load_server_icon(server, cx);
+            }
+        }
+        let active = self.server.as_ref().map(|server| server.id.clone());
+        if let Some(active) = active {
+            if !self.servers.iter().any(|server| server.id == active) {
+                self.clear_server(window, cx);
+                self.server_cache.invalidate(&active);
+            }
+        }
+        cx.notify();
     }
 
     fn set_global_presence(&mut self, status: &'static str, cx: &mut Context<Self>) {
@@ -1209,6 +1389,7 @@ impl Workspace {
                 let _ = view.update(cx, |view, cx| {
                     if revision == view.account_revision {
                         view.account_avatar = Some(avatar);
+                        view.schedule_startup_checkpoint(cx);
                         cx.notify();
                     }
                 });
@@ -1235,6 +1416,7 @@ impl Workspace {
                             .any(|server| server.id == id && server.icon.as_ref() == Some(&source))
                     {
                         view.server_icons.insert(id, icon);
+                        view.schedule_startup_checkpoint(cx);
                         cx.notify();
                     }
                 });
@@ -1670,6 +1852,7 @@ impl Workspace {
         self.invite_pending = false;
         self.invite_result = None;
         self.server = None;
+        self.pending_server_channel = None;
         self.voice.clear_rosters();
         self.server_banner = None;
         self.server_access = ServerAccess::default();
@@ -1747,6 +1930,74 @@ impl Workspace {
             return;
         };
         self.remember_active_scroll();
+        let state = self.navigation_snapshot();
+        if let Some(checkpoint) = self.startup_checkpoint(state.channel_id.as_deref()) {
+            let revision = self.startup_writer.next();
+            if let Err(error) = startup_cache::save(&self.startup_writer, revision, checkpoint) {
+                eprintln!("Postline startup cache: {error:#}");
+            }
+        }
+        if let Err(error) = crate::navigation::save(&self.api, &user_id, state) {
+            eprintln!("Postline: cannot persist account navigation: {error:#}");
+        }
+    }
+
+    fn startup_checkpoint(&self, selected: Option<&str>) -> Option<startup_cache::Checkpoint> {
+        let session = self.session.as_ref().filter(|_| self.security.saved)?;
+        let chat = self.channel.as_ref()
+            .filter(|_| !self.history.timeline.items().is_empty() && !self.history.browsing_history())
+            .map(|channel| startup_cache::Chat::latest(
+                channel.id.clone(), channel.name.clone(), self.history.timeline.items(), self.history.has_older(),
+            ));
+        Some(startup_cache::Checkpoint {
+            api: self.api.clone(),
+            session: session.clone(),
+            home: self.home.snapshot(),
+            chat,
+            servers: self.servers.clone(),
+            active_channel: selected.map(str::to_owned),
+            layout: self.server.as_ref().map(|server| startup_cache::Layout {
+                server_id: server.id.clone(),
+                channels: self.channels.iter().enumerate()
+                    .filter(|(index, channel)| *index < 256 || Some(channel.id.as_str()) == selected)
+                    .map(|(_, channel)| channel.clone()).collect(),
+                categories: self.categories.iter().take(128).cloned().collect(),
+                members: self.server_members.as_ref().and_then(|members| members.as_ref().ok())
+                    .map(|members| members.iter().take(256).cloned().collect()),
+            }),
+            art: self.capture_startup_art(&session.user),
+        })
+    }
+
+    fn schedule_startup_checkpoint(&mut self, cx: &mut Context<Self>) {
+        if self.startup_checkpoint_pending || self.session.is_none() || !self.security.saved {
+            return;
+        }
+        self.startup_checkpoint_pending = true;
+        let account = self.account_revision;
+        let timer = cx.background_executor().timer(Duration::from_millis(850));
+        cx.spawn(async move |entity, cx| {
+            timer.await;
+            let _ = entity.update(cx, |view, _| {
+                if view.account_revision != account { return; }
+                view.startup_checkpoint_pending = false;
+                if view.server.is_some() && view.channels.is_empty() && view.layout_refreshing {
+                    return;
+                }
+                let state = view.navigation_snapshot();
+                let Some(checkpoint) = view.startup_checkpoint(state.channel_id.as_deref()) else { return };
+                let writer = view.startup_writer.clone();
+                let revision = writer.next();
+                view.runtime.spawn_blocking(move || {
+                    if let Err(error) = startup_cache::save(&writer, revision, checkpoint) {
+                        eprintln!("Postline startup cache: {error:#}");
+                    }
+                });
+            });
+        }).detach();
+    }
+
+    fn navigation_snapshot(&self) -> crate::navigation::Navigation {
         let settings_tab = self.modal.as_ref().and_then(|modal| {
             match &modal.content {
                 modals::ModalContent::Settings(tab) => Some(*tab),
@@ -1765,49 +2016,46 @@ impl Workspace {
             };
             (id.clone(), bookmark)
         }).collect();
-        let state = crate::navigation::Navigation {
+        let channel_id = self.channel.as_ref().map(|channel| channel.id.clone())
+            .or_else(|| if self.server.is_some() {
+                self.pending_server_channel.clone()
+            } else {
+                self.pending_dm_restore.clone()
+            });
+        crate::navigation::Navigation {
             server_id: self.server.as_ref().map(|server| server.id.clone()),
-            channel_id: self.channel.as_ref().map(|channel| channel.id.clone()),
-            friends: self.home.view == home::HomeView::Friends,
+            friends: channel_id.is_none(),
+            channel_id,
             settings_tab,
             bookmarks,
-        };
-        if self.security.saved {
-            let chat = self.channel.as_ref().filter(|_| self.live && !self.history.browsing_history())
-                .map(|channel| startup_cache::Chat::latest(
-                    channel.id.clone(), channel.name.clone(), self.history.timeline.items(), self.history.has_older(),
-                ));
-            if let Some(session) = self.session.as_ref() {
-                if let Err(error) = startup_cache::save(
-                    &self.api, session, self.home.snapshot(), chat, &self.servers, &self.channels,
-                    self.channel.as_ref().map(|channel| channel.id.as_str()),
-                ) {
-                    eprintln!("Postline startup cache: {error:#}");
-                }
-            }
         }
-        if let Err(error) = crate::navigation::save(&self.api, &user_id, state) {
-            eprintln!("Postline: cannot persist account navigation: {error:#}");
+    }
+
+    fn persist_selected_channel(&mut self) {
+        let Some(session) = self.session.as_ref().filter(|_| self.security.saved) else { return };
+        let state = self.navigation_snapshot();
+        if let Err(error) = crate::navigation::save(&self.api, &session.user.id, state) {
+            eprintln!("Postline: cannot persist selected channel: {error:#}");
+        }
+    }
+
+    fn history_bookmark(bookmark: crate::navigation::Bookmark) -> HistoryScrollBookmark {
+        match bookmark {
+            crate::navigation::Bookmark::Bottom => HistoryScrollBookmark::Bottom,
+            crate::navigation::Bookmark::Message { id, offset_px } =>
+                HistoryScrollBookmark::Message { id, offset_in_item: px(offset_px) },
         }
     }
 
     fn restore_navigation(&mut self, state: crate::navigation::Navigation,
         window: &mut Window, cx: &mut Context<Self>) {
-        self.positions = state.bookmarks.into_iter().map(|(channel, bookmark)| {
-            let position = match bookmark {
-                crate::navigation::Bookmark::Bottom => HistoryScrollBookmark::Bottom,
-                crate::navigation::Bookmark::Message { id, offset_px } => {
-                    HistoryScrollBookmark::Message { id, offset_in_item: px(offset_px) }
-                }
-            };
-            (channel, position)
-        }).collect();
-        self.home.view = home::HomeView::Friends;
+        self.positions = state.bookmarks.into_iter()
+            .map(|(channel, bookmark)| (channel, Self::history_bookmark(bookmark))).collect();
         if let Some(server) = state.server_id.as_ref().and_then(|id| {
             self.servers.iter().find(|server| &server.id == id).cloned()
         }) {
             self.select_server_preferring(server, state.channel_id, window, cx);
-        } else if !state.friends {
+        } else if state.server_id.is_none() && self.channel.is_none() {
             // DM data is loaded by refresh_home; resolve its ID against the
             // authoritative list before attaching the channel's receiver.
             self.pending_dm_restore = state.channel_id;
@@ -1892,6 +2140,7 @@ impl Workspace {
         self.clear_server(window, cx);
         let cached = self.server_cache.take(&server.id);
         self.server = Some(server);
+        self.pending_server_channel = preferred.clone();
         if let Some(cached) = cached {
             self.channels = cached.channels;
             self.categories = cached.categories;
@@ -1948,6 +2197,9 @@ impl Workspace {
 
     fn select_channel(&mut self, channel: Channel, window: &mut Window, cx: &mut Context<Self>) {
         self.select_channel_with_watcher(channel, None, window, cx);
+        if self.channel.is_some() {
+            self.persist_selected_channel();
+        }
     }
 
     fn select_channel_with_watcher(
@@ -1968,6 +2220,7 @@ impl Workspace {
         self.clear_channel(window, cx);
         let id = channel.id.clone();
         self.channel = Some(channel);
+        self.pending_server_channel = None;
         self.restore_composer_draft(window, cx);
         self.connection = postline_core::locale::Text::key("app.connecting");
         self.start_channel_watcher(id, startup, window, cx);
@@ -2021,7 +2274,11 @@ impl Workspace {
                         let resolving_jump = view.take_resolving_message_jump();
                         view.background.forget_channel(&watched_id);
                         if view.server.is_some() {
+                            let unavailable = view.channel.take();
                             view.clear_channel(window, cx);
+                            // The subscription can fail before the server layout responds.
+                            // Keep the destination until that layout confirms removal.
+                            view.channel = unavailable;
                             view.reload_layout(None, window, cx);
                         } else {
                             view.show_home(window, cx);
@@ -2057,6 +2314,7 @@ impl Workspace {
                 self.remember_interrupted_main_jump();
                 self.reconcile_outbox_history(&history.items, cx);
                 self.history.reset(history);
+                self.schedule_startup_checkpoint(cx);
                 // Loading unread history may request an earlier page immediately.
                 // The channel must be considered live before that request starts.
                 self.connection = postline_core::locale::Text::key("common.online");

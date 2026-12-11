@@ -459,11 +459,7 @@ impl Workspace {
                                                 .children(badges.iter().take(4).map(|badge| {
                                                     let (background, foreground) =
                                                         super::people::badge_colors(badge);
-                                                    let tooltip = if badge.description.is_empty() {
-                                                        badge.name.clone()
-                                                    } else {
-                                                        format!("{} — {}", badge.name, badge.description)
-                                                    };
+                                                    let tooltip = super::people::badge_tooltip(badge);
                                                     div()
                                                         .id(gpui::SharedString::from(format!(
                                                             "mini-account-badge-{}", badge.id

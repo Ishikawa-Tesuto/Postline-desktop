@@ -9,7 +9,7 @@ use gpui::{
     MouseButton, ObjectFit, Render, RenderImage, Window,
 };
 use gpui_component::{
-    button::ButtonVariants, input::Input, Disableable, Icon, IconName, Selectable, Theme,
+    button::ButtonVariants, input::{Input, InputState}, Disableable, Icon, IconName, Selectable, Theme,
 };
 use postline_core::Profile;
 
@@ -23,6 +23,8 @@ use crate::{
     appearance::{AppearancePreferences, ThemeChoice},
     server_icons::{action_icon, decode_banner, initial, ADD, BELL, CHAT, IMAGE, JOIN, MONITOR, PEOPLE},
 };
+
+const SETTINGS_WIDTH: f32 = 1080.0;
 
 const MODAL_CONTEXT: &str = "PostlineModal";
 
@@ -74,6 +76,11 @@ pub(super) enum ModalContent {
     ServerRemoval(super::server_settings::ServerRemoval),
     Settings(SettingsTab),
     Proxy,
+    ReactiveImages {
+        group_name: Entity<InputState>,
+        user_id: Entity<InputState>,
+        set_name: Entity<InputState>,
+    },
     ManageAccounts,
     Profile {
         card: Entity<ProfileCard>,
@@ -89,6 +96,7 @@ pub(super) enum SettingsTab {
     Language,
     Chat,
     VoiceVideo,
+    RichPresence,
     Network,
     Notifications,
     Account,
@@ -97,11 +105,12 @@ pub(super) enum SettingsTab {
 }
 
 impl SettingsTab {
-    const PREFERENCES: [Self; 6] = [
+    const PREFERENCES: [Self; 7] = [
         Self::Appearance,
         Self::Language,
         Self::Chat,
         Self::VoiceVideo,
+        Self::RichPresence,
         Self::Network,
         Self::Notifications,
     ];
@@ -113,6 +122,7 @@ impl SettingsTab {
             Self::Language => "settings-language",
             Self::Chat => "settings-chat",
             Self::VoiceVideo => "settings-voice-video",
+            Self::RichPresence => "settings-rich-presence",
             Self::Network => "settings-network",
             Self::Notifications => "settings-notifications",
             Self::Account => "settings-account",
@@ -134,6 +144,7 @@ impl SettingsTab {
             Self::Language => crate::server_icons::LANGUAGE,
             Self::Chat => CHAT,
             Self::VoiceVideo => crate::server_icons::VOICE,
+            Self::RichPresence => MONITOR,
             Self::Network => crate::server_icons::SHIELD,
             Self::Notifications => BELL,
             Self::Account => PEOPLE,
@@ -148,6 +159,7 @@ impl SettingsTab {
             Self::Language => tr("common.language"),
             Self::Chat => tr("settings.chat"),
             Self::VoiceVideo => tr("voice.settings_title"),
+            Self::RichPresence => tr("activity.title"),
             Self::Network => tr("proxy.network"),
             Self::Notifications => tr("common.notifications"),
             Self::Account => tr("settings.account"),
@@ -631,6 +643,9 @@ impl Workspace {
                 .into_any_element(),
             ModalContent::Settings(tab) => self.settings_body(*tab, window, cx).into_any_element(),
             ModalContent::Proxy => self.proxy_dialog_body(window, cx).into_any_element(),
+            ModalContent::ReactiveImages { group_name, user_id, set_name } => {
+                self.obs_body(group_name, user_id, set_name, cx).into_any_element()
+            }
             ModalContent::ManageAccounts => self.manage_accounts_body(cx).into_any_element(),
             ModalContent::DeleteMessage(_) => self.delete_message_body(cx).into_any_element(),
             ModalContent::ServerRemoval(removal) => self.server_removal_body(removal, cx).into_any_element(),
@@ -669,6 +684,7 @@ impl Workspace {
                 | ModalContent::EmbedEditor
                 | ModalContent::ThemeWorkshop
                 | ModalContent::Proxy
+                | ModalContent::ReactiveImages { .. }
                 | ModalContent::ManageAccounts => true,
                 _ => false,
             };
@@ -704,8 +720,9 @@ impl Workspace {
                 ),
                 ModalContent::ServerSettings(_) => (tr("common.server_settings"), 1010.0, 700.0),
                 ModalContent::RulesChannel => (tr("rules.title"), 750.0, 650.0),
-                ModalContent::Settings(_) => (tr("common.settings"), 870.0, 630.0),
+                ModalContent::Settings(_) => (tr("common.settings"), SETTINGS_WIDTH, 780.0),
                 ModalContent::Proxy => (tr("proxy.network"), 560.0, 560.0),
+                ModalContent::ReactiveImages { .. } => (tr("obs.title"), 940.0, 760.0),
                 ModalContent::ManageAccounts => (tr("accounts.manage"), 610.0, 510.0),
                 ModalContent::DeleteMessage(_) => (tr("settings.delete_message"), 420.0, 145.0),
                 ModalContent::ServerRemoval(removal) => (tr(removal.title()), 460.0, 180.0),
@@ -1219,6 +1236,7 @@ impl Workspace {
             ),
             SettingsTab::Notifications => content.child(self.notifications_body(cx)),
             SettingsTab::VoiceVideo => content.child(self.voice_video_body(cx)),
+            SettingsTab::RichPresence => content.child(self.desktop_activity_body(cx)),
             SettingsTab::Network => content.child(self.proxy_body(cx)),
             SettingsTab::Security => content.child(self.security_body(cx)),
             SettingsTab::Account => content.child(self.account_settings_body(cx)),
@@ -1242,7 +1260,7 @@ impl Workspace {
                 cx,
             ),
             footer,
-            modal_inner_width(window, 870.),
+            modal_inner_width(window, SETTINGS_WIDTH),
             window,
             cx,
         )
@@ -1926,11 +1944,7 @@ impl Render for ProfileCard {
                             .gap_1()
                             .pt_1()
                             .children(p.badges.iter().map(|badge| {
-                                let title = if badge.description.is_empty() {
-                                    badge.name.clone()
-                                } else {
-                                    format!("{} — {}", badge.name, badge.description)
-                                };
+                                let title = super::people::badge_tooltip(badge);
                                 let (background, foreground) = super::people::badge_colors(badge);
                                 div()
                                     .id(gpui::SharedString::from(format!("profile-badge-{}", badge.id)))
@@ -1957,7 +1971,8 @@ impl Render for ProfileCard {
                 body.child(div().mx(identity_padding).p_2().rounded(radius)
                     .bg(colors.list_hover).flex().flex_col().gap_1()
                     .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(activity.application.clone()))
-                    .child(div().text_sm().child(activity.details.clone()))
+                    .children((!activity.details.is_empty()).then(|| div().text_sm().child(activity.details.clone())))
+                    .children(activity.kind.as_deref().map(|kind| div().text_sm().child(tr(if kind == "game" { "activity.game" } else { "activity.application" }))))
                     .children(activity.state.as_ref().map(|state|
                         div().text_xs().text_color(colors.muted_foreground).child(state.clone()))))
             })

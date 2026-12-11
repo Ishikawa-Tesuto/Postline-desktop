@@ -2,13 +2,13 @@
 //! background channel/layout refreshes must not overwrite the forward stack.
 use gpui::{Context, Window};
 
-use super::{home::HomeView, Workspace};
+use super::Workspace;
 
 const LIMIT: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Destination {
-    Home { friends: bool },
+    Home,
     Server { id: String, channel: Option<String> },
     Dm(String),
 }
@@ -54,7 +54,7 @@ impl Workspace {
         } else if let Some(channel) = &self.channel {
             Destination::Dm(channel.id.clone())
         } else {
-            Destination::Home { friends: self.home.view == HomeView::Friends }
+            Destination::Home
         }
     }
 
@@ -83,9 +83,8 @@ impl Workspace {
             // of messages or credentials. Re-enter through normal access checks.
             self.title_history.replaying = true;
             let opened = match next {
-                Destination::Home { friends } => {
-                    let page = if friends { HomeView::Friends } else { HomeView::Chats };
-                    self.show_home_view(page, window, cx);
+                Destination::Home => {
+                    self.show_home(window, cx);
                     true
                 }
                 Destination::Dm(id) => {
