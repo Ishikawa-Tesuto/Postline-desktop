@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
-    runtime::Handle,
+    runtime::{Builder, Handle, Runtime},
     sync::mpsc,
     time::timeout,
 };
@@ -42,6 +42,7 @@ pub(crate) enum InstanceCommand {
 
 pub(crate) enum StartResult {
     Primary {
+        runtime: Runtime,
         guard: PrimaryInstance,
         commands: mpsc::UnboundedReceiver<InstanceCommand>,
     },
@@ -71,15 +72,15 @@ struct Endpoint {
 
 /// Must run before `Application::run`, so a second launch never initializes a
 /// second GPUI application, gateway, or tray icon.
-pub(crate) fn start(runtime: &Handle, invite: Option<&str>) -> Result<StartResult> {
+pub(crate) fn start(invite: Option<&str>) -> Result<StartResult> {
     let folder = dirs::data_local_dir()
         .context("Cannot determine the per-user data directory")?
         .join("postline")
         .join("instance");
-    start_in(runtime, &folder, invite)
+    start_in(&folder, invite)
 }
 
-fn start_in(runtime: &Handle, folder: &Path, invite: Option<&str>) -> Result<StartResult> {
+fn start_in(folder: &Path, invite: Option<&str>) -> Result<StartResult> {
     fs::create_dir_all(folder).context("Cannot create Postline's IPC directory")?;
     secure_directory(folder)?;
 
@@ -92,12 +93,18 @@ fn start_in(runtime: &Handle, folder: &Path, invite: Option<&str>) -> Result<Sta
 
     let endpoint_path = folder.join(ENDPOINT_FILE);
     match lock.try_lock() {
-        Ok(()) => start_primary(runtime, lock, endpoint_path, &folder),
+        Ok(()) => {
+            let runtime = Builder::new_multi_thread().enable_all().build()?;
+            gpui::postline_perf::mark("startup.runtime_ready");
+            let (guard, commands) = start_primary(runtime.handle(), lock, endpoint_path, folder)?;
+            Ok(StartResult::Primary { runtime, guard, commands })
+        }
         Err(TryLockError::WouldBlock) => {
             // The primary may still be initializing its listener. Wait briefly
             // for its discovery file, but never start a second process if IPC
             // cannot be reached: that would duplicate logins and notifications.
             wake_existing(&endpoint_path, invite)?;
+            gpui::postline_perf::mark("startup.existing_instance_ack");
             Ok(StartResult::Existing)
         }
         Err(TryLockError::Error(error)) => Err(error).context("Cannot lock Postline instance"),
@@ -109,7 +116,7 @@ fn start_primary(
     lock: File,
     endpoint_path: PathBuf,
     folder: &Path,
-) -> Result<StartResult> {
+) -> Result<(PrimaryInstance, mpsc::UnboundedReceiver<InstanceCommand>)> {
     // The port is OS-selected, never hard-coded. Only a client with the random
     // secret from this user's private directory may issue a command.
     let listener = StdTcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
@@ -189,13 +196,7 @@ fn start_primary(
         }
     });
 
-    Ok(StartResult::Primary {
-        guard: PrimaryInstance {
-            _lock: lock,
-            endpoint_path,
-        },
-        commands,
-    })
+    Ok((PrimaryInstance { _lock: lock, endpoint_path }, commands))
 }
 
 fn wake_existing(endpoint_path: &Path, invite: Option<&str>) -> Result<()> {
@@ -311,21 +312,19 @@ mod tests {
 
     #[test]
     fn second_launch_forwards_invite_to_existing_process() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all().build().expect("Tokio runtime");
         let directory = tempfile::tempdir().expect("private directory");
-        let (guard, mut commands) = match start_in(runtime.handle(), directory.path(), None)
+        let (_runtime, guard, mut commands) = match start_in(directory.path(), None)
             .expect("first launch") {
-            StartResult::Primary { guard, commands } => (guard, commands),
+            StartResult::Primary { runtime, guard, commands } => (runtime, guard, commands),
             StartResult::Existing => panic!("unexpected existing process"),
         };
         assert!(matches!(
-            start_in(runtime.handle(), directory.path(), None).expect("second launch"),
+            start_in(directory.path(), None).expect("second launch"),
             StartResult::Existing
         ));
         assert_eq!(commands.try_recv().unwrap(), InstanceCommand::Show);
         assert!(matches!(
-            start_in(runtime.handle(), directory.path(), Some("Community"))
+            start_in(directory.path(), Some("Community"))
                 .expect("invite launch"), StartResult::Existing
         ));
         assert_eq!(commands.try_recv().unwrap(),

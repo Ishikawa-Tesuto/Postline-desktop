@@ -95,11 +95,12 @@ enum FolderAction {
 
 /// In-memory only: the visible Home lists of an inactive, saved account.
 /// No session tokens or passwords. Revalidated immediately on activation.
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub(super) struct HomeSnapshot {
-    friends: Vec<Relationship>,
-    dms: Vec<DirectMessage>,
+    pub(super) friends: Vec<Relationship>,
+    pub(super) dms: Vec<DirectMessage>,
     folders: Vec<DmFolder>,
+    #[serde(skip)]
     last_refresh: Option<Instant>,
 }
 
@@ -111,6 +112,7 @@ pub(super) struct Home {
     conversation_search: Entity<InputState>,
     friends: Vec<Relationship>,
     dms: Vec<DirectMessage>,
+    pub(super) dms_from_disk: bool,
     folders: Vec<DmFolder>,
     chat_filter: ChatFilter,
     folder_menu_open: bool,
@@ -173,6 +175,7 @@ impl Home {
     pub(super) fn restore_snapshot(&mut self, snapshot: HomeSnapshot) {
         self.friends = snapshot.friends;
         self.dms = snapshot.dms;
+        self.dms_from_disk = false;
         self.folders = snapshot.folders;
         self.last_refresh = snapshot.last_refresh;
         // A restored snapshot never inherits in-flight work or errors.
@@ -201,7 +204,14 @@ impl Home {
         self.dms.iter().find(|dm| dm.id == channel_id).cloned()
     }
 
+    pub(super) fn direct_with(&self, user: &str) -> Option<DirectMessage> {
+        self.dms.iter().find(|dm| !dm.is_group
+            && (dm.recipient_id.as_deref() == Some(user)
+                || dm.recipients.iter().any(|recipient| recipient.id == user))).cloned()
+    }
+
     pub(super) fn replace_dms(&mut self, mut dms: Vec<DirectMessage>) {
+        self.dms_from_disk = false;
         let old: HashMap<_, _> = self.dms.iter().map(|dm| (dm.id.as_str(), dm)).collect();
         for dm in &mut dms {
             if let Some(previous) = old.get(dm.id.as_str()) {
@@ -225,6 +235,12 @@ impl Home {
                 .then_with(|| b.last_message_at.cmp(&a.last_message_at))
                 .then_with(|| b.id.cmp(&a.id))
         });
+    }
+
+    pub(super) fn remember_dm(&mut self, dm: DirectMessage) {
+        self.dms.retain(|item| item.id != dm.id);
+        self.dms.insert(0, dm);
+        self.sort_dms();
     }
 
     pub(super) fn mark_dm_read(&mut self, channel_id: &str, up_to: u64, remaining: Option<u64>) {
@@ -291,7 +307,7 @@ impl Home {
 
     pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         Self {
-            view: HomeView::Chats,
+            view: HomeView::Friends,
             tab: Tab::All,
             friend_username: cx
                 .new(|cx| InputState::new(window, cx).placeholder(tr("home.username_placeholder"))),
@@ -301,6 +317,7 @@ impl Home {
                 .new(|cx| InputState::new(window, cx).placeholder(tr("home.find_a_conversation"))),
             friends: Vec::new(),
             dms: Vec::new(),
+            dms_from_disk: false,
             folders: Vec::new(),
             chat_filter: ChatFilter::All,
             folder_menu_open: false,
@@ -442,20 +459,21 @@ impl Workspace {
     }
 
     pub(super) fn show_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.record_title_navigation(super::title_navigation::Destination::Home { friends: false });
-        self.pending_dm_restore = None;
-        self.clear_server(window, cx);
-        self.home.view = HomeView::Chats;
-        self.home.folder_menu_open = false;
-        self.refresh_home_if_stale(window, cx);
-        cx.notify();
+        self.show_home_view(HomeView::Friends, window, cx);
     }
 
-    pub(super) fn show_friends(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.record_title_navigation(super::title_navigation::Destination::Home { friends: true });
+    pub(super) fn show_home_view(&mut self, page: HomeView, window: &mut Window, cx: &mut Context<Self>) {
+        if self.server.is_none() && self.channel.is_none() && self.pending_dm_restore.is_none()
+            && self.home.view == page
+        {
+            return;
+        }
+        self.record_title_navigation(super::title_navigation::Destination::Home {
+            friends: page == HomeView::Friends,
+        });
         self.pending_dm_restore = None;
         self.clear_server(window, cx);
-        self.home.view = HomeView::Friends;
+        self.home.view = page;
         self.home.folder_menu_open = false;
         self.refresh_home_if_stale(window, cx);
         cx.notify();
@@ -708,17 +726,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(dm) = self
-            .home
-            .dms
-            .iter()
-            .find(|dm| {
-                !dm.is_group
-                    && (dm.recipient_id.as_ref() == Some(&id)
-                        || dm.recipients.iter().any(|recipient| recipient.id == id))
-            })
-            .cloned()
-        {
+        if let Some(dm) = self.home.direct_with(&id) {
             self.close_modal(window, cx);
             self.select_dm(dm, window, cx);
             return;
@@ -821,9 +829,7 @@ impl Workspace {
                     }
                     Outcome::RelationshipChanged => {}
                     Outcome::Dm(dm) => {
-                        view.home.dms.retain(|item| item.id != dm.id);
-                        view.home.dms.insert(0, dm.clone());
-                        view.home.sort_dms();
+                        view.home.remember_dm(dm.clone());
                         if location
                             == (
                                 view.server_revision,
@@ -1173,13 +1179,7 @@ impl Workspace {
                             .flex_shrink_0()
                             .selected(friends_selected)
                             .child(action_icon(PEOPLE).size(px(17.0)))
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                if view.home.view == HomeView::Friends && view.channel.is_none() {
-                                    view.show_home(window, cx);
-                                } else {
-                                    view.show_friends(window, cx);
-                                }
-                            })),
+                            .on_click(cx.listener(|view, _, window, cx| view.show_home(window, cx))),
                     )
                     .child(
                         div()
@@ -2038,7 +2038,7 @@ impl Workspace {
                     )
                     .when(count == 0, |page| {
                         page.child(div().text_sm().text_color(colors.muted_foreground).child(
-                            if self.home.loading {
+                            if self.home.loading && self.home.last_refresh.is_none() {
                                 tr("common.loading")
                             } else if !search.is_empty() {
                                 tr("common.no_results")
@@ -2119,7 +2119,7 @@ impl Workspace {
                             .ghost()
                             .label(tr("home.open_friends"))
                             .on_click(
-                                cx.listener(|view, _, window, cx| view.show_friends(window, cx)),
+                                cx.listener(|view, _, window, cx| view.show_home(window, cx)),
                             ),
                     ),
             )

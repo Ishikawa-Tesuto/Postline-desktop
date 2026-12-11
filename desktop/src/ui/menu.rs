@@ -127,6 +127,7 @@ pub(crate) struct Menu {
     inline: bool,
     motion: Option<Motion>,
     preview_style: Option<PreviewStyle>,
+    outside_press: Option<gpui::Point<Pixels>>,
 }
 impl gpui::prelude::FluentBuilder for Menu {}
 impl Menu {
@@ -151,6 +152,7 @@ impl Menu {
                     inline: false,
                     motion: None,
                     preview_style: None,
+                    outside_press: None,
                 },
                 window,
                 cx,
@@ -210,6 +212,19 @@ impl Menu {
         if let Some(parent) = self.parent.as_ref().and_then(WeakEntity::upgrade) {
             parent.update(cx, |parent, cx| parent.emit_dismiss(window, cx));
         } else {
+            cx.emit(DismissEvent);
+        }
+    }
+
+    pub(crate) fn outside_press(&self) -> Option<gpui::Point<Pixels>> {
+        self.outside_press
+    }
+
+    fn dismiss_from_outside(&mut self, position: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(parent) = self.parent.as_ref().and_then(WeakEntity::upgrade) {
+            parent.update(cx, |parent, cx| parent.dismiss_from_outside(position, cx));
+        } else {
+            self.outside_press = Some(position);
             cx.emit(DismissEvent);
         }
     }
@@ -425,12 +440,12 @@ impl Render for Menu {
                 cx.stop_propagation();
             }))
             .on_mouse_down_out(
-                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
                     if !this.contains(&event.position, cx) {
                         if this.ancestor_contains(&event.position, cx) {
                             return;
                         }
-                        this.emit_dismiss(window, cx);
+                        this.dismiss_from_outside(event.position, cx);
                     }
                 }),
             )

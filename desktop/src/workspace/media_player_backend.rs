@@ -22,6 +22,7 @@ const MIN_API_VERSION: c_ulong = (2 << 16) | 3;
 const EVENT_SHUTDOWN: c_int = 1;
 const EVENT_COMMAND_REPLY: c_int = 5;
 const EVENT_END_FILE: c_int = 7;
+const END_FILE_EOF: c_int = 0;
 const EVENT_FILE_LOADED: c_int = 8;
 const EVENT_PROPERTY_CHANGE: c_int = 22;
 const FORMAT_FLAG: c_int = 3;
@@ -412,6 +413,10 @@ fn play(
                 }
                 EVENT_END_FILE if !event.data.is_null() => {
                     let end = unsafe { &*event.data.cast::<EndFile>() };
+                    if end.reason == END_FILE_EOF && end.error >= 0 {
+                        status.ended = true;
+                        continue;
+                    }
                     bail!(
                         "media ended unexpectedly (reason {}, error {})",
                         end.reason,

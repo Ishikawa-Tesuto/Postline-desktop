@@ -29,7 +29,8 @@ const MAX_CHANNEL_MESSAGES: usize = 200;
 const CHANNEL_VIEW_QUEUE_CAPACITY: usize = 256;
 // Only recently visited channels need their own live sockets. All others
 // remain authoritative on the server and will refresh on next selection.
-const MAX_LIVE_CHANNELS: usize = 4;
+const MAX_LIVE_CHANNELS: usize = 8;
+const CHANNEL_NETWORK_QUEUE_CAPACITY: usize = 256;
 const MAX_OUTGOING_RESULTS: usize = 256;
 
 /// Reconstructed state rather than a queue of stale messages. It can be applied
@@ -114,6 +115,53 @@ impl BackgroundSnapshot {
 pub(crate) enum ChannelView {
     Main,
     VoiceChat,
+}
+
+/// A cold-start watcher whose data stays private until navigation resolves
+/// the same channel against the authenticated server layout.
+pub(crate) struct StartupChannel {
+    id: String,
+    session_id: String,
+    user_id: String,
+    events: mpsc::Receiver<GatewayEvent>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StartupChannel {
+    pub(crate) fn start(api: Api, session: Session, id: String) -> Self {
+        let (sender, events) = mpsc::channel(CHANNEL_NETWORK_QUEUE_CAPACITY);
+        let session_id = session.details.id.clone();
+        let user_id = session.user.id.clone();
+        let channel = id.clone();
+        let task = tokio::spawn(async move {
+            watch_channel_measured(api, session, channel, sender, channel_timing()).await;
+        });
+        Self { id, session_id, user_id, events, task }
+    }
+
+    fn take_received(&mut self, cache: &mut ChannelCache) {
+        // Take at most one queue's worth so a busy channel cannot delay paint
+        // indefinitely. The worker takes over the same FIFO afterward.
+        for _ in 0..CHANNEL_NETWORK_QUEUE_CAPACITY {
+            let Ok(event) = self.events.try_recv() else { break; };
+            cache.record(&event);
+        }
+    }
+}
+
+impl Drop for StartupChannel {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn channel_timing() -> Option<postline_core::ChannelTiming> {
+    gpui::postline_perf::timer().map(|_| {
+        let report: postline_core::ChannelTiming = |name, started| {
+            gpui::postline_perf::record_since(name, Some(started));
+        };
+        report
+    })
 }
 
 struct ChannelSubscriber {
@@ -574,6 +622,7 @@ impl BackgroundGateway {
         channel_id: String,
         server_id: Option<String>,
         surface: ChannelView,
+        startup: Option<StartupChannel>,
     ) -> (Option<History>, mpsc::Receiver<GatewayEvent>) {
         let (subscriber, receiver) = ChannelSubscriber::new(CHANNEL_VIEW_QUEUE_CAPACITY);
         let current = self.current_state();
@@ -604,18 +653,22 @@ impl BackgroundGateway {
         }
         state.channel_generation = state.channel_generation.wrapping_add(1);
         let generation = state.channel_generation;
-        let (network_tx, mut network_rx) = mpsc::channel(256);
         let weak_state = Arc::downgrade(&current);
         let stream_id = channel_id.clone();
         let session_id = session.details.id.clone();
+        let mut startup = startup.filter(|watch| {
+            // A layout/permission change observed since startup requires a
+            // fresh subscription before using any history from that server.
+            let invalidated = server_id.as_ref().and_then(|id| state.snapshot.server_changes.get(id))
+                .is_some_and(|flags| flags & (2 | 8) != 0);
+            !invalidated && watch.id == channel_id
+                && watch.session_id == session_id && watch.user_id == session.user.id
+        });
+        let mut cache = ChannelCache::default();
+        if let Some(watch) = startup.as_mut() {
+            watch.take_received(&mut cache);
+        }
         let worker = self.runtime.spawn(async move {
-            let timing: Option<postline_core::ChannelTiming> = gpui::postline_perf::timer().map(|_| {
-                let report: postline_core::ChannelTiming = |name, started| {
-                    gpui::postline_perf::record_since(name, Some(started));
-                };
-                report
-            });
-            let stream = watch_channel_measured(api, session, stream_id.clone(), network_tx, timing);
             let publish = |event: GatewayEvent| async {
                 let delivery = {
                     let Some(arc) = weak_state.upgrade() else { return false; };
@@ -631,6 +684,15 @@ impl BackgroundGateway {
                 delivery.await;
                 true
             };
+            if let Some(mut startup) = startup {
+                gpui::postline_perf::mark("startup.channel_request_reused");
+                while let Some(event) = startup.events.recv().await {
+                    if !publish(event).await { break; }
+                }
+                return;
+            }
+            let (network_tx, mut network_rx) = mpsc::channel(CHANNEL_NETWORK_QUEUE_CAPACITY);
+            let stream = watch_channel_measured(api, session, stream_id.clone(), network_tx, channel_timing());
             let forward = async {
                 while let Some(event) = network_rx.recv().await {
                     if !publish(event).await { break; }
@@ -644,18 +706,18 @@ impl BackgroundGateway {
                 _ = stream => forward.await,
             }
         });
-        let mut ui_updates = [None, None];
-        ui_updates[surface as usize] = Some(subscriber);
-        state.channels.insert(channel_id.clone(), ChannelStream {
+        let mut channel = ChannelStream {
             session_id,
             server_id,
             generation,
             worker: worker.abort_handle(),
-            ui_updates,
-            cache: ChannelCache::default(),
-        });
+            ui_updates: [None, None],
+            cache,
+        };
+        let snapshot = channel.attach_view(surface, subscriber);
+        state.channels.insert(channel_id.clone(), channel);
         state.touch_channel(&channel_id);
-        (None, receiver)
+        (snapshot, receiver)
     }
 
     /// UI navigation detaches only the receiver; the socket continues in the
@@ -1182,6 +1244,31 @@ mod tests {
         let (tx, mut rx) = ChannelSubscriber::new(8);
         assert!(stream.attach_view(ChannelView::VoiceChat, tx).is_none());
         assert!(matches!(rx.try_recv(), Ok(GatewayEvent::ChannelUnavailable)));
+    }
+
+    #[test]
+    fn startup_snapshot_includes_queued_edits_preserves_order_and_honors_revocation() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (sender, events) = mpsc::channel(8);
+        let mut startup = StartupChannel {
+            id: "channel".into(),
+            session_id: "session".into(),
+            user_id: "user".into(),
+            events,
+            task: runtime.spawn(std::future::pending()),
+        };
+        sender.try_send(GatewayEvent::Snapshot(History {
+            items: vec![message(1, "original")],
+            has_more: false,
+        })).unwrap();
+        sender.try_send(GatewayEvent::Delta(Delta::Update(message(1, "edited")))).unwrap();
+        let mut cache = ChannelCache::default();
+        startup.take_received(&mut cache);
+        assert_eq!(cache.ready_snapshot().unwrap().items[0].content, "edited");
+
+        sender.try_send(GatewayEvent::ChannelUnavailable).unwrap();
+        startup.take_received(&mut cache);
+        assert!(cache.ready_snapshot().is_none());
     }
 
     #[test]

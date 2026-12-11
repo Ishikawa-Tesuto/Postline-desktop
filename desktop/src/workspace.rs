@@ -41,6 +41,7 @@ mod render;
 mod rules_channel;
 mod search;
 mod security;
+pub(crate) mod startup_cache;
 mod selection;
 mod server_settings;
 mod smooth_scroll;
@@ -314,6 +315,7 @@ pub struct Workspace {
     chat_focus: gpui::FocusHandle,
     message_edits: HashMap<String, chat::EditingMessage>,
     context_menu: Option<menus::ContextMenu>,
+    popup_outside_press: Option<menus::OutsidePress>,
     image_viewer: Option<image_viewer::Opened>,
     media_player: Option<media_player::Opened>,
     delete_pending: bool,
@@ -355,6 +357,8 @@ pub struct Workspace {
     restore_pending: bool,
     restore_server_hint: bool,
     startup_layout: Option<channel_layout::StartupLayoutRequest>,
+    startup_history: Option<startup_cache::Chat>,
+    startup_preview: Option<std::sync::Arc<startup_cache::Snapshot>>,
     restore_retry: bool,
     account_avatar: Option<Arc<RenderImage>>,
     account_mini_details: Option<postline_core::Profile>,
@@ -364,6 +368,8 @@ pub struct Workspace {
     media_scheduler: media_scheduler::Scheduler,
     media_anchors: media_transition::Registry,
     profile_cards: HashMap<String, Entity<modals::ProfileCard>>,
+    server_profiles: HashMap<(String, String), profiles::CachedServerProfile>,
+    server_profile_epoch: u64,
     profile_editor: Option<profiles::ProfileEditor>,
     profile_popover: Option<profiles::ProfilePopover>,
     author_avatars: HashMap<String, Option<String>>,
@@ -428,9 +434,13 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(api: Api, proxy_settings: postline_core::ProxySettings, runtime: Handle, background: BackgroundGateway, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let restore_server_hint = crate::accounts::selected(&api).ok().flatten()
+        let selected_account = crate::accounts::selected(&api).ok().flatten();
+        let restore_server_hint = selected_account.as_ref()
             .and_then(|account| crate::navigation::load(&api, &account.user_id).ok().flatten())
             .is_some_and(|nav| nav.server_id.is_some());
+        let startup_preview = selected_account.as_ref()
+            .and_then(|account| startup_cache::preview(&api, &account.user_id))
+            .map(std::sync::Arc::new);
         let workspace = cx.entity();
         let handle = window.window_handle();
         let window_keystrokes = cx.observe_keystrokes(move |view, event, window, cx| {
@@ -600,6 +610,7 @@ impl Workspace {
             chat_focus: cx.focus_handle(),
             message_edits: HashMap::new(),
             context_menu: None,
+            popup_outside_press: None,
             image_viewer: None,
             media_player: None,
             delete_pending: false,
@@ -641,6 +652,8 @@ impl Workspace {
             restore_pending: true,
             restore_server_hint,
             startup_layout: None,
+            startup_history: None,
+            startup_preview,
             restore_retry: false,
             account_avatar: None,
             account_mini_details: None,
@@ -650,6 +663,8 @@ impl Workspace {
             media_anchors: Default::default(),
             media_scheduler: Default::default(),
             profile_cards: HashMap::new(),
+            server_profiles: HashMap::new(),
+            server_profile_epoch: 0,
             profile_editor: None,
             profile_popover: None,
             author_avatars: HashMap::new(),
@@ -746,11 +761,13 @@ impl Workspace {
             }
         }
 
-        // This subscribes a new UI receiver to the same background Gateway.
-        // BackgroundGateway::attach will NOT restart an existing network session.
-        // Tasks spawned into the destroyed Window cannot finish. Clear their
-        // loading flags before scheduling the replacement HTTP requests.
+        // Reset window-scoped requests before reattaching so the presence
+        // snapshot can invalidate cached data and start a replacement request.
         self.home.reset_window_tasks();
+        self.members_loading = false;
+        self.channels_pending = false;
+        self.layout_refreshing = false;
+        self.layout_refresh_queued = false;
         if self.session.is_some() {
             self.start_global_presence(window, cx);
             // Authoritative HTTP snapshots close gaps while no UI receiver
@@ -759,27 +776,21 @@ impl Workspace {
             self.refresh_home(window, cx);
         }
         if let Some(channel_id) = self.channel.as_ref().map(|c| c.id.clone()) {
-            self.start_channel_watcher(channel_id, window, cx);
+            self.start_channel_watcher(channel_id, None, window, cx);
         }
         self.resume_floating_voice_chat(window, cx);
         // Pending window-scoped operations no longer have completion callbacks.
         // Reset their busy indicators rather than leaving controls locked.
         self.server_action_pending = false;
         self.invite_pending = false;
-        self.members_loading = false;
-        self.channels_pending = false;
-        self.layout_refreshing = false;
-        self.layout_refresh_queued = false;
         // Requests bound to the destroyed window cannot complete. Restart
         // their state synchronization on the replacement native window.
         self.security.loading = false;
         self.account_settings.loading = false;
         if self.session.is_some() {
             self.start_home_refresh(window, cx);
-            if self.server.is_some() {
-                self.reload_layout(None, window, cx);
-                self.refresh_server_members(cx);
-            }
+            // Presence attachment already queues Connected for an existing
+            // worker. That handler reconciles layout and members for this window.
         } else if !self.account_add_mode {
             // A keyring restore is window-scoped. If X was pressed during a
             // switch, its completion task was cancelled with the old window.
@@ -1005,6 +1016,10 @@ impl Workspace {
         &mut self, server_id: &str, scope: &str,
         window: &mut Window, cx: &mut Context<Self>,
     ) {
+        if matches!(scope, "removed" | "members" | "permissions") {
+            self.server_profile_epoch = self.server_profile_epoch.wrapping_add(1);
+            self.server_profiles.retain(|(server, _), _| server != server_id);
+        }
         if scope == "removed" {
             self.apply_server_removal(server_id, window, cx);
             self.refresh_server_list(window, cx);
@@ -1241,6 +1256,10 @@ impl Workspace {
 
     fn open_server_chooser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.server_action_pending || self.session.is_none() {
+            return;
+        }
+        if self.modal.as_ref().is_some_and(|modal| matches!(modal.content, modals::ModalContent::ServerAction)) {
+            self.close_modal(window, cx);
             return;
         }
         self.server_action_drafts = Default::default();
@@ -1720,7 +1739,7 @@ impl Workspace {
         }
     }
 
-    /// Persist only navigation metadata, never messages, tokens or draft content.
+    /// Persist navigation and the bounded startup cache for saved sessions.
     /// This runs on account switches and native window close, not in `render` or
     /// on each scroll event. A failed disk write leaves the older snapshot intact.
     pub(crate) fn persist_navigation(&mut self) {
@@ -1753,6 +1772,20 @@ impl Workspace {
             settings_tab,
             bookmarks,
         };
+        if self.security.saved {
+            let chat = self.channel.as_ref().filter(|_| self.live && !self.history.browsing_history())
+                .map(|channel| startup_cache::Chat::latest(
+                    channel.id.clone(), channel.name.clone(), self.history.timeline.items(), self.history.has_older(),
+                ));
+            if let Some(session) = self.session.as_ref() {
+                if let Err(error) = startup_cache::save(
+                    &self.api, session, self.home.snapshot(), chat, &self.servers, &self.channels,
+                    self.channel.as_ref().map(|channel| channel.id.as_str()),
+                ) {
+                    eprintln!("Postline startup cache: {error:#}");
+                }
+            }
+        }
         if let Err(error) = crate::navigation::save(&self.api, &user_id, state) {
             eprintln!("Postline: cannot persist account navigation: {error:#}");
         }
@@ -1769,7 +1802,7 @@ impl Workspace {
             };
             (channel, position)
         }).collect();
-        self.home.view = if state.friends { home::HomeView::Friends } else { home::HomeView::Chats };
+        self.home.view = home::HomeView::Friends;
         if let Some(server) = state.server_id.as_ref().and_then(|id| {
             self.servers.iter().find(|server| &server.id == id).cloned()
         }) {
@@ -1794,6 +1827,7 @@ impl Workspace {
     }
 
     fn clear_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_mini_profile_now(window, cx);
         self.chat_picker = None;
         self.media_scheduler.clear(media_player::Surface::History);
         self.pending_message_jump = None;
@@ -1913,6 +1947,16 @@ impl Workspace {
     }
 
     fn select_channel(&mut self, channel: Channel, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_channel_with_watcher(channel, None, window, cx);
+    }
+
+    fn select_channel_with_watcher(
+        &mut self,
+        channel: Channel,
+        startup: Option<crate::background::StartupChannel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if channel.is_rules() {
             self.open_rules_channel(window, cx);
             return;
@@ -1926,11 +1970,17 @@ impl Workspace {
         self.channel = Some(channel);
         self.restore_composer_draft(window, cx);
         self.connection = postline_core::locale::Text::key("app.connecting");
-        self.start_channel_watcher(id, window, cx);
+        self.start_channel_watcher(id, startup, window, cx);
         cx.notify();
     }
 
-    fn start_channel_watcher(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_channel_watcher(
+        &mut self,
+        id: String,
+        startup: Option<crate::background::StartupChannel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.session.clone() else { return; };
         let revision = self.channel_revision;
         // Window attachment only: network worker and timeline cache survive X.
@@ -1938,8 +1988,11 @@ impl Workspace {
         let server_id = self.server.as_ref().map(|server| server.id.clone());
         let mut first_snapshot = gpui::postline_perf::timer();
         let (cached, mut receiver) = self.background.attach_channel(
-            self.api.clone(), session, id, server_id, crate::background::ChannelView::Main,
+            self.api.clone(), session, id, server_id, crate::background::ChannelView::Main, startup,
         );
+        let startup_history = self.startup_history.take().filter(|chat| {
+            chat.channel_id == watched_id && (self.server.is_some() || !self.home.dms_from_disk)
+        });
         if let Some(history) = cached {
             // Apply the account-scoped, live snapshot before the first paint.
             // Deltas arriving after attachment are queued for the watcher.
@@ -1947,6 +2000,12 @@ impl Workspace {
             gpui::postline_perf::record_since("navigation.cached_snapshot", first_snapshot.take());
             gpui::postline_perf::first_history();
             self.finish_startup_prefetch(window, cx);
+        } else if let Some(chat) = startup_history {
+            self.history.reset(chat.history);
+            if let Some(bookmark) = self.positions.get(&watched_id).copied() {
+                self.restore_history_scroll(bookmark);
+            }
+            gpui::postline_perf::mark("startup.disk_history");
         }
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = receiver.recv().await {

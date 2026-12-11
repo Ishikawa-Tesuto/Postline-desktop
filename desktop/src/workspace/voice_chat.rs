@@ -218,7 +218,7 @@ impl Workspace {
         let generation = self.voice_chat.generation;
         let account_revision = self.account_revision;
         let (cached, mut receiver) = self.background.attach_channel(
-            self.api.clone(), session, id, self.voice_chat.server_id.clone(), ChannelView::VoiceChat,
+            self.api.clone(), session, id, self.voice_chat.server_id.clone(), ChannelView::VoiceChat, None,
         );
         if let Some(history) = cached {
             if !self.apply_voice_chat_event(GatewayEvent::Snapshot(history), window, cx) { return; }

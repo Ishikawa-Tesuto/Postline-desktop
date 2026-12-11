@@ -243,6 +243,15 @@ impl Workspace {
         let Some(channel) = self.channel_id_on_surface(surface).map(str::to_owned) else {
             return;
         };
+        if self.popup_closed_on_press(super::menus::PopupTrigger::ChatPicker(surface), anchor) {
+            return;
+        }
+        if self.chat_picker.as_ref().is_some_and(|picker| {
+            picker.surface == surface && picker.channel == channel && !picker.motion.closing()
+        }) {
+            self.close_chat_picker(true, window, cx);
+            return;
+        }
         let query = cx.new(|cx| InputState::new(window, cx).placeholder(tr("picker.search")));
         cx.subscribe(&query, |view, input, event: &InputEvent, cx| {
             if !matches!(event, InputEvent::Change) {
@@ -625,7 +634,10 @@ impl Workspace {
                     .h(height)
                     .p(style.padding)
                     .gap_2()
-                    .on_mouse_down_out(cx.listener(|view, _: &gpui::MouseDownEvent, window, cx| {
+                    .on_mouse_down_out(cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
+                        if let Some(picker) = &view.chat_picker {
+                            view.note_popup_outside_press(super::menus::PopupTrigger::ChatPicker(picker.surface), event.position);
+                        }
                         view.close_chat_picker(false, window, cx);
                     }))
                     .on_key_down(cx.listener(

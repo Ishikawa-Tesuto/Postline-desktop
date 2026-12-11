@@ -120,6 +120,7 @@ pub(crate) fn save(api: &Api, user_id: &str, mut state: Navigation) -> Result<()
 }
 
 pub(crate) fn forget(api: &Api, user_id: &str) -> Result<()> {
+    crate::workspace::startup_cache::forget(api, user_id);
     let path = path()?;
     let mut registry = load_at(&path)?;
     registry.entries.retain(|entry| !(entry.api == api.credential_key() && entry.user_id == user_id));

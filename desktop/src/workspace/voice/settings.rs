@@ -895,7 +895,7 @@ impl Workspace {
                 }))
             })
         });
-        self.show_context_menu(MenuKind::VoiceDevices, menu, position, window, cx);
+        self.show_context_menu(MenuKind::VoiceDevices { input: matches!(direction, Direction::Input) }, menu, position, window, cx);
     }
 
     fn voice_device_field(&self, direction: Direction, cx: &mut Context<Self>) -> impl gpui::IntoElement {
@@ -983,7 +983,7 @@ impl Workspace {
                 })
                 .child(div().flex().justify_end().child(
                     controls::labelled_action("refresh-voice-devices",
-                        if state.refreshing { tr("common.loading") } else { tr("common.refresh") })
+                        if state.refreshing && !state.devices_scanned { tr("common.loading") } else { tr("common.refresh") })
                         .disabled(state.refreshing || busy)
                         .on_click(cx.listener(|view, _, _, cx| view.refresh_voice_devices(cx))),
                 ))

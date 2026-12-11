@@ -195,9 +195,9 @@ pub(super) fn message_text(
                     {
                         return;
                     }
-                    let byte = hit_layout
-                        .index_for_position(event.position)
-                        .unwrap_or_else(|byte| byte);
+                    let Ok(byte) = hit_layout.index_for_position(event.position) else {
+                        return;
+                    };
                     let endpoint = Endpoint { id, byte };
                     let anchor = if event.modifiers.shift {
                         history.selection.as_ref().map_or(endpoint, |selection| selection.anchor)

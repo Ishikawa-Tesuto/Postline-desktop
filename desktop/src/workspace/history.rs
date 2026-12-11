@@ -1,10 +1,58 @@
 //! Paginated message history shared by the main chat and the voice popout.
 use std::cell::RefCell;
-use gpui::{px, Context, ListAlignment, ListOffset, ListState, Pixels};
+use gpui::{point, px, Context, ListAlignment, ListOffset, ListState, Pixels, Point, Size};
+use gpui_component::scroll::ScrollbarHandle;
 use postline_core::{Api, Delta, History, Session, Timeline, TimelineChange};
 
 use crate::locale::tr;
 use super::{selection::Selection, Workspace};
+
+/// Keep the thumb size independent of rows being measured during paint.
+/// Dragging still maps to GPUI's current scrolling range.
+#[derive(Clone)]
+pub(super) struct HistoryScrollbar(pub(super) ListState);
+
+impl HistoryScrollbar {
+    fn extent(&self) -> Pixels {
+        let viewport = self.0.viewport_bounds().size.height;
+        (px(self.0.item_count() as f32 * 64.) - viewport).max(viewport * 0.25)
+    }
+
+    fn measured_extent(&self) -> Pixels {
+        self.0.max_offset_for_scrollbar().height
+    }
+}
+
+impl ScrollbarHandle for HistoryScrollbar {
+    fn offset(&self) -> Point<Pixels> {
+        let measured = self.measured_extent();
+        let fraction = if measured > px(0.) {
+            (self.0.scroll_px_offset_for_scrollbar().y / measured).clamp(-1., 0.)
+        } else {
+            0.
+        };
+        point(px(0.), self.extent() * fraction)
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        let extent = self.extent();
+        if extent > px(0.) {
+            let fraction = (offset.y / extent).clamp(-1., 0.);
+            self.0.set_offset_from_scrollbar(point(px(0.), self.measured_extent() * fraction));
+        }
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        let mut size = self.0.viewport_bounds().size;
+        if self.measured_extent() > px(0.) {
+            size.height += self.extent();
+        }
+        size
+    }
+
+    fn start_drag(&self) { self.0.scrollbar_drag_started(); }
+    fn end_drag(&self) { self.0.scrollbar_drag_ended(); }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HistoryView {

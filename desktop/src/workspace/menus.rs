@@ -19,8 +19,46 @@ pub(super) enum MenuKind {
     ChannelList(String),
     ChannelListBackground,
     DirectMessage(String),
-    VoiceDevices,
-    VoiceParticipant,
+    VoiceDevices { input: bool },
+    VoiceParticipant(String),
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum PopupTrigger {
+    Context(MenuKind),
+    ChatPicker(super::media_player::Surface),
+    Profile(bool),
+}
+
+pub(super) struct OutsidePress {
+    trigger: PopupTrigger,
+    position: Point<Pixels>,
+    when: std::time::Instant,
+}
+
+impl OutsidePress {
+    fn matches(&self, trigger: &PopupTrigger, position: Point<Pixels>) -> bool {
+        &self.trigger == trigger
+            && self.when.elapsed() < std::time::Duration::from_secs(1)
+            && (self.position.x - position.x).abs() <= gpui::px(8.)
+            && (self.position.y - position.y).abs() <= gpui::px(8.)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, px};
+
+    #[test]
+    fn outside_press_cancels_only_the_matching_popup_activation() {
+        let trigger = || PopupTrigger::Context(MenuKind::VoiceDevices { input: true });
+        let position = point(px(100.), px(40.));
+        let press = OutsidePress { trigger: trigger(), position, when: std::time::Instant::now() };
+        assert!(press.matches(&trigger(), position));
+        assert!(!press.matches(&trigger(), point(px(100.), px(58.))));
+        assert!(!press.matches(&PopupTrigger::Context(MenuKind::VoiceDevices { input: false }), position));
+    }
 }
 
 pub(super) struct ContextMenu {
@@ -59,6 +97,13 @@ impl ContextMenu {
 }
 
 impl Workspace {
+    pub(super) fn note_popup_outside_press(&mut self, trigger: PopupTrigger, position: Point<Pixels>) {
+        self.popup_outside_press = Some(OutsidePress { trigger, position, when: std::time::Instant::now() });
+    }
+
+    pub(super) fn popup_closed_on_press(&mut self, trigger: PopupTrigger, position: Point<Pixels>) -> bool {
+        self.popup_outside_press.take().is_some_and(|press| press.matches(&trigger, position))
+    }
     pub(super) fn profile_context_item(
         &self,
         target: super::profiles::ProfileTarget,
@@ -98,6 +143,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.popup_closed_on_press(PopupTrigger::Context(kind.clone()), position) {
+            return;
+        }
+        if self.context_menu.as_ref().is_some_and(|menu| menu.kind == kind && !menu.closing()) {
+            self.close_context_menu(window, cx);
+            return;
+        }
         self.dismiss_context_menu_now(window, cx);
         self.dismiss_account_popup_now(window, cx);
         self.dismiss_folder_popup_now(window, cx);
@@ -106,6 +158,7 @@ impl Workspace {
         let restore_focus = window.focused(cx);
         popup.focus_handle(cx).focus(window);
         let view = cx.entity().downgrade();
+        let dismiss_kind = kind.clone();
         let dismiss = window.subscribe(&popup, cx, move |popup, _: &DismissEvent, window, cx| {
             let _ = view.update(cx, |view, cx| {
                 if view
@@ -113,6 +166,9 @@ impl Workspace {
                     .as_ref()
                     .is_some_and(|menu| menu.popup == popup)
                 {
+                    if let Some(position) = popup.read(cx).outside_press() {
+                        view.note_popup_outside_press(PopupTrigger::Context(dismiss_kind.clone()), position);
+                    }
                     view.close_context_menu(window, cx);
                 }
             });
@@ -193,7 +249,7 @@ impl Workspace {
             )
             .with_priority(if self.image_viewer.is_some() {
                 6
-            } else if menu.kind == MenuKind::VoiceDevices {
+            } else if matches!(menu.kind, MenuKind::VoiceDevices { .. }) {
                 3
             } else {
                 1

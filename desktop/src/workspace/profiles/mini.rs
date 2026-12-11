@@ -7,6 +7,7 @@ use crate::workspace::motion::Motion;
 use gpui::{
     actions, AnyElement, App, EntityId, FocusHandle, KeyBinding, Pixels, Point, Subscription,
 };
+use gpui_component::input::{Input, InputEvent};
 
 const CONTEXT: &str = "PostlineMiniProfile";
 actions!(mini_profile, [DismissMiniProfile]);
@@ -26,9 +27,13 @@ pub(in crate::workspace) struct MiniProfile {
     previous: Option<FocusHandle>,
     motion: Motion,
     sequence: u64,
+    message_input: Option<Entity<InputState>>,
+    message_pending: bool,
+    message_error: Option<String>,
     // Dropped on close; reopening profiles must not accumulate observers.
     _subscription: Subscription,
     _activation: Subscription,
+    _message_subscription: Option<Subscription>,
 }
 
 impl Workspace {
@@ -88,7 +93,16 @@ impl Workspace {
         let user = target.user.clone();
         let mut scope = ProfileScope::new(server.clone());
         scope.selected = server.is_some();
-        scope.loading = scope.selected;
+        let scope_key = server.as_ref().map(|(id, _)| (id.clone(), user.clone()));
+        let fresh = scope_key.as_ref().and_then(|key| self.server_profiles.get(key))
+            .is_some_and(|cached| cached.apply(&mut scope));
+        if let Some(member) = &scope.member {
+            card.update(cx, |card, cx| {
+                card.name_override = member.nickname.clone();
+                cx.notify();
+            });
+        }
+        scope.loading = scope.selected && !fresh;
         self.mini_profile_sequence += 1;
         let sequence = self.mini_profile_sequence;
         let revision = self.account_revision;
@@ -103,6 +117,19 @@ impl Workspace {
                 view.expand_mini_profile(false, window, cx)
             },
         );
+        let message_input = (target.user != session.user.id).then(|| {
+            let name = self.global_author_name(&user, cx)
+                .or_else(|| self.home.known_user_name(&user)).unwrap_or(&user);
+            let placeholder = crate::locale::tf!("profiles.message_user", user = name);
+            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+        });
+        let message_subscription = message_input.as_ref().map(|input| {
+            cx.subscribe_in(input, window, |view, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    view.send_mini_profile_message(window, cx);
+                }
+            })
+        });
         self.mini_profile = Some(MiniProfile {
             target,
             card: card.clone(),
@@ -113,12 +140,18 @@ impl Workspace {
             focus,
             previous,
             sequence,
+            message_input,
+            message_pending: false,
+            message_error: None,
             motion: Style::get(Kind::Popover, cx).motion(cx),
             _subscription: subscription,
             _activation: activation,
+            _message_subscription: message_subscription,
         });
         self.refresh_profile_card(user.clone(), card, session.clone(), cx);
-        if let Some((server, _)) = server {
+        if let Some((server, _)) = server.filter(|_| !fresh) {
+            let key = (server.clone(), user.clone());
+            let epoch = self.server_profile_epoch;
             let api = self.api.clone();
             let task = self.runtime.spawn(async move {
                 let (member, roles) = tokio::try_join!(
@@ -133,6 +166,10 @@ impl Workspace {
                     if view.account_revision != revision {
                         return;
                     }
+                    let current = view.server_profile_epoch == epoch;
+                    if let (Ok((member, roles)), true) = (&result, current) {
+                        view.remember_server_profile(key, CachedServerProfile::new(member.clone(), roles.clone()));
+                    }
                     let Some(mini) = view
                         .mini_profile
                         .as_mut()
@@ -141,6 +178,10 @@ impl Workspace {
                         return;
                     };
                     mini.scope.loading = false;
+                    if !current {
+                        cx.notify();
+                        return;
+                    }
                     match result {
                         Ok((member, roles)) => {
                             mini.card.update(cx, |card, cx| {
@@ -219,11 +260,76 @@ impl Workspace {
             return;
         };
         let target = mini.target.clone();
+        let mut scope = mini.scope.clone();
+        scope.loading = false;
         self.dismiss_mini_profile_now(window, cx);
-        self.show_profile(target, window, cx);
+        self.open_profile(target, true, Some(scope), window, cx);
         if edit {
             self.open_profile_editor(window, cx);
         }
+    }
+
+    fn send_mini_profile_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(mini), Some(session)) = (self.mini_profile.as_mut(), self.session.clone()) else { return; };
+        let Some(input) = &mini.message_input else { return; };
+        if mini.message_pending || mini.motion.closing() { return; }
+        let content = input.read(cx).value().trim().to_owned();
+        if content.is_empty() { return; }
+        if content.chars().count() > super::super::MESSAGE_LIMIT {
+            mini.message_error = Some(crate::locale::tf!("app.messages_can_be_up_to_characters",
+                limit = crate::locale::number(super::super::MESSAGE_LIMIT as u64)));
+            cx.notify();
+            return;
+        }
+        mini.message_error = None;
+        mini.message_pending = true;
+        let sequence = mini.sequence;
+        let user = mini.target.user.clone();
+        let revision = self.account_revision;
+        let api = self.api.clone();
+        let request_session = session.clone();
+        let existing = self.home.direct_with(&user);
+        let task = self.runtime.spawn(async move {
+            match existing {
+                Some(dm) => Ok(dm),
+                None => api.open_dm(&request_session, &user).await,
+            }
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|result| result);
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.account_revision != revision { return; }
+                match result {
+                    Ok(dm) => {
+                        let channel = dm.id.clone();
+                        view.home.remember_dm(dm);
+                        let outgoing = super::super::drafts::Outgoing {
+                            nonce: super::super::drafts::next_nonce(),
+                            content,
+                            embeds: Vec::new(),
+                            media: Vec::new(),
+                            sticker_id: None,
+                            reply_to: None,
+                            sending: true,
+                            error: None,
+                        };
+                        view.outbox.entry(channel.clone()).or_default().push(outgoing.clone());
+                        view.start_outgoing_request(session, channel, outgoing, cx);
+                        if view.mini_profile.as_ref().is_some_and(|mini| mini.sequence == sequence) {
+                            view.dismiss_mini_profile_now(window, cx);
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(mini) = view.mini_profile.as_mut().filter(|mini| mini.sequence == sequence) {
+                            mini.message_pending = false;
+                            mini.message_error = Some(error.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
     }
 
     pub(in crate::workspace) fn mini_profile_layer(
@@ -312,14 +418,6 @@ impl Workspace {
                                         .child(bio),
                                 )
                             })
-                            .when(scope.loading, |body| {
-                                body.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(colors.muted_foreground)
-                                        .child(tr("common.loading")),
-                                )
-                            })
                             .children(scope.error.iter().map(|error| {
                                 div()
                                     .text_xs()
@@ -352,6 +450,12 @@ impl Workspace {
                             }),
                     ),
             )
+            .when_some(mini.message_input.as_ref(), |body, input| {
+                body.child(div().px(style.padding).pb(style.padding).flex_shrink_0()
+                    .child(Input::new(input).disabled(mini.message_pending))
+                    .children(mini.message_error.iter().map(|error|
+                        div().mt_1().text_xs().text_color(colors.danger).child(error.clone()))))
+            })
             .when(own, |body| {
                 body.child(
                     div().absolute().top_2().right_2().child(

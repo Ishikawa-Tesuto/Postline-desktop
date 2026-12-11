@@ -90,27 +90,33 @@ Windows: use `-o perf-unit-tests.exe` and `./perf-unit-tests.exe`.
 
 The initial window renders a small themed restoration surface, not sign-in fields, while the selected account's credential is checked. Missing credentials, a rejected session or a restore error return to the existing sign-in screen (including retry on recoverable errors). Successful verification goes straight to the authenticated workspace. This is not offline authentication: token refresh and server list loading still run as before. No credentials or message history are written to new files. Explicit sign-out and adding an account still use the normal sign-in UI.
 
-The existing account-scoped hot-channel cache (normally four retained streams, up to 200 messages per stream) is reused. A ready snapshot and the receiver for subsequent events are attached under one state lock. Apply that snapshot synchronously before the next paint, rather than displaying an empty list until the async watcher runs. The normal watcher and permission invalidation remain active; no extra connections or disk history cache are added. Cold channels still need the network. Re-selecting an already active, live text channel/DM from the list leaves its scroll and draft alone. Other refresh paths remain available.
+The account-scoped cache retains up to eight recently used streams and up to
+200 messages per stream. The workspace attaches a ready snapshot and its event
+receiver under one lock and applies it before the next paint. The normal
+watcher and permission invalidation remain active. Cold channels still need
+the network. Re-selecting an already active, live text channel or DM keeps its
+scroll and draft.
 
 For a comparison, open two text channels, wait for both initial histories, then alternate between them 20 times. Do the same for DMs; reopen the voice popout on an already loaded chat. Check `navigation.cached_snapshot` and `navigation.channel_setup`. The former is synchronous cache attachment and application time, not measured on-screen latency. Compare CPU/RAM against P0; use the existing cold-launch scenario separately. Test startup with a valid saved account, no account, an expired/revoked session, a temporary network failure and a manual sign-out. Verify scroll anchors, drafts, unread state, live edits/deletes and access revocation while switching channels. Rust compilation and GPUI visual tests are required on a target machine.
 
 
 ## P1C: direct workspace startup and presentation tail
 
-The initial window uses the workspace's themed panel geometry, not a separate
-login/restoring screen. This is a noninteractive shell until the credential is
-verified and the authoritative server list is received; no cached private content
-or fake Session is shown. Missing/rejected credentials and restore failures still
-use the normal sign-in/error path. No new disk cache or credential format.
+The initial window uses the workspace's themed panel geometry. A matching local
+snapshot can fill the shell from the first render. The preview has no chat
+actions while the client verifies the credential and fetches the authoritative
+server list. Missing or rejected credentials still lead to the normal sign-in
+screen.
 
-On a cold restore with a saved server ID, after token refresh and account-ID
-verification, start channels/categories in parallel with the server list. The
-normal layout reconciliation consumes that task only for the server returned by
-the authoritative list and selected by restored navigation; unused tasks abort.
-The layout task does not delay opening the workspace. Gateway reconnect and
-mutation reconciliation still run, and subscription precedes message history.
-`startup.session_verified`, `startup.layout_request_started` and
-`startup.layout_request_reused` identify these stages; not physical frame times.
+On cold restore, after token refresh and account-ID verification, fetch the
+saved server's layout and start the saved channel's Gateway watcher in parallel
+with the server list. Consume the watcher only after the server and selected
+channel resolve in the authoritative lists. Cancel it if the selection changes
+or the server layout is unavailable. The watcher still subscribes before
+requesting message history and delivers edits after the snapshot in order.
+The `startup.channel_request_reused` marker distinguishes the prestarted
+watcher from a new connection. Compare `startup.session_verified` to the first
+history mark and inspect the network spans to see which request gated the result.
 
 GPUI's unchanged-scene presentation tail after input defaults to 100 ms (was
 1000 ms). `POSTLINE_PRESENT_KEEPALIVE_MS=1000` restores the previous behavior
@@ -128,6 +134,23 @@ Repeat idle CPU/RSS measurements with `POSTLINE_PERF` off and on, after waiting
 window; repeat with keepalive 1000 and 100. Test rapid scrolling, input, modals,
 media, Wayland/X11 and Windows before deciding whether to change the tail further.
 There is no claim that the 100 ms tail alone reduces steady-state idle CPU.
+
+## Reopening from the shortcut
+
+Close the main window while Postline is running in the tray, then launch the
+same executable again. The launcher forwards the request before starting
+Tokio or reading the saved language. Its `startup.existing_instance_ack` mark
+measures IPC acknowledgement. The existing process reports
+`startup.warm_window` for native window creation and workspace reattachment.
+The workspace and live channel history stay in the original process.
+
+After a full process exit, the client can show a read-only preview of Home,
+servers and the last chat from disk. The cache holds up to 100 recent messages,
+is capped at 2 MiB and is matched to the local account and API for the preview.
+The server-verified session and fresh channel or DM list are required before
+using cached history in the interactive workspace. The Gateway snapshot then
+replaces the cached page. `startup.disk_history` marks the history handoff to
+that workspace.
 
 
 ## P3A: reversible motion

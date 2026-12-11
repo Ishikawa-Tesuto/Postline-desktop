@@ -495,7 +495,7 @@ impl Workspace {
                 ParticipantAction::CopyId,
             ))
         });
-        self.show_context_menu(MenuKind::VoiceParticipant, menu, position, window, cx);
+        self.show_context_menu(MenuKind::VoiceParticipant(user.to_owned()), menu, position, window, cx);
     }
 
     fn participant_volume(&self, user: &str) -> u8 {

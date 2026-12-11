@@ -201,7 +201,7 @@ struct ProfileReply {
     user: Profile,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Relationship {
     pub user_id: String,
@@ -218,7 +218,7 @@ impl Relationship {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RelationshipType {
     Friend,
@@ -247,7 +247,7 @@ where
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectMessage {
     pub id: String,
@@ -282,7 +282,7 @@ pub struct DirectMessage {
     pub last_message_at: Option<i64>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DmFolder {
     pub id: String,
@@ -297,7 +297,7 @@ pub struct DmPreferences {
     pub folder_id: Option<String>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Recipient {
     pub avatar_url: Option<String>,
@@ -349,7 +349,7 @@ impl Recipient {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Server {
     pub id: String,
@@ -626,7 +626,7 @@ pub struct ChannelOverwrite {
     pub deny: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct History {
     pub items: Vec<Message>,
     /// Whether a lookahead row confirmed more messages in the requested

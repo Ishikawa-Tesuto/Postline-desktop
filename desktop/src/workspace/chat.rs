@@ -439,7 +439,7 @@ impl Workspace {
             .overflow_hidden().children(entries.iter().enumerate().filter_map(|(index, entry)| {
                 let message = outgoing_message(self, history_view, entry)?;
                 Some(message_row(&view, self, &message, history.timeline.items().len() + index, surface,
-                    (width > px(0.)).then_some(width), false, visible.clone(), media.row(), Some(entry), cx))
+                    (width > px(0.)).then_some(width), false, visible.clone(), media.row(), Some(entry), None, cx))
             }));
         // Do not move the reader to the latest history on send. Keep the
         // optimistic rows in a bounded panel until the newest page is reached.
@@ -456,10 +456,6 @@ impl Workspace {
             .flex_1()
             .min_h(px(0.0))
             .relative()
-            // Let GPUI's virtualized ListState handle the wheel directly.
-            // Its scrollbar range is initially estimated from measured rows;
-            // intercepting the first wheel ticks using that range consumed
-            // input or jumped when more items became measured.
             .child(self.history_list(HistoryView::Main, cx))
             .when(
                 self.history.browsing_history() || self.new_messages_away > 0,
@@ -493,7 +489,10 @@ impl Workspace {
         let row_media = media.clone();
         let state = history.list.clone();
         let bottom_state = state.clone();
-        let scrollbar = Scrollbar::vertical(&state).scrollbar_show(ScrollbarShow::Always);
+        let drag_zones = super::history_drag::DragZones::default();
+        let row_zones = drag_zones.clone();
+        let scrollbar = Scrollbar::vertical(&super::history::HistoryScrollbar(state.clone()))
+            .scrollbar_show(ScrollbarShow::Always);
         let timeline = list_with_width(state, move |index, width, _, cx| {
             row_view.upgrade().and_then(|handle| {
                 let workspace = handle.read(cx);
@@ -501,19 +500,19 @@ impl Workspace {
                 match history.row(index)? {
                     HistoryRow::Message(message_index) => {
                         let message = history.timeline.items().get(message_index)?;
-                        Some(message_row(&handle, workspace, message, message_index, surface, width, unread == Some(message.id), row_sample.clone(), row_media.row(), None, cx))
+                        Some(message_row(&handle, workspace, message, message_index, surface, width, unread == Some(message.id), row_sample.clone(), row_media.row(), None, Some(&row_zones), cx))
                     }
                     HistoryRow::Outgoing(outgoing_index) => {
                         let entry = workspace.history_outgoing(history_view, cx).get(outgoing_index)?;
                         let message = outgoing_message(workspace, history_view, entry)?;
                         Some(message_row(&handle, workspace, &message, history.timeline.items().len() + outgoing_index,
-                            surface, width, false, row_sample.clone(), row_media.row(), Some(entry), cx))
+                            surface, width, false, row_sample.clone(), row_media.row(), Some(entry), Some(&row_zones), cx))
                     }
                     edge => {
                         let older = edge == HistoryRow::OlderGap;
                         let failed = if older { history.older_failed() } else { history.newer_failed() };
-                        Some(history_skeleton(older, failed, live, history_view, account, revision,
-                            row_view.clone(), edge_sample.clone(), cx).into_any_element())
+                        Some(row_zones.protect(div().relative().child(history_skeleton(older, failed, live, history_view, account, revision,
+                            row_view.clone(), edge_sample.clone(), cx))).into_any_element())
                     }
                 }
             }).unwrap_or_else(|| div().into_any_element())
@@ -534,7 +533,6 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, _, _, cx| {
-                    view.history_mut(history_view).drag_scroll.cancel();
                     if view.history_mut(history_view).selection.take().is_some() {
                         cx.notify();
                     }
@@ -542,14 +540,20 @@ impl Workspace {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(move |view, _, _, _| view.finish_selection_drag(history_view)),
+                cx.listener(move |view, _, window, cx| {
+                    if view.finish_history_drag(history_view, window, cx) { cx.stop_propagation(); }
+                    view.finish_selection_drag(history_view);
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(move |view, _, _, _| view.finish_selection_drag(history_view)),
+                cx.listener(move |view, _, window, cx| {
+                    view.finish_history_drag(history_view, window, cx);
+                    view.finish_selection_drag(history_view);
+                }),
             )
             .on_mouse_down(MouseButton::Middle, cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                view.start_history_drag(history_view, event.position.y);
+                view.start_history_drag(history_view, event.position.y, MouseButton::Middle);
                 cx.stop_propagation();
             }))
             .on_mouse_move(cx.listener(move |view, event: &gpui::MouseMoveEvent, window, cx| {
@@ -563,6 +567,7 @@ impl Workspace {
             }))
             .child(timeline)
             .child(scrollbar)
+            .child(self.history_wheel_mask(history_view, drag_zones, cx))
             .child(canvas(|_, _, _| {}, move |_, _, window, cx| {
                 let visible = visible.take();
                 let (older_visible, newer_visible) = edges.replace((false, false));
@@ -733,8 +738,6 @@ impl Workspace {
             .gap_2()
             .px_4()
             .py_3()
-            .border_t_1()
-            .border_color(colors.border)
             .when(editing, |composer| {
                 composer.child(
                     div()
@@ -814,6 +817,13 @@ impl Workspace {
                     .flex()
                     .items_end()
                     .gap_2()
+                    .min_h(px(46.))
+                    .px_2()
+                    .py_1()
+                    .rounded(Theme::global(cx).radius)
+                    .bg(colors.muted)
+                    .border_1()
+                    .border_color(colors.border.opacity(0.65))
                     .when(!editing, |row| {
                         row.child(
                             super::controls::icon_action(
@@ -838,7 +848,7 @@ impl Workspace {
                         )
                     })
                     .child(div().flex_1().min_w(px(0.)).child(
-                        Input::new(input).disabled(pending).suffix(
+                        Input::new(input).appearance(false).focus_bordered(false).disabled(pending).suffix(
                             Button::new("compose-picker").ghost().compact().size(px(26.))
                                 .disabled(pending)
                                 .label("☺").tooltip(tr("picker.open"))
@@ -1636,6 +1646,7 @@ fn message_row(
     visible: Rc<Cell<Option<u64>>>,
     previews: super::media_scheduler::Row,
     outgoing: Option<&super::drafts::Outgoing>,
+    drag_zones: Option<&super::history_drag::DragZones>,
     cx: &App,
 ) -> AnyElement {
     let theme = Theme::global(cx);
@@ -1681,7 +1692,8 @@ fn message_row(
             if message.kind == "system_join" { "messages.system_join" } else { "messages.system_leave" },
             &[("name", actor)],
         );
-        return div().w_full().min_w(px(0.)).flex().flex_col()
+        return div().relative().w_full().min_w(px(0.)).flex().flex_col()
+            .when_some(drag_zones, |row, zones| zones.protect(row))
             .when_some(day_label, |wrapper, label| {
                 wrapper.child(div().w_full().flex().justify_center().py_2().child(
                     div().px_2().py_1().text_xs().rounded(theme.radius)
@@ -1822,6 +1834,10 @@ fn message_row(
     } else {
         attachment_time.clone()
     };
+    let text_drag_layout = text_layout.clone();
+    let has_interactive_content = reply_preview.is_some() || !message.media.is_empty()
+        || !message.embeds.is_empty() || invitation.is_some() || message.sticker_id.is_some()
+        || outgoing.is_some();
     let mut media = message.media.iter().enumerate().map(|(index, media)| {
         let presentation = super::attachments::CardPresentation {
             max_width: bubble_media_width.map(|width| (width - bubble_padding * 2.).max(px(1.))),
@@ -1879,6 +1895,7 @@ fn message_row(
                 .w(px(32.))
                 .flex_shrink_0()
                 .relative()
+                .when_some(drag_zones, |avatar, zones| zones.protect(avatar))
                 .when_some(grouped_time.filter(|_| !bubbles && !visual_media_only), |avatar, time| {
                     avatar.child(div().absolute().right_0().top_0().w(px(46.))
                         .text_right().text_size(px(10.))
@@ -1908,7 +1925,8 @@ fn message_row(
                 .flex_1()
                 .min_w(px(0.0))
                 .when(!bubbles && !grouped, |body| {
-                    body.child(div().flex().items_center().gap_2().child(author_button())
+                    body.child(div().relative().flex().items_center().gap_2().child(author_button())
+                        .when_some(drag_zones, |header, zones| zones.protect(header))
                         .children(timestamp.map(|time| {
                             div().flex_shrink_0().text_xs().text_color(colors.muted_foreground).child(time)
                         })))
@@ -1918,7 +1936,16 @@ fn message_row(
                         .when(bubbles, |wrapper| wrapper.w_full().min_w(px(0.)).flex().items_start()
                             .when(bubble_on_right, |wrapper| wrapper.justify_end()))
                     .child(div()
-                        .min_w(px(0.)).max_w_full()
+                        .relative().min_w(px(0.)).max_w_full()
+                        .when_some(drag_zones, |body, zones| {
+                            if has_interactive_content {
+                                zones.protect(body)
+                            } else if has_text {
+                                zones.protect_text(body, text_drag_layout)
+                            } else {
+                                body
+                            }
+                        })
                         .when(bubbles, |body| {
                             let fraction = if bubble_media_width.is_some() { 0.96 } else { 0.88 };
                             body.max_w(gpui::relative(fraction))
@@ -2014,7 +2041,7 @@ fn message_row(
                         })),
             ),
         )
-        .when(!local, |row| row.child(message_toolbar(workspace, message, surface, menu_view, cx)))
+        .when(!local, |row| row.child(message_toolbar(workspace, message, surface, menu_view, drag_zones, cx)))
         .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| {
             let viewport = window.content_mask().bounds;
             if !local { previews.observe_position(index, bounds, viewport); }
@@ -2065,7 +2092,8 @@ fn message_row(
         .min_w(px(0.0))
         .when_some(day_label, |wrapper, label| {
             wrapper.child(div().w_full().flex().justify_center().py_2().child(
-                div().px_2().py_1().text_xs().rounded(theme.radius)
+                div().relative().px_2().py_1().text_xs().rounded(theme.radius)
+                    .when_some(drag_zones, |badge, zones| zones.protect(badge))
                     .bg(colors.muted).text_color(colors.muted_foreground).child(label)))
         })
         .when(is_first_unread, |wrapper| {
@@ -2080,7 +2108,8 @@ fn message_row(
                     .text_xs()
                     .text_color(colors.danger)
                     .child(div().flex_1().border_t_1().border_color(colors.danger))
-                    .child(tr("messages.unread"))
+                    .child(div().relative().when_some(drag_zones, |label, zones| zones.protect(label))
+                        .child(tr("messages.unread")))
                     .child(div().flex_1().border_t_1().border_color(colors.danger)),
             )
         })
@@ -2108,6 +2137,7 @@ fn message_toolbar(
     message: &Message,
     surface: Surface,
     view: gpui::WeakEntity<Workspace>,
+    drag_zones: Option<&super::history_drag::DragZones>,
     cx: &App,
 ) -> impl IntoElement {
     use crate::server_icons as icons;
@@ -2147,6 +2177,7 @@ fn message_toolbar(
         .id(("message-actions", id))
         .debug_selector(|| "message-actions".into())
         .absolute()
+        .when_some(drag_zones, |toolbar, zones| zones.protect(toolbar))
         .right_4()
         .top(px(-10.))
         .invisible()

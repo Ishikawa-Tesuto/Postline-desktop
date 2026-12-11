@@ -492,13 +492,13 @@ impl Workspace {
             .unwrap_or_else(|| api.credential_key());
         let selected_user_id = selected.as_ref().map(|record| record.user_id.clone());
         let expected_user_id = selected_user_id.clone();
-        let saved_server = selected_user_id.as_deref()
+        let saved_destination = selected_user_id.as_deref()
             .and_then(|id| navigation::load(&api, id).ok().flatten())
-            .and_then(|nav| nav.server_id);
-        self.restore_server_hint = saved_server.is_some();
+            .and_then(|nav| nav.server_id.map(|id| (id, nav.channel_id)));
+        self.restore_server_hint = saved_destination.is_some();
         // Only prefetch on a cold restore. Parked accounts already have their
         // own invalidation stream; don't race an account-switch replay.
-        let startup_server = saved_server.filter(|_| self.account_revision == 0
+        let startup_server = saved_destination.filter(|_| self.account_revision == 0
             && self.background.session().is_none());
         self.login_pending = true;
         self.restore_pending = true;
@@ -511,7 +511,7 @@ impl Workspace {
         cx.spawn_in(window, async move |view, cx| {
             let credential = read.await;
             gpui::postline_perf::record_since("session.keyring_read", keyring_started);
-            let result = match credential {
+            let prepared = match credential {
                 Ok(Some((_, secret))) => match String::from_utf8(secret) {
                     Ok(secret) => runtime
                         .spawn({
@@ -530,16 +530,28 @@ impl Workspace {
                                 gpui::postline_perf::mark("startup.session_verified");
                                 // Start the saved server's authorized layout alongside
                                 // the server list; never wait for it before opening UI.
-                                let startup_layout = startup_server.map(|id| {
+                                let startup_layout = startup_server.map(|(id, channel)| {
                                     gpui::postline_perf::mark("startup.layout_request_started");
                                     super::channel_layout::StartupLayoutRequest::start(
-                                        api.clone(), session.clone(), id,
+                                        api.clone(), session.clone(), id, channel,
                                     )
                                 });
-                                let servers_started = gpui::postline_perf::timer();
-                                let servers = api.servers(&session).await;
-                                gpui::postline_perf::record_since("session.server_list", servers_started);
-                                Ok(Some((session, servers?, startup_layout)))
+                                let servers = tokio::spawn({
+                                    let api = api.clone();
+                                    let session = session.clone();
+                                    async move {
+                                        let timer = gpui::postline_perf::timer();
+                                        let result = api.servers(&session).await;
+                                        gpui::postline_perf::record_since("session.server_list", timer);
+                                        result
+                                    }
+                                });
+                                let cached = tokio::task::spawn_blocking({
+                                    let api = api.clone();
+                                    let session = session.clone();
+                                    move || super::startup_cache::load(&api, &session)
+                                });
+                                Ok(Some((session, servers, startup_layout, cached.await.ok().flatten().map(std::sync::Arc::new))))
                             }
                         })
                         .await
@@ -552,6 +564,18 @@ impl Workspace {
                     "security.the_system_keyring_is_unavailable"
                 ))),
             };
+            let result = match prepared {
+                Ok(Some((session, servers, startup_layout, cached))) => {
+                    let _ = view.update_in(cx, |view, _, cx| {
+                        view.startup_preview = cached.clone();
+                        cx.notify();
+                    });
+                    servers.await.map_err(anyhow::Error::from).and_then(|result| result)
+                        .map(|servers| Some((session, servers, startup_layout, cached)))
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            };
             gpui::postline_perf::record_since("session.restore_request", restore_started);
             let ended = result.as_ref().err().is_some_and(is_unauthorized);
             let missing = matches!(&result, Ok(None));
@@ -560,6 +584,7 @@ impl Workspace {
                     let _ = task.await;
                 }
                 if let Some(user_id) = &selected_user_id {
+                    super::startup_cache::forget(&api, user_id);
                     if let Err(error) = accounts::forget(&api, user_id) {
                         eprintln!("Postline accounts: cannot forget invalid credential: {error:#}");
                     }
@@ -567,7 +592,7 @@ impl Workspace {
             }
             let mut migrated = false;
             if legacy {
-                if let Ok(Some((session, _, _))) = &result {
+                if let Ok(Some((session, _, _, _))) = &result {
                     // Commit the new key and directory BEFORE deleting the old key.
                     let scoped_key = accounts::credential_key(&api, &session.user.id);
                     let wrote = match cx.update(|_, cx| {
@@ -594,10 +619,18 @@ impl Workspace {
             let _ = view.update_in(cx, |view, window, cx| {
                 view.login_pending = false;
                 view.restore_pending = false;
+                view.startup_preview = None;
                 view.saved_accounts = accounts::list(&view.api).unwrap_or_default();
                 match result {
-                    Ok(Some((session, servers, startup_layout))) => {
+                    Ok(Some((session, servers, startup_layout, cached))) => {
                         view.startup_layout = startup_layout;
+                        if let Some(cached) = cached.and_then(|cached| std::sync::Arc::into_inner(cached)) {
+                            view.startup_history = cached.chat;
+                            if let Some(home) = cached.home {
+                                view.home.restore_snapshot(home);
+                                view.home.dms_from_disk = true;
+                            }
+                        }
                         view.open_session(session, servers, true, window, cx);
                         view.security.legacy_credential = legacy && !migrated;
                     }
@@ -684,7 +717,7 @@ impl Workspace {
         // couldn't be read, the speculative task is not used and is aborted.
         self.startup_layout = None;
         // A cached DM can be restored before the HTTP reconciliation finishes.
-        if self.server.is_none() {
+        if self.server.is_none() && !self.home.dms_from_disk {
             if let Some(dm) = self.pending_dm_restore.as_ref()
                 .and_then(|id| self.home.find_dm(id)) {
                 self.select_dm_restored(dm, window, cx);
@@ -887,6 +920,7 @@ impl Workspace {
         let legacy = self.security.legacy_credential;
         let saving = self.security.saving;
         self.clear_session(window, cx);
+        super::startup_cache::forget(&self.api, &user_id);
         self.notice = Some(tr("security.your_session_has_ended_sign_in_again").into());
         self.login_pending = true;
         if !saving {
@@ -946,6 +980,8 @@ impl Workspace {
         self.cancel_media_previews();
         self.startup_prefetch = Default::default();
         self.startup_layout = None;
+        self.startup_history = None;
+        self.startup_preview = None;
         self.restore_server_hint = false;
         self.title_history = Default::default();
         self.message_edits.clear();
@@ -1023,6 +1059,8 @@ impl Workspace {
         self.account_mini_loading = false;
         let old_images = std::mem::replace(&mut self.image_cache, super::people::new_cache());
         self.profile_cards.clear();
+        self.server_profiles.clear();
+        self.popup_outside_press = None;
         self.panel_drag = None;
         self.servers.clear();
         self.server_icons.clear();
@@ -1139,7 +1177,7 @@ impl Workspace {
         )
         .when(!has_other_devices, |card| {
             card.child(div().text_sm().text_color(colors.muted_foreground).child(
-                if self.security.loading {
+                if self.security.loading && self.security.last_sessions_fetch.is_none() {
                     tr("security.loading_sessions")
                 } else {
                     tr("security.no_other_devices")

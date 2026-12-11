@@ -84,7 +84,8 @@ impl Workspace {
             self.title_history.replaying = true;
             let opened = match next {
                 Destination::Home { friends } => {
-                    if friends { self.show_friends(window, cx); } else { self.show_home(window, cx); }
+                    let page = if friends { HomeView::Friends } else { HomeView::Chats };
+                    self.show_home_view(page, window, cx);
                     true
                 }
                 Destination::Dm(id) => {

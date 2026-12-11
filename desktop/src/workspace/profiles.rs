@@ -44,6 +44,7 @@ impl ProfileTarget {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct ProfileScope {
     pub(super) server: Option<(String, String)>,
     pub(super) selected: bool,
@@ -52,6 +53,24 @@ pub(super) struct ProfileScope {
     loading: bool,
     changing: bool,
     error: Option<String>,
+}
+
+pub(super) struct CachedServerProfile {
+    member: ServerProfile,
+    roles: Vec<Role>,
+    fetched_at: std::time::Instant,
+}
+
+impl CachedServerProfile {
+    pub(super) fn new(member: ServerProfile, roles: Vec<Role>) -> Self {
+        Self { member, roles, fetched_at: std::time::Instant::now() }
+    }
+
+    pub(super) fn apply(&self, scope: &mut ProfileScope) -> bool {
+        scope.member = Some(self.member.clone());
+        scope.roles = self.roles.clone();
+        self.fetched_at.elapsed() < std::time::Duration::from_secs(60)
+    }
 }
 
 impl ProfileScope {
@@ -130,6 +149,16 @@ enum EditResult {
 }
 
 impl Workspace {
+    fn remember_server_profile(&mut self, key: (String, String), cached: CachedServerProfile) {
+        if self.server_profiles.len() >= 64 && !self.server_profiles.contains_key(&key) {
+            if let Some(oldest) = self.server_profiles.iter().min_by_key(|(_, entry)| entry.fetched_at)
+                .map(|(key, _)| key.clone())
+            {
+                self.server_profiles.remove(&oldest);
+            }
+        }
+        self.server_profiles.insert(key, cached);
+    }
     pub(super) fn profile_server_context(&self, target: &ProfileTarget) -> Option<(String, String)> {
         target.server_context(self.server.as_ref(), &self.servers)
     }
@@ -531,6 +560,9 @@ impl Workspace {
             return;
         };
         scope.selected = selected;
+        let key = scope.server.as_ref().map(|(server, _)| (server.clone(), user_id.clone()));
+        let fresh = selected && key.as_ref().and_then(|key| self.server_profiles.get(key))
+            .is_some_and(|cached| cached.apply(scope));
         let name = scope
             .member
             .as_ref()
@@ -541,7 +573,7 @@ impl Workspace {
             cx.notify();
         });
         cx.notify();
-        if !selected || scope.member.is_some() || scope.loading {
+        if !selected || fresh || scope.loading {
             return;
         }
         let (Some((server, _)), Some(session)) = (scope.server.clone(), self.session.clone())
@@ -552,6 +584,9 @@ impl Workspace {
         scope.error = None;
         let user = user_id.clone();
         let sequence = self.modal_sequence;
+        let revision = self.account_revision;
+        let epoch = self.server_profile_epoch;
+        let key = (server.clone(), user.clone());
         let api = self.api.clone();
         let task = self.runtime.spawn(async move {
             let (member, roles) = tokio::try_join!(
@@ -566,6 +601,11 @@ impl Workspace {
                 .map_err(anyhow::Error::from)
                 .and_then(|result| result);
             let _ = view.update(cx, |view, cx| {
+                if view.account_revision != revision { return; }
+                let current = view.server_profile_epoch == epoch;
+                if let (Ok((member, roles)), true) = (&result, current) {
+                    view.remember_server_profile(key, CachedServerProfile::new(member.clone(), roles.clone()));
+                }
                 let Some(ModalContent::Profile { card, scope, .. }) = view
                     .modal
                     .as_mut()
@@ -575,6 +615,10 @@ impl Workspace {
                     return;
                 };
                 scope.loading = false;
+                if !current {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok((member, roles)) => {
                         let name = member.nickname.clone().filter(|_| scope.selected);
@@ -619,7 +663,6 @@ impl Workspace {
                 );
         }
         let body = body
-            .when(scope.loading, |body| body.child(tr("common.loading")))
             .children(scope.error.as_ref().map(|error| {
                 div()
                     .text_sm()

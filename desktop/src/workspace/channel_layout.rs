@@ -120,17 +120,20 @@ type LayoutResult = anyhow::Result<(Vec<Channel>, Vec<Category>)>;
 pub(super) struct StartupLayoutRequest {
     server_id: String,
     task: Option<tokio::task::JoinHandle<LayoutResult>>,
+    channel: Option<crate::background::StartupChannel>,
 }
 
 impl StartupLayoutRequest {
-    pub(super) fn start(api: Api, session: Session, server_id: String) -> Self {
+    pub(super) fn start(api: Api, session: Session, server_id: String, channel_id: Option<String>) -> Self {
+        let channel = channel_id.map(|id| crate::background::StartupChannel::start(api.clone(), session.clone(), id));
         let id = server_id.clone();
         let task = tokio::spawn(async move { fetch_layout(&api, &session, &id).await });
-        Self { server_id, task: Some(task) }
+        Self { server_id, task: Some(task), channel }
     }
 
-    fn take_for(mut self, server_id: &str) -> Option<tokio::task::JoinHandle<LayoutResult>> {
-        if self.server_id == server_id { self.task.take() } else { None }
+    fn take_for(mut self, server_id: &str) -> Option<(tokio::task::JoinHandle<LayoutResult>, Option<crate::background::StartupChannel>)> {
+        if self.server_id != server_id { return None; }
+        self.task.take().map(|task| (task, self.channel.take()))
     }
 }
 
@@ -186,12 +189,12 @@ impl Workspace {
         let id = server.id.clone();
         let api = self.api.clone();
         let startup_request = self.startup_layout.take().and_then(|request| request.take_for(&id));
-        let request = match startup_request {
+        let (request, startup_channel) = match startup_request {
             Some(request) => {
                 gpui::postline_perf::mark("startup.layout_request_reused");
                 request
             }
-            None => self.runtime.spawn(async move { fetch_layout(&api, &session, &id).await }),
+            None => (self.runtime.spawn(async move { fetch_layout(&api, &session, &id).await }), None),
         };
         cx.spawn_in(window, async move |view, cx| {
             let result = request.await;
@@ -232,7 +235,7 @@ impl Workspace {
                         match chosen {
                             Some(channel) if channel.is_voice() => view.open_voice_room(channel, window, cx),
                             Some(channel) if same => view.channel = Some(channel),
-                            Some(channel) => view.select_channel(channel, window, cx),
+                            Some(channel) => view.select_channel_with_watcher(channel, startup_channel, window, cx),
                             None if view.channel.is_some() => view.clear_channel(window, cx),
                             None => {}
                         }

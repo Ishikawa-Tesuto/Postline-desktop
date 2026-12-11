@@ -214,7 +214,7 @@ fn user_settings_nav_button(
                 }
                 *active = tab;
                 view.clear_microphone_test(cx);
-                if view.context_menu.as_ref().is_some_and(|menu| menu.kind == super::menus::MenuKind::VoiceDevices) {
+                if view.context_menu.as_ref().is_some_and(|menu| matches!(menu.kind, super::menus::MenuKind::VoiceDevices { .. })) {
                     view.dismiss_context_menu_now(window, cx);
                 }
                 if tab == SettingsTab::Notifications {
@@ -550,7 +550,7 @@ impl Workspace {
     pub(super) fn dismiss_modal_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_microphone_test(cx);
         if let Some(modal) = self.modal.take() {
-            if self.context_menu.as_ref().is_some_and(|menu| menu.kind == super::menus::MenuKind::VoiceDevices) {
+            if self.context_menu.as_ref().is_some_and(|menu| matches!(menu.kind, super::menus::MenuKind::VoiceDevices { .. })) {
                 self.dismiss_context_menu_now(window, cx);
             }
             self.discard_artwork_editor(window);
@@ -1086,6 +1086,10 @@ impl Workspace {
     }
 
     pub(super) fn show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal.as_ref().is_some_and(|modal| matches!(modal.content, ModalContent::Settings(_))) {
+            self.close_modal(window, cx);
+            return;
+        }
         if !self.server_action_pending {
             self.open_modal(ModalContent::Settings(SettingsTab::Appearance), window, cx);
         }
@@ -1429,7 +1433,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let server = self.server.as_ref().map(|server| server.id.as_str());
-        self.open_profile(super::profiles::ProfileTarget::new(user_id, server), false, window, cx);
+        self.open_profile(super::profiles::ProfileTarget::new(user_id, server), false, None, window, cx);
     }
 
     pub(super) fn show_profile(
@@ -1438,13 +1442,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_profile(target, true, window, cx);
+        self.open_profile(target, true, None, window, cx);
     }
 
-    fn open_profile(
+    pub(super) fn open_profile(
         &mut self,
         target: super::profiles::ProfileTarget,
         prefer_server: bool,
+        previous_scope: Option<super::profiles::ProfileScope>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1466,13 +1471,15 @@ impl Workspace {
         let selected = prefer_server && server.is_some();
         self.clear_social_feedback();
         let card = self.profile_card_for(&target, false, cx);
+        let reused = previous_scope.is_some();
+        let scope = previous_scope.unwrap_or_else(|| super::profiles::ProfileScope::new(server));
         let user_id = target.user;
         self.open_modal(
             ModalContent::Profile {
                 card: card.clone(),
                 own,
                 user_id: user_id.clone(),
-                scope: super::profiles::ProfileScope::new(server),
+                scope,
             },
             window,
             cx,
@@ -1481,7 +1488,9 @@ impl Workspace {
         if selected {
             self.select_profile_scope(true, cx);
         }
-        self.refresh_profile_card(user_id, card, session, cx);
+        if !reused || card.read(cx).result.as_ref().is_some_and(Result::is_err) {
+            self.refresh_profile_card(user_id, card, session, cx);
+        }
     }
 
     pub(super) fn refresh_profile_card(
@@ -1491,10 +1500,14 @@ impl Workspace {
         session: postline_core::Session,
         cx: &mut Context<Self>,
     ) {
-        let generation = card.update(cx, |card, _| {
+        let Some(generation) = card.update(cx, |card, _| {
+            if card.profile_fetched_at.is_some_and(|when| when.elapsed() < std::time::Duration::from_secs(60)) {
+                return None;
+            }
+            card.profile_fetched_at = Some(std::time::Instant::now());
             card.generation += 1;
-            card.generation
-        });
+            Some(card.generation)
+        }) else { return; };
         let api = self.api.clone();
         let request = self
             .runtime
@@ -1517,9 +1530,12 @@ impl Workspace {
                 }
                 if result.is_err() {
                     let _ = card.update(cx, |card, cx| {
-                        if card.generation == generation && card.result.is_none() {
-                            card.result = Some(result);
-                            cx.notify();
+                        if card.generation == generation {
+                            card.profile_fetched_at = None;
+                            if card.result.is_none() {
+                                card.result = Some(result);
+                                cx.notify();
+                            }
                         }
                     });
                     cx.notify();
@@ -1579,6 +1595,7 @@ pub(super) struct ProfileCard {
     pub(super) result: Option<Result<Profile, String>>,
     pub(super) name_override: Option<String>,
     pub(super) generation: usize,
+    profile_fetched_at: Option<std::time::Instant>,
     pub(super) compact_user: Option<String>,
     avatar: Option<Arc<RenderImage>>,
     banner: Option<Arc<RenderImage>>,
@@ -1622,6 +1639,7 @@ impl ProfileCard {
             banner: None,
             name_override: None,
             generation: 0,
+            profile_fetched_at: None,
             compact_user: None,
             preview_style: None,
         }
@@ -1879,12 +1897,7 @@ impl Render for ProfileCard {
                     })),
             )
             .children(match &self.result {
-                None => Some(
-                    div()
-                        .text_sm().when_some(font, |node, font| node.text_size(font * 0.875))
-                        .text_color(base("muted", colors.muted_foreground))
-                        .child(tr("common.loading")),
-                ),
+                None => None,
                 Some(Err(_)) => Some(
                     div()
                         .text_sm().when_some(font, |node, font| node.text_size(font * 0.875))

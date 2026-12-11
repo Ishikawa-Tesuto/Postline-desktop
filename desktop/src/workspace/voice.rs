@@ -109,7 +109,7 @@ pub(super) struct Voice {
     commands: Option<mpsc::UnboundedSender<Command>>,
     settings: VoiceSettings,
     audio_session: Arc<Mutex<()>>,
-    cue_playback: Option<tokio::task::AbortHandle>,
+    cue_playback: Option<tokio::sync::mpsc::Sender<cues::Cue>>,
     ring_playback: Option<tokio::task::AbortHandle>,
 }
 

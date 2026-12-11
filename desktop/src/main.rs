@@ -62,10 +62,21 @@ impl AppShell {
             *self.window.borrow_mut() = None;
         }
 
-        let proxy = workspace::load_proxy_settings();
-        let api = match self.background.api() {
-            Some(api) => api,
-            None => Api::new(Config::from_env()?.with_proxy(proxy.clone()))?,
+        let previous_workspace = self.workspace.borrow().clone();
+        let _perf = gpui::postline_perf::span(if previous_workspace.is_some() {
+            "startup.warm_window"
+        } else {
+            "startup.cold_window"
+        });
+        let connection = if previous_workspace.is_none() {
+            let proxy = workspace::load_proxy_settings();
+            let api = match self.background.api() {
+                Some(api) => api,
+                None => Api::new(Config::from_env()?.with_proxy(proxy.clone()))?,
+            };
+            Some((api, proxy))
+        } else {
+            None
         };
         let background = self.background.clone();
         let runtime = self.runtime.clone();
@@ -107,13 +118,13 @@ impl AppShell {
                         }
                     })
                     .detach();
-                let previous_workspace = saved_workspace.borrow().clone();
                 let view = if let Some(previous) = previous_workspace {
                     previous.update(cx, |workspace, cx| {
                         workspace.reattach_window(window, cx);
                     });
                     previous
                 } else {
+                    let (api, proxy) = connection.expect("connection configured for a new workspace");
                     let created = cx.new(|cx| {
                         Workspace::new(api, proxy, runtime, background, window, cx)
                     });
@@ -213,20 +224,16 @@ fn main() -> Result<()> {
         Launch::CheckMedia(path) => return workspace::check_media(&path),
     };
     gpui::postline_perf::mark("startup.arguments");
-    appearance::activate_saved_language();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    let runtime_handle = runtime.handle().clone();
-    gpui::postline_perf::mark("startup.runtime_ready");
     // Elect one desktop process per OS user before creating any tray or GPUI
     // window. A second launch only asks the existing process to show itself.
-    let (instance_guard, mut instance_commands) =
-        match instance::start(&runtime_handle, launch_invite.as_deref())? {
-        StartResult::Primary { guard, commands } => (guard, commands),
+    let (runtime, instance_guard, mut instance_commands) =
+        match instance::start(launch_invite.as_deref())? {
+        StartResult::Primary { runtime, guard, commands } => (runtime, guard, commands),
         StartResult::Existing => return Ok(()),
     };
     gpui::postline_perf::mark("startup.primary_instance");
+    appearance::activate_saved_language();
+    let runtime_handle = runtime.handle().clone();
     let background = BackgroundGateway::new(runtime_handle.clone());
 
     Application::new()
@@ -275,6 +282,16 @@ fn main() -> Result<()> {
                     }
                 }
             }).detach();
+            let initial_result = match launch_invite.as_ref() {
+                Some(identifier) => shell.show_invite(identifier.clone(), cx),
+                None => shell.open(cx),
+            };
+            if let Err(error) = initial_result {
+                eprintln!("Postline could not open its main window: {error:#}");
+                cx.quit();
+                return;
+            }
+            gpui::postline_perf::mark("startup.window_open_returned");
             let tray = tray::create();
             gpui::postline_perf::mark("startup.tray_initialized");
             // GPUI 0.2.2 is patched locally to keep its native event loop
@@ -300,16 +317,6 @@ fn main() -> Result<()> {
             })
             .detach();
 
-            let initial_result = match launch_invite.as_ref() {
-                Some(identifier) => shell.show_invite(identifier.clone(), cx),
-                None => shell.open(cx),
-            };
-            if let Err(error) = initial_result {
-                eprintln!("Postline could not open its main window: {error:#}");
-                cx.quit();
-                return;
-            }
-            gpui::postline_perf::mark("startup.window_open_returned");
             if let Some(tray) = tray {
                 let open_shell = shell.clone();
                 let quit_shell = shell.clone();

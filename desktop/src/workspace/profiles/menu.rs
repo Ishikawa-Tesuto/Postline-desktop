@@ -43,6 +43,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.popup_closed_on_press(crate::workspace::menus::PopupTrigger::Profile(roles), position) {
+            return;
+        }
         let Some(ModalContent::Profile { scope, .. }) = self.modal.as_ref().map(|m| &m.content)
         else {
             return;
@@ -53,7 +56,7 @@ impl Workspace {
         if self
             .profile_popover
             .as_ref()
-            .is_some_and(|menu| menu.roles == roles)
+            .is_some_and(|menu| menu.roles == roles && !menu.motion.closing())
         {
             self.close_profile_popover(window, cx);
             return;
@@ -232,7 +235,12 @@ impl Workspace {
             .gap_1()
             .paint_transition(crate::ui::motion::popup_scale(progress), progress)
             .on_mouse_down_out(
-                cx.listener(|view, _, window, cx| view.close_profile_popover(window, cx)),
+                cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
+                    if let Some(menu) = &view.profile_popover {
+                        view.note_popup_outside_press(crate::workspace::menus::PopupTrigger::Profile(menu.roles), event.position);
+                    }
+                    view.close_profile_popover(window, cx);
+                }),
             )
             .on_action(cx.listener(|view, _: &DismissProfileMenu, window, cx| {
                 view.close_profile_popover(window, cx);

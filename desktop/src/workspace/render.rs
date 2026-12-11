@@ -36,6 +36,10 @@ impl Render for Workspace {
             .size_full()
             .bg(colors.background)
             .text_color(colors.foreground)
+            .on_mouse_down(gpui::MouseButton::Navigate(gpui::NavigationDirection::Back),
+                cx.listener(|view, _, window, cx| view.step_title_history(false, window, cx)))
+            .on_mouse_down(gpui::MouseButton::Navigate(gpui::NavigationDirection::Forward),
+                cx.listener(|view, _, window, cx| view.step_title_history(true, window, cx)))
             .on_mouse_move(cx.listener(|view, _, _, cx| {
                 if view.note_ui_activity() {
                     cx.notify();
@@ -256,9 +260,8 @@ impl Render for WorkspaceSurface {
 }
 
 impl Workspace {
-    /// Paint the ordinary workspace's geometry immediately, without a separate
-    /// auth/restoration page. No private names, messages, avatars or actionable
-    /// chat controls are mounted until the server has verified the session.
+    /// Show the locally selected account's last workspace as a read-only
+    /// preview when the live workspace is still being restored.
     fn pending_workspace(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         use crate::appearance::themes::{FrameTarget, Side, Surface, ThemeLibrary, surface};
         let theme = Theme::global(cx);
@@ -268,23 +271,61 @@ impl Workspace {
         let members = self.restore_server_hint && positions.members_at_width(width);
         let panel = if self.restore_server_hint { Panel::Channels } else { Panel::Conversations };
         let layout = PanelLayout::for_window(width, self.panel_widths(cx), panel, members);
+        let cached = self.startup_preview.as_deref();
+        let home = cached.and_then(|snapshot| snapshot.home.as_ref());
+        let cached_chat = cached.and_then(|snapshot| snapshot.chat.as_ref())
+            .filter(|chat| !chat.channel_name.is_empty());
         let nav = div().flex().flex_shrink_0().min_h(px(0.))
             .w(px(RAIL_WIDTH + layout.left))
             .rounded(FrameTarget::Navigation.current(cx))
             .overflow_hidden().bg(surface(Surface::Panel, cx))
             .when(positions.navigation == Side::Right, |row| row.flex_row_reverse())
-            .child(div().w(px(RAIL_WIDTH)).flex_shrink_0().h_full()
+            .child(div().w(px(RAIL_WIDTH)).flex_shrink_0().h_full().flex().flex_col().items_center()
                 .border_color(colors.border)
                 .when(positions.navigation == Side::Left, |rail| rail.border_r_1())
-                .when(positions.navigation == Side::Right, |rail| rail.border_l_1()))
-            .child(div().flex_1().min_w(px(0.)));
+                .when(positions.navigation == Side::Right, |rail| rail.border_l_1())
+                .children(cached.into_iter().flat_map(|snapshot| snapshot.servers.iter().take(12))
+                    .map(|server| div().mt_2().size(px(34.)).flex().items_center().justify_center()
+                        .rounded(theme.radius).bg(colors.list_active).child(initial(&server.name)))))
+            .child(div().flex_1().min_w(px(0.)).px_3().py_2().overflow_hidden()
+                .children(if self.restore_server_hint { cached } else { None }.into_iter()
+                    .flat_map(|snapshot| snapshot.channel_names.iter().take(16))
+                    .map(|name| div().py_1().text_sm().truncate().child(name.clone())))
+                .children(if self.restore_server_hint { None } else { home }.into_iter()
+                    .flat_map(|home| home.dms.iter().filter(|dm| !dm.archived).take(16))
+                    .filter_map(|dm| dm.name.as_ref().or(dm.recipient_display_name.as_ref()).or(dm.recipient_username.as_ref()))
+                    .map(|name| div().py_1().text_sm().truncate().child(name.clone()))));
         let divider = || div().w(px(7.)).h_full().flex_shrink_0()
             .flex().items_center().justify_center().bg(colors.background)
             .child(div().w(px(1.)).h_full().bg(colors.border));
         let member_panel = || div().w(px(layout.right)).flex_shrink_0()
             .min_h(px(0.)).rounded(FrameTarget::Members.current(cx))
             .bg(surface(Surface::Panel, cx));
-        let chat = div().flex_1().min_w(px(0.)).min_h(px(0.));
+        let chat = div().flex_1().min_w(px(0.)).min_h(px(0.)).p_4().overflow_hidden()
+            .flex().flex_col().gap_3()
+            .when(cached.is_none(), |chat| {
+                chat.justify_end().children([168., 220., 124.].map(|width| {
+                    div().w(px(width)).max_w_full().h(px(10.)).rounded(theme.radius)
+                        .flex_shrink_0().bg(colors.muted.opacity(0.55))
+                }))
+            })
+            .when_some(cached_chat, |chat, cached_chat| {
+                let messages = &cached_chat.history.items;
+                chat.justify_end().children(messages[messages.len().saturating_sub(24)..].iter()
+                    .map(|message| {
+                        let name = home.and_then(|home| home.friends.iter()
+                            .find(|friend| friend.user_id == message.author_id))
+                            .map(|friend| friend.label().to_owned());
+                        div().flex_shrink_0().flex().flex_col().gap_1()
+                            .children(name.map(|name| div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(name)))
+                            .child(div().text_sm().whitespace_normal().child(message.content.clone()))
+                    }))
+            })
+            .children(if self.restore_server_hint || cached_chat.is_some() { None } else { home }.into_iter()
+                .flat_map(|home| home.friends.iter()
+                    .filter(|friend| friend.relationship_type == postline_core::RelationshipType::Friend)
+                    .take(14))
+                .map(|friend| div().py_2().truncate().child(friend.label().to_owned())));
         let content = div().flex().flex_1().min_w(px(0.)).min_h(px(0.));
         let content = if members && positions.members == Side::Left {
             content.child(member_panel()).child(divider()).child(chat)
@@ -293,7 +334,9 @@ impl Workspace {
         } else { content.child(chat) };
         let conversation = div().flex().flex_col().flex_1().min_w(px(0.)).min_h(px(0.))
             .bg(surface(Surface::Canvas, cx))
-            .child(div().h(px(44.)).flex_shrink_0().border_b_1().border_color(colors.border))
+            .child(div().h(px(44.)).flex_shrink_0().border_b_1().border_color(colors.border)
+                .flex().items_center().px_4().min_w(px(0.))
+                .children(cached_chat.map(|chat| div().truncate().child(chat.channel_name.clone()))))
             .child(content);
         let row = div().flex().flex_1().min_h(px(0.)).min_w(px(0.));
         let row = if positions.navigation == Side::Left {
@@ -515,11 +558,15 @@ impl Workspace {
         let show_members = self.members_visible(window, cx);
         // Do not keep a previous server's list mounted when entering a view
         // without a members panel (e.g. Voice Stage or an ordinary DM).
-        let animated = self.has_member_panel()
-            && cx.global::<crate::appearance::AppearancePreferences>().options.animate_modals
+        let animated = cx.global::<crate::appearance::AppearancePreferences>().options.animate_modals
             && !self.layout_editor.editing();
-        self.members_reveal.sync(show_members, animated, super::motion::panel_timings(cx));
-        let progress = self.members_reveal.frame(window, surface, None);
+        let progress = if self.has_member_panel() {
+            self.members_reveal.sync(show_members, animated, super::motion::panel_timings(cx));
+            self.members_reveal.frame(window, surface, None)
+        } else {
+            self.members_reveal = Default::default();
+            0.
+        };
         let members = progress > 0.;
         let left_panel = if self.server.is_some() {
             Panel::Channels

@@ -1,9 +1,9 @@
-use serde::{de, Deserialize, Deserializer};
+use serde::{de, Deserialize, Deserializer, Serialize};
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
-    #[serde(deserialize_with = "message_id")]
+    #[serde(deserialize_with = "message_id", serialize_with = "serialize_message_id")]
     pub id: u64,
     pub channel_id: String,
     pub author_id: String,
@@ -42,6 +42,10 @@ fn message_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Erro
     String::deserialize(deserializer)?
         .parse()
         .map_err(de::Error::custom)
+}
+
+fn serialize_message_id<S: serde::Serializer>(id: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(id)
 }
 
 #[derive(Clone, Debug, Deserialize)]
