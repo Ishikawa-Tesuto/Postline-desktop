@@ -264,6 +264,7 @@ impl ChannelCache {
                 // are closed, including edits and deletions.
                 self.timeline.apply(delta.clone());
             }
+            GatewayEvent::ReactionChanged(_) => {}
             GatewayEvent::Retrying(reason) => self.status = ChannelStatus::Retrying(reason.clone()),
             GatewayEvent::Stopped(reason) => self.status = ChannelStatus::Stopped(reason.clone()),
             GatewayEvent::ChannelUnavailable | GatewayEvent::SessionEnded => {

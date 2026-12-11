@@ -15,7 +15,7 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 
-use crate::{is_unauthorized, Api, Delta, History, Session};
+use crate::{is_unauthorized, Api, Delta, History, ReactionChange, Session};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -23,10 +23,18 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub enum GatewayEvent {
     Snapshot(History),
     Delta(Delta),
+    ReactionChanged(ReactionChange),
     Retrying(String),
     Stopped(String),
     ChannelUnavailable,
     SessionEnded,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "t", content = "d")]
+enum ReactionEvent {
+    #[serde(rename = "MESSAGE_REACTION_ADD", alias = "MESSAGE_REACTION_REMOVE")]
+    Changed(ReactionChange),
 }
 
 enum Failure {
@@ -171,8 +179,18 @@ async fn watch_once(
             frame = socket.next() => {
                 watchdog.as_mut().reset(time::Instant::now() + idle);
                 if let Some(text) = text_frame(frame)? {
-                    if let Ok(event) = serde_json::from_str::<Delta>(&text) {
-                        if event.channel_id() == channel && updates.send(GatewayEvent::Delta(event)).await.is_err() {
+                    let event = match serde_json::from_str::<Delta>(&text) {
+                        Ok(event) if event.channel_id() == channel => Some(GatewayEvent::Delta(event)),
+                        Ok(_) => None,
+                        Err(_) => match serde_json::from_str::<ReactionEvent>(&text) {
+                            Ok(ReactionEvent::Changed(change)) if change.channel_id == channel => {
+                                Some(GatewayEvent::ReactionChanged(change))
+                            }
+                            _ => None,
+                        },
+                    };
+                    if let Some(event) = event {
+                        if updates.send(event).await.is_err() {
                             return Ok(());
                         }
                     }
@@ -470,6 +488,25 @@ async fn connect_gateway(
 #[cfg(test)]
 mod timing_tests {
     use super::*;
+
+    #[test]
+    fn reaction_events_use_string_message_ids_and_both_verbs() {
+        for kind in ["MESSAGE_REACTION_ADD", "MESSAGE_REACTION_REMOVE"] {
+            let frame = json!({
+                "t": kind,
+                "d": {
+                    "messageId": "9007199254740993",
+                    "channelId": "channel",
+                    "emoji": "👍",
+                    "userId": "user"
+                }
+            });
+            assert!(serde_json::from_value::<Delta>(frame.clone()).is_err());
+            let ReactionEvent::Changed(change) = serde_json::from_value(frame).unwrap();
+            assert_eq!(change.message_id, 9_007_199_254_740_993);
+            assert_eq!(change.channel_id, "channel");
+        }
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test(flavor = "current_thread")]

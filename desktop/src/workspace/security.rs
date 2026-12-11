@@ -1045,6 +1045,7 @@ impl Workspace {
         self.dismiss_inbox_now(window, cx);
         self.inbox = super::inbox::Inbox::default();
         self.notifications = super::notifications::Notifications::default();
+        self.reactions = Default::default();
         self.drafts.clear();
         self.outbox.clear();
         self.recent_sends.clear();

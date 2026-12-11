@@ -1,5 +1,8 @@
 use std::{
+    cell::RefCell,
     collections::HashMap,
+    fs,
+    path::PathBuf,
     ops::Range,
     rc::Rc,
     sync::{Arc, OnceLock},
@@ -40,6 +43,128 @@ const CATEGORIES: &[(u8, &str, &str)] = &[
     (8, "picker.symbols", "💟"),
     (9, "picker.flags", "🏳️"),
 ];
+
+const FAVORITES: &str = "picker.favorites";
+const FREQUENT: &str = "picker.frequent";
+const FREQUENT_LIMIT: usize = 32;
+const EMOJI_ROW_HEIGHT: f32 = 36.;
+
+fn active_category(header_rows: &[usize], scroll_top: Pixels, max_scroll: Pixels) -> usize {
+    if max_scroll > px(0.) && scroll_top + px(0.5) >= max_scroll {
+        return header_rows.len().saturating_sub(1);
+    }
+    let top_row = (scroll_top / px(EMOJI_ROW_HEIGHT)).floor() as usize;
+    header_rows.partition_point(|row| *row <= top_row).saturating_sub(1)
+}
+
+fn picker_emoji() -> &'static [&'static Emoji] {
+    static EMOJI: OnceLock<Vec<&'static Emoji>> = OnceLock::new();
+    EMOJI.get_or_init(|| emoji_catalog().iter().filter(|emoji| {
+        !emoji.glyph.chars().any(|ch| matches!(ch, '\u{1f3fb}'..='\u{1f3ff}'))
+    }).collect())
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct EmojiPreferences {
+    favorites: Vec<String>,
+    uses: HashMap<String, u32>,
+}
+
+impl EmojiPreferences {
+    fn path() -> Option<PathBuf> {
+        Some(dirs::config_dir()?.join("Postline").join("emoji.json"))
+    }
+
+    fn load() -> Self {
+        Self::path().and_then(|path| fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self) -> anyhow::Result<()> {
+        let Some(path) = Self::path() else { return Ok(()); };
+        let parent = path.parent().expect("emoji config has a parent");
+        fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(&mut file, self)?;
+        file.persist(path)?;
+        Ok(())
+    }
+
+    fn toggle_favorite(&mut self, glyph: &str) {
+        if let Some(position) = self.favorites.iter().position(|item| item == glyph) {
+            self.favorites.remove(position);
+        } else {
+            self.favorites.push(glyph.to_owned());
+        }
+    }
+
+    fn is_favorite(&self, glyph: &str) -> bool {
+        self.favorites.iter().any(|item| item == glyph)
+    }
+
+    fn used(&mut self, glyph: &str) {
+        let count = self.uses.entry(glyph.to_owned()).or_default();
+        *count = count.saturating_add(1);
+    }
+}
+
+enum EmojiRow {
+    Header(&'static str),
+    Hint(&'static str),
+    Tiles(Vec<&'static Emoji>),
+}
+
+fn emoji_rows(
+    columns: usize,
+    filter: &str,
+    matches: &[&'static Emoji],
+    preferences: Option<&EmojiPreferences>,
+) -> Vec<EmojiRow> {
+    let mut rows = Vec::new();
+    if !filter.is_empty() {
+        rows.push(EmojiRow::Header("picker.search"));
+        if matches.is_empty() {
+            rows.push(EmojiRow::Hint("picker.empty"));
+        }
+        rows.extend(matches.chunks(columns).map(|items| EmojiRow::Tiles(items.to_vec())));
+        return rows;
+    }
+    let favorites: Vec<_> = preferences.into_iter().flat_map(|preferences| {
+        preferences.favorites.iter().filter_map(|glyph| {
+            picker_emoji().iter().copied().find(|emoji| emoji.glyph == glyph)
+        })
+    }).collect();
+    let mut frequent: Vec<_> = preferences.into_iter().flat_map(|preferences| {
+        picker_emoji().iter().copied().filter_map(|emoji| {
+            preferences.uses.get(emoji.glyph).map(|&count| (emoji, count))
+        })
+    }).collect();
+    frequent.sort_unstable_by_key(|(emoji, count)| (std::cmp::Reverse(*count), emoji.ordinal));
+
+    rows.push(EmojiRow::Header(FAVORITES));
+    if favorites.is_empty() {
+        rows.push(EmojiRow::Hint("picker.favorites_hint"));
+    } else {
+        rows.extend(favorites.chunks(columns).map(|items| EmojiRow::Tiles(items.to_vec())));
+    }
+    rows.push(EmojiRow::Header(FREQUENT));
+    if frequent.is_empty() {
+        rows.push(EmojiRow::Hint("picker.frequent_empty"));
+    } else {
+        let items: Vec<_> = frequent.into_iter().take(FREQUENT_LIMIT).map(|(emoji, _)| emoji).collect();
+        rows.extend(items.chunks(columns).map(|items| EmojiRow::Tiles(items.to_vec())));
+    }
+    for &(category, label, _) in CATEGORIES {
+        rows.push(EmojiRow::Header(label));
+        let items: Vec<_> = picker_emoji().iter().copied()
+            .filter(|item| item.category == category)
+            .collect();
+        rows.extend(items.chunks(columns).map(|items| EmojiRow::Tiles(items.to_vec())));
+    }
+    rows
+}
 
 struct Emoji {
     category: u8,
@@ -226,33 +351,41 @@ pub(super) struct Picker {
     anchor: Point<Pixels>,
     query: Entity<InputState>,
     stickers: bool,
-    category: Option<u8>,
+    reaction_message: Option<u64>,
     filter: String,
-    entries: Rc<Vec<&'static Emoji>>,
+    entries: Vec<&'static Emoji>,
+    rows: RefCell<Option<(usize, Rc<Vec<EmojiRow>>)>>,
     preview: Option<usize>,
     scroll: UniformListScrollHandle,
+    category_scroll: UniformListScrollHandle,
+    active_category: usize,
+    category_viewport: Pixels,
     motion: Motion,
 }
 
 impl Picker {
     fn rebuild_emoji_grid(&mut self) {
-        self.entries = Rc::new(
-            emoji_catalog()
-                .iter()
-                .filter(|item| {
-                    if self.filter.is_empty() {
-                        self.category
-                            .is_none_or(|category| category == item.category)
-                    } else {
-                        self.filter
-                            .split_whitespace()
-                            .all(|word| item.search.contains(word))
-                    }
-                })
-                .collect(),
-        );
+        self.entries = picker_emoji().iter().copied()
+            .filter(|item| !self.filter.is_empty() && self.filter
+                .split_whitespace().all(|word| item.search.contains(word)))
+            .collect();
+        self.rows.get_mut().take();
+        self.active_category = 0;
+        self.category_viewport = px(0.);
         self.preview = None;
         self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+    }
+
+    fn rows(&self, columns: usize, preferences: Option<&EmojiPreferences>) -> Rc<Vec<EmojiRow>> {
+        let mut cache = self.rows.borrow_mut();
+        if let Some((cached_columns, rows)) = cache.as_ref() {
+            if *cached_columns == columns {
+                return Rc::clone(rows);
+            }
+        }
+        let rows = Rc::new(emoji_rows(columns, &self.filter, &self.entries, preferences));
+        *cache = Some((columns, Rc::clone(&rows)));
+        rows
     }
 
     fn update_query(&mut self, value: &str) -> bool {
@@ -270,6 +403,7 @@ impl Workspace {
     pub(super) fn open_chat_picker(
         &mut self,
         surface: Surface,
+        reaction_message: Option<u64>,
         anchor: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -277,15 +411,23 @@ impl Workspace {
         let Some(channel) = self.channel_id_on_surface(surface).map(str::to_owned) else {
             return;
         };
-        if self.popup_closed_on_press(super::menus::PopupTrigger::ChatPicker(surface), anchor) {
+        if reaction_message.is_some_and(|id| {
+            !self.chat_live(surface)
+                || self.message_on_surface(id, surface).is_none_or(|message| message.is_system_membership())
+        }) {
+            return;
+        }
+        if self.popup_closed_on_press(super::menus::PopupTrigger::ChatPicker(surface, reaction_message), anchor) {
             return;
         }
         if self.chat_picker.as_ref().is_some_and(|picker| {
-            picker.surface == surface && picker.channel == channel && !picker.motion.closing()
+            picker.surface == surface && picker.channel == channel
+                && picker.reaction_message == reaction_message && !picker.motion.closing()
         }) {
             self.close_chat_picker(true, window, cx);
             return;
         }
+        self.emoji_preferences.get_or_insert_with(EmojiPreferences::load);
         let query = cx.new(|cx| InputState::new(window, cx).placeholder(tr("picker.search")));
         cx.subscribe(&query, |view, input, event: &InputEvent, cx| {
             if !matches!(event, InputEvent::Change) {
@@ -306,19 +448,38 @@ impl Workspace {
             anchor,
             query,
             stickers: false,
-            category: Some(0),
+            reaction_message,
             filter: String::new(),
-            entries: Rc::new(
-                emoji_catalog()
-                    .iter()
-                    .filter(|item| item.category == 0)
-                    .collect(),
-            ),
+            entries: Vec::new(),
+            rows: RefCell::new(None),
             preview: None,
             scroll: UniformListScrollHandle::new(),
+            category_scroll: UniformListScrollHandle::new(),
+            active_category: 0,
+            category_viewport: px(0.),
             motion: Style::get(Kind::Popover, cx).motion(cx),
         });
         cx.notify();
+    }
+
+    fn update_emoji_preferences(
+        &mut self, update: impl FnOnce(&mut EmojiPreferences), cx: &mut Context<Self>,
+    ) {
+        let preferences = self.emoji_preferences.get_or_insert_with(EmojiPreferences::load);
+        update(preferences);
+        if let Err(error) = preferences.save() {
+            eprintln!("Postline emoji preferences: {error:#}");
+        }
+        if let Some(picker) = &mut self.chat_picker {
+            picker.rows.get_mut().take();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn record_emoji_use(&mut self, glyph: &str, cx: &mut Context<Self>) {
+        if picker_emoji().iter().any(|emoji| emoji.glyph == glyph) {
+            self.update_emoji_preferences(|preferences| preferences.used(glyph), cx);
+        }
     }
 
     fn send_chat_sticker(
@@ -403,11 +564,13 @@ impl Workspace {
         let picker = self.chat_picker.as_ref()?;
         if self.channel_id_on_surface(picker.surface) != Some(picker.channel.as_str())
             || self.modal.is_some()
+            || picker.reaction_message.is_some_and(|id| self.message_on_surface(id, picker.surface).is_none())
         {
             return None;
         }
         let query = &picker.filter;
         let stickers = picker.stickers;
+        let reaction_message = picker.reaction_message;
         let size = window.viewport_size();
         let width = px(410.).min((size.width - px(16.)).max(px(1.)));
         let height = px(410.).min((size.height - px(16.)).max(px(1.)));
@@ -462,79 +625,100 @@ impl Workspace {
         } else {
             let theme = gpui_component::Theme::global(cx);
             let colors = theme.colors;
-            let entries = picker.entries.clone();
             let sidebar = query.is_empty() && width >= px(154.);
             let sidebar_width = if sidebar { px(40.) } else { px(0.) };
             let columns = ((f32::from(width - style.padding * 2. - sidebar_width - px(14.)) / 36.)
                 .floor() as usize)
                 .max(1);
-            let rows = entries.len().div_ceil(columns);
+            let rows = picker.rows(columns, self.emoji_preferences.as_ref());
             let view = cx.weak_entity();
-            let group = if query.is_empty() {
-                CATEGORIES
-                    .iter()
-                    .find(|(id, _, _)| Some(*id) == picker.category)
-                    .map_or("picker.all", |(_, name, _)| *name)
-            } else {
-                "picker.search"
-            };
-
-            let categories = div()
-                .id("emoji-categories")
-                .w(sidebar_width)
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_1()
-                .min_h(px(0.))
-                .overflow_y_scroll()
-                .border_r_1()
-                .border_color(colors.border)
-                .children(
-                    std::iter::once((None, "picker.all", "⭐"))
-                        .chain(
-                            CATEGORIES
-                                .iter()
-                                .map(|&(id, name, icon)| (Some(id), name, icon)),
-                        )
-                        .map(|(category, name, icon)| {
-                            let icon = emoji_catalog().iter().find(|item| item.glyph == icon);
-                            Button::new(name)
-                                .ghost()
-                                .compact()
-                                .size(px(30.))
-                                .selected(picker.category == category)
-                                .tooltip(tr(name))
-                                .children(icon.map(|item| item.visual(px(18.))))
-                                .on_click(cx.listener(move |view, _, _, cx| {
+            let query_id = picker.query.entity_id();
+            let categories: Vec<_> = [(FAVORITES, "⭐"), (FREQUENT, "🕒")]
+                .into_iter()
+                .chain(CATEGORIES.iter().map(|&(_, label, icon)| (label, icon)))
+                .filter_map(|(label, icon)| {
+                    let row = rows.iter().position(|row| matches!(row, EmojiRow::Header(key) if *key == label))?;
+                    Some((label, icon, row))
+                })
+                .collect();
+            let header_rows: Vec<_> = categories.iter().map(|&(_, _, row)| row).collect();
+            let category_view = view.clone();
+            let selected = picker.active_category;
+            let category_list = uniform_list("emoji-categories", categories.len(), move |range, _, _| {
+                range.map(|index| {
+                    let (label, glyph, row) = categories[index];
+                    let icon = emoji_catalog().iter().find(|item| item.glyph == glyph);
+                    let view = category_view.clone();
+                    div().h(px(34.)).flex().items_center().justify_center()
+                        .child(Button::new(label).compact().size(px(30.))
+                            .when(index != selected, |button| button.ghost())
+                            .when(index == selected, |button| {
+                                button.primary().border_1().border_color(colors.primary)
+                            })
+                            .tooltip(tr(label))
+                            .children(icon.map(|item| item.visual(px(18.))))
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |view, cx| {
                                     if let Some(picker) = view.chat_picker.as_mut() {
-                                        if picker.category != category {
-                                            picker.category = category;
-                                            picker.rebuild_emoji_grid();
-                                            cx.notify();
-                                        }
+                                        picker.scroll.scroll_to_item_strict(row, ScrollStrategy::Top);
+                                        cx.notify();
                                     }
-                                }))
-                        }),
-                );
+                                });
+                            }))
+                }).collect()
+            }).track_scroll(picker.category_scroll.clone()).size_full();
+            let grid_scroll = picker.scroll.clone();
+            let category_observer = cx.weak_entity();
+            let category_viewport = picker.category_viewport;
+            // Observe the laid-out grid so wheel, scrollbar dragging, and category
+            // jumps all report the same position, including the clamped end.
+            let sync_categories = gpui::canvas(|_, _, _| {}, move |bounds, _, window, cx| {
+                let state = grid_scroll.0.borrow();
+                let Some(size) = state.last_item_size else { return; };
+                let scroll_top = -state.base_handle.offset().y;
+                let active = active_category(&header_rows, scroll_top, size.contents.height - size.item.height);
+                let height = bounds.size.height;
+                if active == selected && height == category_viewport { return; }
+                let view = category_observer.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = view.update(cx, |view, cx| {
+                        if let Some(picker) = view.chat_picker.as_mut().filter(|picker| {
+                            picker.query.entity_id() == query_id && picker.filter.is_empty() && !picker.stickers
+                        }) {
+                            if active != picker.active_category || height != picker.category_viewport {
+                                picker.active_category = active;
+                                picker.category_viewport = height;
+                                picker.category_scroll.scroll_to_item_strict(active, ScrollStrategy::Center);
+                                cx.notify();
+                            }
+                        }
+                    });
+                });
+            }).absolute().inset_0();
 
-            let grid = uniform_list("emoji-grid", rows, move |range, _, _| {
-                range
-                    .map(|row| {
-                        let start = row * columns;
-                        let end = (start + columns).min(entries.len());
-                        div()
-                            .h(px(36.))
-                            .flex()
-                            .children(entries[start..end].iter().map(|item| {
+            let grid = uniform_list("emoji-grid", rows.len(), move |range, _, _| {
+                range.map(|row| {
+                    let line = div().id(("emoji-row", row)).h(px(EMOJI_ROW_HEIGHT)).flex().items_center();
+                    match &rows[row] {
+                        EmojiRow::Header(label) => line.px_1().text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD).child(tr(label)),
+                        EmojiRow::Hint(label) => line.px_1().text_xs()
+                            .text_color(colors.muted_foreground).child(div().truncate().child(tr(label))),
+                        EmojiRow::Tiles(items) => line.children(items.iter().map(|item| {
                                 let glyph = item.glyph;
                                 let ordinal = item.ordinal;
                                 let channel = channel.clone();
                                 let hover_view = view.clone();
                                 let click_view = view.clone();
+                                let favorite_view = view.clone();
                                 div()
                                     .id(glyph)
+                                    .on_mouse_down(gpui::MouseButton::Right, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = favorite_view.update(cx, |view, cx| {
+                                            view.update_emoji_preferences(|preferences| preferences.toggle_favorite(glyph), cx);
+                                        });
+                                    })
                                     .on_hover(move |hovered, _, cx| {
                                         if !*hovered {
                                             return;
@@ -558,24 +742,28 @@ impl Workspace {
                                             .tooltip(item.name())
                                             .on_click(move |_, window, cx| {
                                                 let _ = click_view.update(cx, |view, cx| {
-                                                    if view.channel_id_on_surface(surface)
-                                                        != Some(channel.as_str())
+                                                    if view.channel_id_on_surface(surface) != Some(channel.as_str())
+                                                        || !view.chat_picker.as_ref().is_some_and(|picker| picker.query.entity_id() == query_id)
                                                     {
                                                         return;
                                                     }
-                                                    view.composer_input(surface).update(
-                                                        cx,
-                                                        |input, cx| {
+                                                    if let Some(id) = reaction_message {
+                                                        if !view.toggle_message_reaction(surface, id, glyph, cx) {
+                                                            return;
+                                                        }
+                                                    } else {
+                                                        view.composer_input(surface).update(cx, |input, cx| {
                                                             input.replace(glyph, window, cx);
-                                                        },
-                                                    );
+                                                        });
+                                                        view.record_emoji_use(glyph, cx);
+                                                    }
                                                     view.close_chat_picker(true, window, cx);
                                                 });
                                             }),
                                     )
-                            }))
-                    })
-                    .collect()
+                            })),
+                    }
+                }).collect()
             })
             .track_scroll(picker.scroll.clone())
             .min_h(px(0.))
@@ -593,7 +781,10 @@ impl Workspace {
                         .min_h(px(0.))
                         .flex()
                         .gap_2()
-                        .when(sidebar, |body| body.child(categories))
+                        .when(sidebar, |body| body.child(
+                            div().w(sidebar_width).flex_shrink_0().min_h(px(0.))
+                                .border_r_1().border_color(colors.border).child(category_list),
+                        ))
                         .child(
                             div()
                                 .flex_1()
@@ -601,17 +792,6 @@ impl Workspace {
                                 .min_h(px(0.))
                                 .flex()
                                 .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .px_1()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(tr(group)),
-                                )
-                                .when(rows == 0, |body| {
-                                    body.child(div().px_1().text_sm().child(tr("picker.empty")))
-                                })
                                 .child(
                                     div()
                                         .relative()
@@ -619,6 +799,7 @@ impl Workspace {
                                         .min_h(px(0.))
                                         .flex()
                                         .child(grid)
+                                        .when(sidebar, |grid| grid.child(sync_categories))
                                         .vertical_scrollbar(&picker.scroll),
                                 ),
                         ),
@@ -644,7 +825,16 @@ impl Workspace {
                                         .text_sm()
                                         .truncate()
                                         .child(item.name()),
-                                )
+                                ).child({
+                                    let favorite = self.emoji_preferences.as_ref()
+                                        .is_some_and(|preferences| preferences.is_favorite(item.glyph));
+                                    Button::new("favorite-emoji").ghost().compact().size(px(28.))
+                                        .selected(favorite).label(if favorite { "★" } else { "☆" })
+                                        .tooltip(tr(if favorite { "picker.remove_favorite" } else { "picker.add_favorite" }))
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.update_emoji_preferences(|preferences| preferences.toggle_favorite(item.glyph), cx);
+                                        }))
+                                })
                             },
                         ),
                 )
@@ -670,7 +860,7 @@ impl Workspace {
                     .gap_2()
                     .on_mouse_down_out(cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
                         if let Some(picker) = &view.chat_picker {
-                            view.note_popup_outside_press(super::menus::PopupTrigger::ChatPicker(picker.surface), event.position);
+                            view.note_popup_outside_press(super::menus::PopupTrigger::ChatPicker(picker.surface, picker.reaction_message), event.position);
                         }
                         view.close_chat_picker(false, window, cx);
                     }))
@@ -682,7 +872,10 @@ impl Workspace {
                             }
                         },
                     ))
-                    .child(div().flex().gap_2().children(
+                    .when(reaction_message.is_some(), |body| {
+                        body.child(div().text_sm().child(tr("messages.add_reaction")))
+                    })
+                    .when(reaction_message.is_none(), |body| body.child(div().flex().gap_2().children(
                         [(false, "picker.emoji"), (true, "picker.stickers")].map(|(tab, label)| {
                             Button::new(label)
                                 .ghost()
@@ -695,7 +888,7 @@ impl Workspace {
                                     }
                                 }))
                         }),
-                    ))
+                    )))
                     .child(Input::new(&picker.query))
                     .child(content)
                     .when(closing, |body| {
@@ -734,6 +927,42 @@ mod tests {
             assert_eq!((image.width(), image.height()), (48, 48));
             assert!(image.to_rgba8().pixels().any(|pixel| pixel[3] > 0));
         }
+    }
+
+    #[test]
+    fn active_emoji_category_uses_top_visible_row_and_reaches_last_at_bottom() {
+        let headers = [0, 3, 5, 10];
+        assert_eq!(active_category(&headers, px(0.), px(350.)), 0);
+        assert_eq!(active_category(&headers, px(107.), px(350.)), 0);
+        assert_eq!(active_category(&headers, px(108.), px(350.)), 1);
+        assert_eq!(active_category(&headers, px(200.), px(350.)), 2);
+        assert_eq!(active_category(&headers, px(350.), px(350.)), 3);
+    }
+
+    #[test]
+    fn picker_excludes_skin_tones_and_preserves_section_order() {
+        let mut preferences = EmojiPreferences::default();
+        preferences.toggle_favorite("👍");
+        preferences.toggle_favorite("👍🏿");
+        preferences.used("😀");
+        preferences.used("🚀");
+        preferences.used("🚀");
+        let rows = emoji_rows(8, "", &[], Some(&preferences));
+        let headers: Vec<_> = rows.iter().filter_map(|row| match row {
+            EmojiRow::Header(label) => Some(*label),
+            _ => None,
+        }).collect();
+        let expected: Vec<_> = [FAVORITES, FREQUENT].into_iter()
+            .chain(CATEGORIES.iter().map(|&(_, label, _)| label)).collect();
+        assert_eq!(headers, expected);
+        let EmojiRow::Tiles(favorites) = &rows[1] else { panic!("missing favorites") };
+        assert_eq!(favorites.iter().map(|emoji| emoji.glyph).collect::<Vec<_>>(), ["👍"]);
+        let EmojiRow::Tiles(frequent) = &rows[3] else { panic!("missing frequent emoji") };
+        assert_eq!(frequent.iter().map(|emoji| emoji.glyph).collect::<Vec<_>>(), ["🚀", "😀"]);
+        assert!(rows.iter().filter_map(|row| match row {
+            EmojiRow::Tiles(items) => Some(items),
+            _ => None,
+        }).flatten().all(|emoji| !emoji.glyph.chars().any(|ch| matches!(ch, '\u{1f3fb}'..='\u{1f3ff}'))));
     }
 
     #[test]

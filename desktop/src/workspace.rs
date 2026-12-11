@@ -38,6 +38,7 @@ mod panels;
 mod people;
 mod profiles;
 mod read_state;
+mod reactions;
 mod proxy;
 mod render;
 mod rules_channel;
@@ -302,6 +303,8 @@ pub struct Workspace {
     hide_muted_channels: std::collections::HashSet<(String, String)>,
     inbox: inbox::Inbox,
     chat_picker: Option<chat_picker::Picker>,
+    emoji_preferences: Option<chat_picker::EmojiPreferences>,
+    reactions: reactions::Reactions,
     direct_calls: direct_calls::State,
     theme_workshop: theme_workshop::Workshop,
     update_check: updates::UpdateCheck,
@@ -610,6 +613,8 @@ impl Workspace {
             notifications: notifications::Notifications::default(),
             inbox: inbox::Inbox::default(),
             chat_picker: None,
+            emoji_preferences: None,
+            reactions: Default::default(),
             direct_calls: direct_calls::State::default(),
             theme_workshop: theme_workshop::Workshop::default(),
             draft_revision: 0,
@@ -2311,6 +2316,9 @@ impl Workspace {
         match event {
             GatewayEvent::Snapshot(history) => {
                 let _perf = gpui::postline_perf::span("history.snapshot_apply");
+                if let Some(channel) = &self.channel {
+                    self.reactions.invalidate_channel(&channel.id);
+                }
                 self.remember_interrupted_main_jump();
                 self.reconcile_outbox_history(&history.items, cx);
                 self.history.reset(history);
@@ -2336,6 +2344,7 @@ impl Workspace {
             }
             GatewayEvent::Delta(delta) => {
                 if let Delta::Delete(message) = &delta {
+                    self.reactions.remove(message.id);
                     self.close_media_for_message(message.id, cx);
                     self.mark_edit_deleted(&message.channel_id, message.id);
                 }
@@ -2354,6 +2363,7 @@ impl Workspace {
                 }
                 self.history.apply_delta(delta);
             }
+            GatewayEvent::ReactionChanged(change) => self.receive_reaction_change(change, cx),
             GatewayEvent::Retrying(reason) => {
                 self.remember_interrupted_main_jump();
                 self.history.cancel_request();

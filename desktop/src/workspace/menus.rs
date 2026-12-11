@@ -26,7 +26,7 @@ pub(super) enum MenuKind {
 #[derive(PartialEq, Eq)]
 pub(super) enum PopupTrigger {
     Context(MenuKind),
-    ChatPicker(super::media_player::Surface),
+    ChatPicker(super::media_player::Surface, Option<u64>),
     Profile(bool),
 }
 

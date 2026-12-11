@@ -21,7 +21,7 @@ pub use api::{
     Session, SessionDetails, User, PAGE_SIZE,
 };
 pub use gateway::{watch_channel, watch_channel_measured, watch_presence, ChannelTiming, GatewayEvent, PresenceEvent};
-pub use timeline::{Delta, Message, Timeline, TimelineChange};
+pub use timeline::{Delta, Message, MessageReaction, ReactionChange, Timeline, TimelineChange};
 
 mod notifications;
 pub use notifications::{

@@ -241,6 +241,9 @@ impl Workspace {
         let done = matches!(&event, GatewayEvent::SessionEnded | GatewayEvent::ChannelUnavailable | GatewayEvent::Stopped(_));
         match event {
             GatewayEvent::Snapshot(history) => {
+                if let Some(channel) = &self.voice_chat.channel_id {
+                    self.reactions.invalidate_channel(channel);
+                }
                 let jump = self.voice_chat.jump_after_snapshot.take()
                     .or_else(|| self.voice_chat.history.pending_jump_target());
                 self.reconcile_outbox_history(&history.items, cx);
@@ -258,6 +261,7 @@ impl Workspace {
             }
             GatewayEvent::Delta(delta) => {
                 if let Delta::Delete(message) = &delta {
+                    self.reactions.remove(message.id);
                     self.close_media_for_message(message.id, cx);
                     self.mark_edit_deleted(&message.channel_id, message.id);
                 }
@@ -266,6 +270,7 @@ impl Workspace {
                 }
                 self.voice_chat.history.apply_delta(delta);
             }
+            GatewayEvent::ReactionChanged(change) => self.receive_reaction_change(change, cx),
             GatewayEvent::Retrying(error) | GatewayEvent::Stopped(error) => {
                 self.voice_chat.live = false;
                 self.voice_chat.error = Some(error);

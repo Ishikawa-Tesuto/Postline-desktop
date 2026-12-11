@@ -893,7 +893,7 @@ impl Workspace {
                                 .disabled(pending)
                                 .label("☺").tooltip(tr("picker.open"))
                                 .on_click(cx.listener(move |view, event, window, cx| {
-                                    view.open_chat_picker(surface, super::controls::menu_position(event), window, cx);
+                                    view.open_chat_picker(surface, None, super::controls::menu_position(event), window, cx);
                                 })),
                         ),
                     ))
@@ -941,7 +941,7 @@ impl Workspace {
             .filter(|message| message.author_id == user.id)
     }
 
-    fn message_on_surface(&self, id: u64, surface: Surface) -> Option<&Message> {
+    pub(super) fn message_on_surface(&self, id: u64, surface: Surface) -> Option<&Message> {
         match surface {
             Surface::History => self.message(id),
             Surface::VoiceChat => self.voice_chat.message(id),
@@ -1121,6 +1121,11 @@ impl Workspace {
                         cx.write_to_clipboard(ClipboardItem::new_string(id.to_string()));
                     }),
                 )
+                .item(item(tr("messages.add_reaction"), if main {
+                    Self::react_to_main_message
+                } else {
+                    Self::react_to_voice_message
+                }).disabled(!self.chat_live(surface) || message.is_system_membership()))
                 .when(main && own && has_embeds && can_write && can_embed, |menu| {
                     menu.item(item(tr("messages.edit_embeds"), Self::edit_message_embeds))
                 })
@@ -1149,6 +1154,14 @@ impl Workspace {
         });
 
         self.show_context_menu(MenuKind::Message(id), popup, position, window, cx);
+    }
+
+    fn react_to_main_message(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_chat_picker(Surface::History, Some(id), window.mouse_position(), window, cx);
+    }
+
+    fn react_to_voice_message(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_chat_picker(Surface::VoiceChat, Some(id), window.mouse_position(), window, cx);
     }
 
     fn start_reply_to_message(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -1699,6 +1712,7 @@ fn message_row(
     let history = workspace.history(history_view);
     let items = history.timeline.items();
     let local = outgoing.is_some();
+    let reactions_channel = (!local).then(|| message.channel_id.clone());
     let sending = outgoing.is_some_and(|entry| entry.sending);
     let entries = if local && history.browsing_history() {
         workspace.outbox.get(&message.channel_id).map(Vec::as_slice).unwrap_or_default()
@@ -2064,6 +2078,11 @@ fn message_row(
                                 Some(previews.clone()),
                             ))
                         }))
+                        .when(!local, |body| {
+                            body.children(workspace.reactions.row(
+                                message, surface, workspace.chat_live(surface), view.downgrade(), cx,
+                            ).map(|row| row.when_some(drag_zones, |row, zones| zones.protect(row))))
+                        })
                         .when_some(bubble_metadata.filter(|_| !metadata_in_text && !visual_media_only), |body, metadata| {
                             body.child(div().min_w(px(0.)).max_w_full().h_auto().flex_none().text_right().text_xs().truncate()
                                 .text_color(colors.muted_foreground).child(metadata))
@@ -2085,6 +2104,24 @@ fn message_row(
         .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| {
             let viewport = window.content_mask().bounds;
             if !local { previews.observe_position(index, bounds, viewport); }
+            if let Some(channel) = reactions_channel.as_ref().filter(|_| bounds.intersects(&viewport)) {
+                if let Some(handle) = visibility_view.upgrade() {
+                    let workspace = handle.read(cx);
+                    if workspace.account_revision == invite_account && workspace.reactions.needs_read(id) {
+                        let channel = channel.clone();
+                        let weak = visibility_view.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = weak.update(cx, |workspace, cx| {
+                                if workspace.account_revision == invite_account
+                                    && workspace.channel_id_on_surface(surface) == Some(channel.as_str())
+                                {
+                                    workspace.read_message_reactions(&channel, id, cx);
+                                }
+                            });
+                        });
+                    }
+                }
+            }
             if let Some(identifier) = invite_fetch.as_ref().filter(|_| bounds.intersects(&viewport)) {
                 if let Some(handle) = visibility_view.upgrade() {
                     let workspace = handle.read(cx);
@@ -2213,6 +2250,19 @@ fn message_toolbar(
                     });
                 })
         };
+    let reaction_view = view.clone();
+    let react = Button::new(("message-react", id)).ghost().compact().size(px(26.))
+        .disabled(!workspace.chat_live(surface))
+        .label("☺").tooltip(tr("messages.add_reaction"))
+        .on_click(move |event, window, cx| {
+            let _ = reaction_view.update(cx, |view, cx| {
+                if view.account_revision == account_revision && view.modal.is_none()
+                    && view.chat_live(surface) && view.message_on_surface(id, surface).is_some()
+                {
+                    view.open_chat_picker(surface, Some(id), super::controls::menu_position(event), window, cx);
+                }
+            });
+        });
     div()
         .id(("message-actions", id))
         .debug_selector(|| "message-actions".into())
@@ -2232,6 +2282,7 @@ fn message_toolbar(
         .bg(colors.popover)
         .border_1()
         .border_color(colors.border)
+        .child(react)
         .child(action(
             "message-copy-id",
             tr("messages.copy_id"),

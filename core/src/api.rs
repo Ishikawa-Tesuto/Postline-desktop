@@ -2464,6 +2464,28 @@ impl Api {
         Ok(())
     }
 
+    pub async fn message_reactions(
+        &self, session: &Session, channel: &str, id: u64,
+    ) -> Result<Vec<crate::MessageReaction>> {
+        #[derive(Deserialize)]
+        struct Reactions {
+            items: Vec<crate::MessageReaction>,
+        }
+        let request = self.get(session, &["channels", channel, "messages", &id.to_string(), "reactions"]).await?;
+        Ok(response::<Reactions>(request).await?.items)
+    }
+
+    pub async fn set_message_reaction(
+        &self, session: &Session, channel: &str, id: u64, emoji: &str, enabled: bool,
+    ) -> Result<()> {
+        let url = append(&self.base, &["channels", channel, "messages", &id.to_string(), "reactions"]);
+        let request = if enabled { self.client.post(url) } else { self.client.delete(url) };
+        let _: serde_json::Value = response(request
+            .bearer_auth(self.access_token(session).await?)
+            .json(&json!({ "emoji": emoji }))).await?;
+        Ok(())
+    }
+
     async fn get(&self, session: &Session, parts: &[&str]) -> Result<RequestBuilder> {
         Ok(self
             .client
