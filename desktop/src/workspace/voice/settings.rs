@@ -7,7 +7,7 @@ use std::{
 
 use gpui::{div, prelude::*, px, Context, Entity, Pixels, Point, Window};
 use gpui_component::slider::{Slider, SliderEvent, SliderState, SliderValue};
-use gpui_component::{Disableable, Icon, IconName, Theme};
+use gpui_component::{Disableable, Icon, IconName, Selectable, Theme};
 use livekit::webrtc::audio_source::AudioSourceOptions;
 use livekit::{PlatformAudio, PlayoutDeviceId, RecordingDeviceId};
 use serde::{Deserialize, Serialize};
@@ -549,6 +549,7 @@ pub(super) struct VoiceSettings {
     pub(super) input_level: Option<u8>,
     pub(super) connection_quality: Option<ConnectionQuality>,
     pub(super) reconnecting: bool,
+    advanced_open: bool,
     pub(super) microphone_test: super::microphone_test::MicrophoneTest,
     output_slider: RefCell<Option<Entity<SliderState>>>,
     threshold_slider: RefCell<Option<Entity<SliderState>>>,
@@ -1008,7 +1009,7 @@ impl Workspace {
                         .child(div().w(px(48.)).flex_shrink_0().text_sm().text_right()
                             .child(format!("{output_volume}%"))))))
             .child(self.microphone_test_body(cx))
-            .child(self.obs_overlay_card(cx))
+            .child(settings_card(tr("voice.video"), Some(tr("voice.video_controls_hint")), cx))
             .child(settings_card(tr("voice.speech_threshold"), Some(tr("voice.speech_threshold_hint")), cx)
                 .child(div().flex().flex_col().gap_1().w_full().min_w(px(0.))
                     .child(div().flex().items_center().justify_between().gap_2().flex_wrap()
@@ -1047,30 +1048,39 @@ impl Workspace {
                         .disabled(busy)
                         .on_click(cx.listener(move |view, _, _, cx| view.set_mic_processing(next, cx)))
                 })))
-            .child(settings_card(tr("voice.encoding"), Some(tr("voice.encoding_hint")), cx)
-                .child(controls::segmented_control("voice-quality", VoiceQuality::ALL.into_iter()
-                    .map(|quality| (quality.label(), quality == encoding.quality)), cx,
-                    |index, button| button.disabled(busy).on_click(cx.listener(move |view, _, _, cx| {
-                        let current = view.voice.settings.preferences.encoding;
-                        view.set_voice_encoding(VoiceEncoding { quality: VoiceQuality::ALL[index], ..current }, cx);
-                    }))))
-                .child(controls::switch_row("voice-dtx", tr("voice.dtx"), encoding.dtx, cx)
-                    .disabled(busy).on_click(cx.listener(|view, _, _, cx| {
-                        let current = view.voice.settings.preferences.encoding;
-                        view.set_voice_encoding(VoiceEncoding { dtx: !current.dtx, ..current }, cx);
-                    })))
-                .child(div().text_sm().text_color(colors.muted_foreground).child(tr("voice.dtx_hint")))
-                .child(controls::switch_row("voice-red", tr("voice.red"), encoding.red, cx)
-                    .disabled(busy).on_click(cx.listener(|view, _, _, cx| {
-                        let current = view.voice.settings.preferences.encoding;
-                        view.set_voice_encoding(VoiceEncoding { red: !current.red, ..current }, cx);
-                    })))
-                .child(div().text_sm().text_color(colors.muted_foreground).child(tr("voice.red_hint")))
-                .when(state.active_encoding.is_some_and(|active| active != encoding), |card| {
-                    card.child(div().text_sm().text_color(colors.muted_foreground).child(tr("voice.encoding_pending")))
-                }))
-            .child(settings_card(tr("voice.diagnostics"), None, cx)
-                .child(div().text_sm().child(crate::locale::tf!("voice.connection_quality", quality = quality))))
-            .child(settings_card(tr("voice.video"), Some(tr("common.soon")), cx))
+            .child(controls::row_button("voice-advanced-settings")
+                .w_full().justify_between().selected(state.advanced_open)
+                .child(tr("settings.category_advanced"))
+                .child(if state.advanced_open { "▴" } else { "▾" })
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.voice.settings.advanced_open = !view.voice.settings.advanced_open;
+                    cx.notify();
+                })))
+            .when(state.advanced_open, |body| body
+                .child(settings_card(tr("voice.encoding"), Some(tr("voice.encoding_hint")), cx)
+                    .child(controls::segmented_control("voice-quality", VoiceQuality::ALL.into_iter()
+                        .map(|quality| (quality.label(), quality == encoding.quality)), cx,
+                        |index, button| button.disabled(busy).on_click(cx.listener(move |view, _, _, cx| {
+                            let current = view.voice.settings.preferences.encoding;
+                            view.set_voice_encoding(VoiceEncoding { quality: VoiceQuality::ALL[index], ..current }, cx);
+                        }))))
+                    .child(controls::switch_row("voice-dtx", tr("voice.dtx"), encoding.dtx, cx)
+                        .disabled(busy).on_click(cx.listener(|view, _, _, cx| {
+                            let current = view.voice.settings.preferences.encoding;
+                            view.set_voice_encoding(VoiceEncoding { dtx: !current.dtx, ..current }, cx);
+                        })))
+                    .child(div().text_sm().text_color(colors.muted_foreground).child(tr("voice.dtx_hint")))
+                    .child(controls::switch_row("voice-red", tr("voice.red"), encoding.red, cx)
+                        .disabled(busy).on_click(cx.listener(|view, _, _, cx| {
+                            let current = view.voice.settings.preferences.encoding;
+                            view.set_voice_encoding(VoiceEncoding { red: !current.red, ..current }, cx);
+                        })))
+                    .child(div().text_sm().text_color(colors.muted_foreground).child(tr("voice.red_hint")))
+                    .when(state.active_encoding.is_some_and(|active| active != encoding), |card| {
+                        card.child(div().text_sm().text_color(colors.muted_foreground).child(tr("voice.encoding_pending")))
+                    }))
+                .child(settings_card(tr("voice.diagnostics"), None, cx)
+                    .child(div().text_sm().child(crate::locale::tf!("voice.connection_quality", quality = quality)))))
+            .child(self.obs_overlay_card(cx))
     }
 }

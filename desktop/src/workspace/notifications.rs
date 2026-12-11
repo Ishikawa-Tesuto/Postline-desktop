@@ -3,7 +3,7 @@ use super::{
     modals::{ModalContent, SettingsTab},
     Workspace,
 };
-use crate::locale::tr;
+use crate::{desktop_notifications::{self, Alert, Delivery}, locale::tr};
 use crate::ui::controls::Button;
 use gpui::{div, prelude::*, px, Context, IntoElement, Window};
 use gpui_component::{button::ButtonVariants, Disableable, Theme};
@@ -35,8 +35,10 @@ pub(super) struct Notifications {
     pub selected: Option<Target>,
     pub loaded: bool,
     pub pending: bool,
+    loading: bool,
+    choosing_override: bool,
     pub error: Option<String>,
-    pub delivery_error: Option<String>,
+    alert: Option<Alert>,
     pub revision: u64,
     seen: HashSet<u64>,
     order: VecDeque<u64>,
@@ -64,6 +66,7 @@ impl Workspace {
             return;
         };
         self.notifications.pending = true;
+        self.notifications.loading = true;
         self.notifications.error = None;
         let account = self.account_revision;
         let revision = self.notifications.revision;
@@ -78,6 +81,7 @@ impl Workspace {
                     return;
                 }
                 view.notifications.pending = false;
+                view.notifications.loading = false;
                 if view.notifications.revision == revision {
                     match result {
                         Ok(Ok(preferences)) => {
@@ -223,23 +227,57 @@ impl Workspace {
         self.notifications
             .last_alert
             .insert(event.message.channel_id.clone(), Instant::now());
-        let (title, body) = crate::desktop_notifications::message_text(
-            &event,
-            self.notifications.preferences.global.preview,
-        );
-        let account = self.account_revision;
-        let request = self
-            .runtime
-            .spawn_blocking(move || crate::desktop_notifications::desktop_alert(&title, &body));
-        cx.spawn(async move |view,cx| {
-            let result=request.await;
-            let _=view.update(cx,|view,cx| {
-                if view.account_revision!=account { return; }
-                view.notifications.delivery_error=match result { Ok(Ok(()))=>None,_=>Some(tr("notifications.could_not_display_a_notification_linux_requires_notify_send_libnotify_and_a").into()) };
-                cx.notify();
-            });
-        }).detach();
+        let alert = Alert::new(&event, self.notifications.preferences.global.preview, &session.user.id);
+        if desktop_notifications::uses_in_app_card(cx) && window.is_window_active() {
+            let message_id = alert.message_id;
+            let account = self.account_revision;
+            self.notifications.alert = Some(alert);
+            cx.notify();
+            cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(desktop_notifications::LIFETIME).await;
+                let _ = view.update(cx, |view, cx| {
+                    if view.account_revision == account
+                        && view.notifications.alert.as_ref().is_some_and(|alert| alert.message_id == message_id)
+                    {
+                        view.notifications.alert = None;
+                        cx.notify();
+                    }
+                });
+            }).detach();
+        } else if let Some(delivery) = cx.try_global::<Delivery>() {
+            let _ = delivery.0.try_send(alert);
+        }
     }
+
+    pub(crate) fn open_notification_alert(&mut self, alert: &Alert, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.as_ref().is_some_and(|session| session.user.id == alert.account_id) {
+            self.open_message_target(super::message_jump::MessageTarget::from_alert(alert), window, cx);
+        }
+    }
+
+    pub(super) fn notification_layer(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let alert = self.notifications.alert.as_ref()?.clone();
+        if self.presence_mode == "dnd" || !self.notifications.preferences.global.desktop {
+            return None;
+        }
+        Some(div().absolute().bottom_4().right_4().left_4().flex().justify_end()
+            .child(div().relative().w(px(360.)).max_w_full().occlude()
+                .child(div().id("open-in-app-alert").cursor_pointer()
+                    .child(desktop_notifications::card(&alert, cx))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.notifications.alert = None;
+                        view.open_notification_alert(&alert, window, cx);
+                        cx.notify();
+                    })))
+                .child(div().absolute().top_2().right_2()
+                    .child(desktop_notifications::dismiss_button().on_click(cx.listener(|view, _, _, cx| {
+                        cx.stop_propagation();
+                        view.notifications.alert = None;
+                        cx.notify();
+                    })))))
+            .into_any_element())
+    }
+
     pub(super) fn notifications_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let busy = self.notifications.pending || !self.notifications.loaded;
@@ -259,7 +297,6 @@ impl Workspace {
                 self.notifications
                     .error
                     .iter()
-                    .chain(self.notifications.delivery_error.iter())
                     .map(|error| div().text_sm().text_color(colors.danger).child(error.clone())),
             )
             .when(!self.notifications.loaded && !self.notifications.pending, |body| {
@@ -274,7 +311,11 @@ impl Workspace {
                     div()
                         .text_sm()
                         .text_color(colors.muted_foreground)
-                        .child(tr("notifications.saving_loading")),
+                        .child(if self.notifications.loading {
+                            tr("common.loading")
+                        } else {
+                            tr("notifications.saving")
+                        }),
                 )
             });
 
@@ -384,7 +425,7 @@ impl Workspace {
             let global = &self.notifications.preferences.global;
             let mut desktop = super::modals::settings_card(
                 tr("settings.notification_delivery"),
-                None,
+                desktop_notifications::uses_in_app_card(cx).then(|| tr("notifications.wayland_delivery")),
                 cx,
             );
             for (id, label, key, checked) in [
@@ -457,11 +498,43 @@ impl Workspace {
                 cx,
             )
             .child(
-                div()
-                    .text_sm()
-                    .text_color(colors.muted_foreground)
-                    .child(tr("notifications.set_overrides_from_the_server_menu_by_right_clicking_a_channel_or_dm_or_usi")),
+                Button::new("notification-add-override")
+                    .label(tr(if self.notifications.choosing_override {
+                        "common.cancel"
+                    } else {
+                        "notifications.add_override"
+                    }))
+                    .disabled(busy)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.notifications.choosing_override = !view.notifications.choosing_override;
+                        cx.notify();
+                    })),
             );
+            if self.notifications.choosing_override {
+                let targets = self.servers.iter().map(|server| Target {
+                    scope: "servers", id: server.id.clone(), label: server.name.clone(),
+                }).chain(self.channels.iter()
+                    .map(|channel| Target::channel(channel.id.clone(), channel.name.clone(), false)))
+                    .chain(self.home.direct_messages().iter().map(|dm| Target::channel(dm.id.clone(), dm.channel().name, true)));
+                exceptions = exceptions.child(
+                    div().flex().flex_col().gap_1().children(targets.map(|target| {
+                        let scope = match target.scope {
+                            "servers" => tr("notifications.server"),
+                            "dms" => tr("common.conversation"),
+                            _ => tr("common.channel"),
+                        };
+                        controls::navigation_row(
+                            gpui::SharedString::from(format!("notification-add-{}-{}", target.scope, target.id)),
+                            format!("{scope} · {}", target.label),
+                        )
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.notifications.choosing_override = false;
+                            view.notifications.selected = Some(target.clone());
+                            cx.notify();
+                        }))
+                    })),
+                );
+            }
             let mut any_overrides = false;
             for (scope, label, rules) in [
                 ("servers", tr("notifications.server"), &self.notifications.preferences.servers),

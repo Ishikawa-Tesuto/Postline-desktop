@@ -191,6 +191,10 @@ impl Home {
         self.dms.iter().any(|dm| dm.id == channel_id && dm.is_group)
     }
 
+    pub(super) fn direct_messages(&self) -> &[DirectMessage] {
+        &self.dms
+    }
+
     pub(super) fn find_dm(&self, channel_id: &str) -> Option<DirectMessage> {
         self.dms.iter().find(|dm| dm.id == channel_id).cloned()
     }

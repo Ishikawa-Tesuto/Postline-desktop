@@ -62,6 +62,7 @@ pub(super) struct OpenModal {
     pub(super) return_to_settings: Option<SettingsTab>,
     pub(super) sequence: usize,
     motion: Motion,
+    settings_nav_open: bool,
 }
 
 impl OpenModal {
@@ -110,16 +111,16 @@ pub(super) enum SettingsTab {
 }
 
 impl SettingsTab {
-    const PREFERENCES: [Self; 7] = [
+    const PREFERENCES: [Self; 5] = [
         Self::Appearance,
         Self::Language,
         Self::Chat,
-        Self::VoiceVideo,
-        Self::RichPresence,
-        Self::Network,
         Self::Notifications,
+        Self::VoiceVideo,
     ];
     const ACCOUNT: [Self; 2] = [Self::Account, Self::Security];
+    const ACTIVITY: [Self; 1] = [Self::RichPresence];
+    const ADVANCED: [Self; 2] = [Self::Network, Self::About];
 
     pub(super) fn id(self) -> &'static str {
         match self {
@@ -137,9 +138,10 @@ impl SettingsTab {
     }
 
     pub(super) fn from_nav_id(id: &str) -> Option<Self> {
-        Self::PREFERENCES.into_iter()
-            .chain(Self::ACCOUNT)
-            .chain([Self::About])
+        Self::ACCOUNT.into_iter()
+            .chain(Self::PREFERENCES)
+            .chain(Self::ACTIVITY)
+            .chain(Self::ADVANCED)
             .find(|tab| tab.id() == id)
     }
 
@@ -223,10 +225,13 @@ fn user_settings_nav_button(
         .on_click(cx.listener(move |view, _, window, cx| {
             if let Some(OpenModal {
                 content: ModalContent::Settings(active),
+                settings_nav_open,
                 ..
             }) = &mut view.modal
             {
+                *settings_nav_open = false;
                 if *active == tab {
+                    cx.notify();
                     return;
                 }
                 *active = tab;
@@ -461,6 +466,7 @@ impl Workspace {
             restore_focus,
             return_to_settings,
             sequence: self.modal_sequence,
+            settings_nav_open: false,
             motion: Motion::themed(
                 cx, crate::appearance::themes::MotionKind::Modals,
                 cx.global::<AppearancePreferences>().options.animate_modals,
@@ -507,6 +513,13 @@ impl Workspace {
             return;
         }
         if self.dismiss_color_picker(cx) { return; }
+        if !settings_wide(modal_inner_width(window, SETTINGS_WIDTH), f32::from(window.rem_size())) {
+            if let Some(modal) = self.modal.as_mut().filter(|modal| modal.settings_nav_open) {
+                modal.settings_nav_open = false;
+                cx.notify();
+                return;
+            }
+        }
         if matches!(self.modal.as_ref().map(|modal| &modal.content), Some(ModalContent::ThemeWorkshop))
             && self.dismiss_theme_editor(window, cx)
         {
@@ -1129,38 +1142,52 @@ impl Workspace {
         let started = std::time::Instant::now();
         let colors = Theme::global(cx).colors;
         let busy = self.profile_busy();
-        let tabs = div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(settings_nav_heading(
-                        tr("settings.category_preferences"),
-                        cx,
-                    ))
-                    .children(
-                        SettingsTab::PREFERENCES
-                            .into_iter()
-                            .map(|tab| user_settings_nav_button(tab, selected, busy, cx)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(settings_nav_heading(tr("settings.category_account"), cx))
-                    .children(
-                        SettingsTab::ACCOUNT
-                            .into_iter()
-                            .map(|tab| user_settings_nav_button(tab, selected, busy, cx)),
-                    ),
-            )
-            .child(user_settings_nav_button(SettingsTab::About, selected, busy, cx));
+        let groups: [(_, &[SettingsTab]); 4] = [
+            (tr("settings.category_account"), &SettingsTab::ACCOUNT),
+            (tr("settings.category_preferences"), &SettingsTab::PREFERENCES),
+            (tr("settings.category_activity"), &SettingsTab::ACTIVITY),
+            (tr("settings.category_advanced"), &SettingsTab::ADVANCED),
+        ];
+        let tabs = div().flex().flex_col().gap_4().children(groups.map(|(label, tabs)| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(settings_nav_heading(label, cx))
+                .children(tabs.iter().copied().map(|tab| user_settings_nav_button(tab, selected, busy, cx)))
+        }));
+
+        let width = modal_inner_width(window, SETTINGS_WIDTH);
+        let compact = !settings_wide(width, f32::from(window.rem_size()));
+        let mut tabs = Some(tabs.into_any_element());
+        let mut picker = None;
+        if compact {
+            let open = self.modal.as_ref().is_some_and(|modal| modal.settings_nav_open);
+            if open {
+                picker = tabs.take();
+            }
+            tabs = Some(
+                super::controls::row_button("settings-section-picker")
+                    .w_full().justify_between().selected(open)
+                    .child(div().min_w(px(0.)).truncate().child(if open {
+                        tr("settings.choose_section")
+                    } else {
+                        selected.label()
+                    }))
+                    .child(div().flex_shrink_0().child(if open { "▴" } else { "▾" }))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        if let Some(modal) = &mut view.modal {
+                            modal.settings_nav_open = !modal.settings_nav_open;
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if let Some(picker) = picker {
+            return entity_settings_with_footer(tabs, picker, None, width, window, cx)
+                .into_any_element();
+        }
 
         let preferences = cx.global::<AppearancePreferences>();
         let options = preferences.options;
@@ -1173,7 +1200,7 @@ impl Workspace {
             .child(settings_page_intro(selected.label(), None, cx));
         let content = match selected {
             SettingsTab::Language => content
-                .child(settings_card(tr("settings.language_list"), None, cx)
+                .child(settings_card(tr("settings.language_list"), Some(tr("settings.language_applies_immediately")), cx)
                     .children(crate::locale::Language::ALL.iter().copied().enumerate().map(|(index, language)| {
                         let current = language == options.language;
                         super::controls::row_button(("setting-language", index))
@@ -1200,7 +1227,7 @@ impl Workspace {
                                 }))
                             },
                         ))
-                        .child(controls_workshop_entry(self, cx)),
+                        .child(controls_workshop_entry(cx)),
                 )
                 .child(
                     settings_card(
@@ -1241,9 +1268,11 @@ impl Workspace {
                     )
                     .child(div().text_sm().text_color(colors.muted_foreground).child(
                         if options.enter_sends {
-                            tr("settings.shift_enter_for_a_new_line")
+                            tr("settings.chat_keys_enter_sends")
+                        } else if cfg!(target_os = "macos") {
+                            tr("settings.chat_keys_command_sends")
                         } else {
-                            tr("settings.ctrl_enter_to_send")
+                            tr("settings.chat_keys_control_sends")
                         },
                     )),
             ),
@@ -1258,7 +1287,7 @@ impl Workspace {
 
         let footer = (selected == SettingsTab::Network).then(|| self.proxy_action_dock(cx).into_any_element());
         let result = entity_settings_with_footer(
-            Some(tabs),
+            tabs,
             motion::reveal(
                 content.when(save_error, |body| {
                     body.child(
@@ -1273,7 +1302,7 @@ impl Workspace {
                 cx,
             ),
             footer,
-            modal_inner_width(window, SETTINGS_WIDTH),
+            width,
             window,
             cx,
         )
@@ -2030,7 +2059,7 @@ impl IntoElement for ModalScene {
     }
 }
 
-fn controls_workshop_entry(_view: &Workspace, cx: &Context<Workspace>) -> impl IntoElement {
+fn controls_workshop_entry(cx: &Context<Workspace>) -> impl IntoElement {
     let theme = Theme::global(cx);
     let name = cx
         .global::<crate::appearance::themes::ThemeLibrary>()
@@ -2038,13 +2067,13 @@ fn controls_workshop_entry(_view: &Workspace, cx: &Context<Workspace>) -> impl I
         .name;
     div()
         .flex()
-        .flex_col()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
         .gap_3()
-        .p_3()
-        .rounded(theme.radius)
-        .border_1()
+        .pt_2()
+        .border_t_1()
         .border_color(theme.colors.border)
-        .bg(theme.colors.background)
         .child(
             div().flex().items_center().justify_between().gap_2()
                 .child(div().flex().flex_col().gap_1()

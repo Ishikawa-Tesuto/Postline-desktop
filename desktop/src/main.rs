@@ -154,6 +154,16 @@ impl AppShell {
         }
         self.background.detach_ui();
     }
+    fn show_notification(&self, alert: desktop_notifications::Alert, cx: &mut App) -> Result<()> {
+        self.open(cx)?;
+        if let (Some(window), Some(workspace)) = (*self.window.borrow(), self.workspace.borrow().clone()) {
+            window.update(cx, |_, window, cx| {
+                workspace.update(cx, |view, cx| view.open_notification_alert(&alert, window, cx));
+            })?;
+        }
+        Ok(())
+    }
+
     /// Open the existing join preview, even if the window was in the tray.
     fn show_invite(&self, identifier: String, cx: &mut App) -> Result<()> {
         self.open(cx)?;
@@ -237,7 +247,8 @@ fn main() -> Result<()> {
     gpui::postline_perf::mark("startup.primary_instance");
     appearance::activate_saved_language();
     let runtime_handle = runtime.handle().clone();
-    let background = BackgroundGateway::new(runtime_handle.clone());
+    let (alert_tx, alerts) = tokio::sync::mpsc::channel(16);
+    let background = BackgroundGateway::new(runtime_handle.clone()).with_notifications(alert_tx.clone());
 
     Application::new()
         .with_assets(server_icons::RailAssets)
@@ -252,7 +263,14 @@ fn main() -> Result<()> {
 
             // The shell is kept alive by the event-driven tray task; it doesn't
             // retain the Workspace entity or a window-specific task.
-            let shell = AppShell::new(background, runtime_handle);
+            let shell = AppShell::new(background, runtime_handle.clone());
+            let notification_shell = shell.clone();
+            cx.set_global(desktop_notifications::Delivery(alert_tx));
+            desktop_notifications::start(alerts, move |alert, cx| {
+                if let Err(error) = notification_shell.show_notification(alert, cx) {
+                    eprintln!("Postline notification could not open the conversation: {error:#}");
+                }
+            }, runtime_handle, cx);
             let shutdown_shell = shell.clone();
             cx.on_app_quit(move |cx| {
                 if let Some(workspace) = shutdown_shell.workspace.borrow().clone() {
@@ -315,7 +333,6 @@ fn main() -> Result<()> {
                 // native windows must not disconnect the live UI subscriber.
                 let current = *closed_window.borrow();
                 if current.is_some_and(|handle| handle.update(cx, |_, _, _| ()).is_err())
-                    || cx.windows().is_empty()
                 {
                     *closed_window.borrow_mut() = None;
                     detached_background.detach_ui();

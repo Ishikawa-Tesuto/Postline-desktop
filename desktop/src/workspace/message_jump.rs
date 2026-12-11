@@ -25,6 +25,14 @@ impl MessageTarget {
         })
     }
 
+    pub(super) fn from_alert(alert: &crate::desktop_notifications::Alert) -> Self {
+        Self {
+            channel_id: alert.channel_id.clone(),
+            message_id: alert.message_id,
+            server_id: alert.server_id.clone(),
+        }
+    }
+
     fn matches(&self, server: Option<&str>, channel: Option<&str>) -> bool {
         self.server_id.as_deref() == server && Some(self.channel_id.as_str()) == channel
     }

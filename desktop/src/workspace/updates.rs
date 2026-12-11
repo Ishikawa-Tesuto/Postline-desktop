@@ -170,7 +170,15 @@ impl Workspace {
     pub(super) fn about_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let checking = matches!(self.update_check, UpdateCheck::Checking);
-        let mut card = settings_card(tr("settings.version"), None, cx)
+        #[cfg(target_os = "windows")]
+        let update_hint = if windows::available() {
+            tr("updates.portable_hint")
+        } else {
+            tr("updates.installer_hint")
+        };
+        #[cfg(not(target_os = "windows"))]
+        let update_hint = tr("updates.package_hint");
+        let mut card = settings_card(tr("settings.version"), Some(update_hint), cx)
             .child(div().text_sm().child(crate::VERSION))
             .child(controls::labelled_action("check-for-updates", if checking { tr("updates.checking") } else { tr("updates.check") })
                 .disabled(self.update_check.busy())

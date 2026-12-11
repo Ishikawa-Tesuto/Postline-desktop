@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use gpui::prelude::*;
 use gpui::{
@@ -11,7 +11,7 @@ use postline_core::Channel;
 
 use crate::{
     locale::tr,
-    server_icons::{action_icon, decode_banner, BACK, FIT, HEADPHONES_OFF, MIC_OFF},
+    server_icons::{action_icon, decode_banner, FIT, HEADPHONES_OFF, MIC_OFF},
     ui::{
         controls::Button,
         menu::{Item, Menu},
@@ -38,9 +38,11 @@ pub(super) struct StreamView {
     owns_fullscreen: bool,
 }
 
+type StageFeed<'a> = (&'a str, &'a gpui::Entity<video::Feed>);
+
 enum StageTile<'a> {
     Person(&'a Person),
-    Video(&'a str, &'a gpui::Entity<video::Feed>),
+    Screen(StageFeed<'a>),
 }
 
 #[derive(Clone, Copy)]
@@ -186,10 +188,6 @@ impl Workspace {
     fn stream_view_content(&self, view: &StreamView, feed: &gpui::Entity<video::Feed>, cx: &Context<Self>) -> impl IntoElement {
         let theme = Theme::global(cx);
         let colors = theme.colors;
-        let info = &feed.read(cx).info;
-        let name = self.authors.get(&info.owner_id).or_else(|| self.voice.people.iter()
-            .find(|person| person.id == info.owner_id).map(|person| &person.name)).unwrap_or(&info.name);
-        let screen = info.kind == video::Kind::Screen;
         let radius = crate::appearance::themes::FrameTarget::VoiceTile.current(cx);
         div().id("voice-stream-view").w_full().min_w(px(0.)).min_h(px(0.))
             .when(view.fullscreen, |root| root.h_full())
@@ -202,23 +200,36 @@ impl Workspace {
                     workspace.stream_view_back(window, cx);
                 }
             }))
-            .child(div().w_full().flex_shrink_0().flex().items_center().gap_2().px_3().py_2()
-                .border_b_1().border_color(colors.border)
-                .when(!view.fullscreen, |header| header.child(icon_action("voice-stream-back", tr("voice.stream_back_to_stage"), BACK)
-                    .on_click(cx.listener(|workspace, _, window, cx| workspace.stream_view_back(window, cx)))))
-                .child(div().min_w(px(0.)).flex_1().flex().items_center().gap_2()
-                    .child(div().min_w(px(0.)).truncate().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
-                    .when(screen, |row| row.child(video::live_badge(cx)))
-                    .when(!screen, |row| row.child(div().min_w(px(0.)).truncate().text_xs().text_color(colors.muted_foreground)
-                        .child(tr("voice.camera_stream")))))
-                .child(icon_action("voice-stream-fullscreen", tr(if view.fullscreen { "voice.exit_fullscreen" } else { "voice.fullscreen" }), FIT)
-                    .selected(view.fullscreen)
-                    .on_click(cx.listener(|workspace, _, window, cx| workspace.toggle_stream_fullscreen(window, cx)))))
-            .child(div().flex().flex_col().flex_1().min_h(px(0.)).min_w(px(0.)).w_full()
-                .when(!view.fullscreen, |panel| panel.p_2())
-                .child(div().relative().flex_1().min_h(px(0.)).min_w(px(0.)).w_full().rounded(radius)
+            .when(!view.fullscreen, |root| root.p_2())
+            .child(
+                div().relative().flex_1().min_h(px(0.)).min_w(px(0.)).w_full().rounded(radius)
                     .when(!view.fullscreen, |panel| panel.border_1().border_color(colors.border))
-                    .overflow_hidden().bg(colors.sidebar).child(feed.clone())))
+                    .overflow_hidden().bg(colors.sidebar)
+                    .child(
+                        div().id("voice-stream-frame").absolute().inset_0().child(feed.clone())
+                            .when(!view.fullscreen, |frame| {
+                                frame.cursor_pointer().on_click(cx.listener(|workspace, _, window, cx| {
+                                    workspace.stream_view_back(window, cx);
+                                }))
+                            }),
+                    )
+                    .child(
+                        div().absolute().bottom_2().right_2().rounded(theme.radius)
+                            .bg(colors.background.opacity(0.88))
+                            .child(
+                                icon_action("voice-stream-fullscreen", tr(if view.fullscreen {
+                                    "voice.exit_fullscreen"
+                                } else {
+                                    "voice.fullscreen"
+                                }), FIT)
+                                .selected(view.fullscreen)
+                                .on_click(cx.listener(|workspace, _, window, cx| {
+                                    cx.stop_propagation();
+                                    workspace.toggle_stream_fullscreen(window, cx);
+                                })),
+                            ),
+                    ),
+            )
     }
 
     pub(in crate::workspace) fn voice_fullscreen_button(&self, window: &Window, cx: &Context<Self>) -> Button {
@@ -260,10 +271,21 @@ impl Workspace {
             &[]
         };
         let mut tiles: Vec<_> = people.iter().map(StageTile::Person).collect();
+        let mut cameras = BTreeMap::new();
         if connected {
-            tiles.extend(self.voice.video_feeds.iter().filter_map(|(id, feed)| {
-                self.stage_feed_visible(&room.id, feed, cx).then_some(StageTile::Video(id.as_str(), feed))
-            }));
+            for (id, feed) in &self.voice.video_feeds {
+                let info = &feed.read(cx).info;
+                let stream = (id.as_str(), feed);
+                match info.kind {
+                    video::Kind::Camera => {
+                        cameras.insert(info.owner_id.as_str(), stream);
+                    }
+                    video::Kind::Screen if self.stage_feed_visible(&room.id, feed, cx) => {
+                        tiles.push(StageTile::Screen(stream));
+                    }
+                    video::Kind::Screen => {}
+                }
+            }
         }
         let (columns, tile_width) = stage_grid(width, tiles.len());
         let join_room = room.clone();
@@ -288,8 +310,10 @@ impl Workspace {
                         div().w_full().flex().flex_shrink_0().justify_center()
                             .gap(px(TILE_GAP))
                             .children(row.iter().map(|tile| match tile {
-                                StageTile::Person(person) => self.voice_tile(room, person, px(tile_width), cx).into_any_element(),
-                                StageTile::Video(id, feed) => self.voice_stream_tile(id, feed, px(tile_width), cx).into_any_element(),
+                                StageTile::Person(person) => self.voice_tile(
+                                    room, person, cameras.get(person.id.as_str()).copied(), px(tile_width), cx,
+                                ).into_any_element(),
+                                StageTile::Screen((id, feed)) => self.voice_stream_tile(id, feed, px(tile_width), cx).into_any_element(),
                             }))
                     }))
                     .when(people.is_empty() && !connected, |grid| {
@@ -344,6 +368,7 @@ impl Workspace {
         &self,
         room: &Channel,
         person: &Person,
+        camera: Option<StageFeed<'_>>,
         width: Pixels,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -370,6 +395,7 @@ impl Workspace {
         let avatar_size = (height / 3.).min(px(96.));
         let channel = room.id.clone();
         let user = person.id.clone();
+        let camera_stream = camera.map(|(id, _)| id.to_owned());
         div()
             .id(SharedString::from(format!(
                 "voice-stage-person-{}",
@@ -393,16 +419,21 @@ impl Workspace {
                 colors.border
             })
             .cursor_pointer()
-            .children(banner.map(|image| {
-                div().absolute().inset_0().child(
-                    img(image)
-                        .size_full()
-                        .rounded(radius)
-                        .object_fit(ObjectFit::Fill)
-                        .opacity(0.64),
-                )
-            }))
-            .child(self.person_avatar(name, portrait, avatar_size, cx.weak_entity()))
+            .when(camera.is_none(), |tile| {
+                tile.children(banner.map(|image| {
+                    div().absolute().inset_0().child(
+                        img(image)
+                            .size_full()
+                            .rounded(radius)
+                            .object_fit(ObjectFit::Fill)
+                            .opacity(0.64),
+                    )
+                }))
+                .child(self.person_avatar(name, portrait, avatar_size, cx.weak_entity()))
+            })
+            .when_some(camera, |tile, (_, feed)| {
+                tile.child(div().absolute().inset_0().child(feed.clone()))
+            })
             .child(
                 div().absolute().bottom_2().left_2().right_2().flex().child(
                     div()
@@ -437,7 +468,11 @@ impl Workspace {
                 ),
             )
             .on_click(cx.listener(move |view, event, window, cx| {
-                view.show_mini_profile(profile.clone(), menu_position(event), window, cx);
+                if let Some(stream) = &camera_stream {
+                    view.open_stream_view(stream, window, cx);
+                } else {
+                    view.show_mini_profile(profile.clone(), menu_position(event), window, cx);
+                }
             }))
             .on_mouse_down(
                 MouseButton::Right,
@@ -458,13 +493,11 @@ impl Workspace {
         let theme = Theme::global(cx);
         let colors = theme.colors;
         let info = &feed.read(cx).info;
-        let screen = info.kind == video::Kind::Screen;
         let name = self.authors.get(&info.owner_id).or_else(|| self.voice.people.iter()
             .find(|person| person.id == info.owner_id).map(|person| &person.name))
             .unwrap_or(&info.name);
         let radius = crate::appearance::themes::FrameTarget::VoiceTile.current(cx);
         let stream = id.to_owned();
-        let expand_stream = stream.clone();
         let owner = info.owner_id.clone();
         let menu_channel = self.voice.channel_id.clone();
         div().id(SharedString::from(format!("voice-stage-stream-{id}")))
@@ -479,22 +512,13 @@ impl Workspace {
                     workspace.show_voice_participant_menu(channel, &owner, event.position, window, cx);
                 }
             }))
-            .child(feed.clone())
-            .child(div().absolute().top_2().right_2().rounded(theme.radius)
-                .bg(colors.background.opacity(0.88)).text_color(colors.foreground)
-                .child(icon_action("voice-stream-expand", tr("voice.stream_expand"), FIT)
-                    .on_click(cx.listener(move |workspace, _, window, cx| {
-                        cx.stop_propagation();
-                        workspace.open_stream_view(&expand_stream, window, cx);
-                    }))))
+            .child(div().absolute().inset_0().child(feed.clone()))
             .child(div().absolute().bottom_2().left_2().right_2().flex().child(
                 div().min_w(px(0.)).max_w_full().px_2().py_1().flex().items_center().gap_2()
                     .rounded(theme.radius).bg(colors.background.opacity(0.88))
                     .text_color(colors.foreground).text_sm().font_weight(FontWeight::SEMIBOLD)
                     .child(div().min_w(px(0.)).truncate().child(name.clone()))
-                    .when(screen, |row| row.child(video::live_badge(cx)))
-                    .when(!screen, |row| row.child(div().min_w(px(0.)).truncate().text_xs().text_color(colors.muted_foreground)
-                        .child(tr("voice.camera_stream")))),
+                    .child(video::live_badge(cx)),
             ))
     }
 

@@ -23,7 +23,9 @@ impl Render for Workspace {
         self.sync_voice_stream_view(window, cx);
         // Do not render a second copy of the Feed in the cached base surface.
         if let Some(stream) = self.voice_stream_fullscreen_layer(cx) {
-            return stream;
+            return div().relative().size_full().child(stream)
+                .children(self.notification_layer(cx).map(|card| deferred(card).with_priority(6)))
+                .into_any_element();
         }
         self.sync_dock_reveal(cx);
         if self.display_user().is_none() {
@@ -113,6 +115,7 @@ impl Render for Workspace {
                 root.child(deferred(self.profile_menu_surface.clone()).with_priority(3))
             })
             .children(crate::title_bar::resize_handles(window))
+            .children(self.notification_layer(cx).map(|card| deferred(card).with_priority(6)))
             .into_any_element()
     }
 }

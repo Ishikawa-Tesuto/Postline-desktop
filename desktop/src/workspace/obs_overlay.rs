@@ -1200,14 +1200,13 @@ impl Workspace {
         &self,
         group: &Group,
         users: &BTreeMap<String, String>,
-        user_id: &Entity<InputState>,
         exclude: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (key, title) = if exclude {
-            ("exclude", "Exclude")
+            ("exclude", tr("obs.group_exclude"))
         } else {
-            ("include", "Include")
+            ("include", tr("obs.group_include"))
         };
         let empty = BTreeSet::new();
         let list = match (&group.excluded, exclude) {
@@ -1216,16 +1215,7 @@ impl Workspace {
             (None, _) if exclude == (group.mode == GroupMode::Exclude) => &group.users,
             _ => &empty,
         };
-        let manual = user_id.clone();
         settings_card(title, None, cx)
-            .child(
-                controls::labelled_action(key, tr("obs.add_by_id")).on_click(cx.listener(
-                    move |view, _, _, cx| {
-                        let id = manual.read(cx).value().trim().to_owned();
-                        view.change_obs_group_member(&id, exclude, cx);
-                    },
-                )),
-            )
             .child(
                 div()
                     .flex()
@@ -1505,7 +1495,6 @@ impl Workspace {
                                     ),
                             )
                             .child(self.obs_group_options(group, cx))
-                            .child(Input::new(&group_user_input))
                             .child(
                                 div()
                                     .flex()
@@ -1515,7 +1504,6 @@ impl Workspace {
                                         self.obs_group_members(
                                             group,
                                             &users,
-                                            &group_user_input,
                                             false,
                                             cx,
                                         ),
@@ -1524,10 +1512,26 @@ impl Workspace {
                                         self.obs_group_members(
                                             group,
                                             &users,
-                                            &group_user_input,
                                             true,
                                             cx,
                                         ),
+                                    )),
+                            )
+                            .child(
+                                settings_card(tr("obs.add_by_id"), None, cx)
+                                    .child(Input::new(&group_user_input))
+                                    .child(div().flex().flex_wrap().gap_2().children(
+                                        [false, true].map(|exclude| {
+                                            let input = group_user_input.clone();
+                                            controls::labelled_action(
+                                                ("obs-group-manual-member", usize::from(exclude)),
+                                                if exclude { tr("obs.group_exclude") } else { tr("obs.group_include") },
+                                            )
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                let id = input.read(cx).value().trim().to_owned();
+                                                view.change_obs_group_member(&id, exclude, cx);
+                                            }))
+                                        })
                                     )),
                             )
                     }),

@@ -1219,14 +1219,12 @@ impl Workspace {
             None,
             cx,
         )
-        .when(!has_other_devices, |card| {
-            card.child(div().text_sm().text_color(colors.muted_foreground).child(
-                if self.security.loading && self.security.last_sessions_fetch.is_none() {
-                    tr("security.loading_sessions")
-                } else {
-                    tr("security.no_other_devices")
-                },
-            ))
+        .when(self.security.loading, |card| {
+            card.child(div().text_sm().text_color(colors.muted_foreground).child(tr("security.loading_sessions")))
+        })
+        .when(!has_other_devices && !self.security.loading && self.security.error.is_none()
+            && self.security.last_sessions_fetch.is_some(), |card| {
+            card.child(div().text_sm().text_color(colors.muted_foreground).child(tr("security.no_other_devices")))
         })
         .children(others.map(|session| self.session_row(session, false, cx)))
         .flex_shrink_0();

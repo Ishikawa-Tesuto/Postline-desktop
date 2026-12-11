@@ -37,6 +37,7 @@ pub(super) struct ServerSettings {
     banner: Option<String>,
     pending: bool,
     error: Option<String>,
+    unsaved_prompt: bool,
     roles_tab: bool,
     onboarding_tab: bool,
     rules_tab: bool,
@@ -69,7 +70,7 @@ impl ServerSettings {
         if !self.has_unsaved_overview(cx) && !self.has_unsaved_role(cx)
             && !self.has_unsaved_onboarding() && !self.has_unsaved_official_invite(cx)
             && !self.has_unsaved_rules(cx) { return false; }
-        self.error = Some(tr("settings.unsaved_changes").to_owned());
+        self.unsaved_prompt = true;
         true
     }
 
@@ -537,6 +538,7 @@ impl Workspace {
                 banner,
                 pending: false,
                 error: None,
+                unsaved_prompt: false,
                 roles_tab,
                 onboarding_tab,
                 rules_tab,
@@ -929,25 +931,11 @@ impl Workspace {
                             if old_tab == tab {
                                 return;
                             }
-                            if settings.has_unsaved_overview(cx) {
-                                settings.error = Some(tr("settings.unsaved_changes").into());
-                                cx.notify(); return;
-                            }
-                            if settings.has_unsaved_role(cx) {
-                                settings.error = Some(tr("common.save_or_reset_the_role_changes").into());
+                            if settings.block_close_for_unsaved_changes(cx) {
                                 cx.notify();
                                 return;
                             }
-                            if settings.has_unsaved_onboarding() || settings.has_unsaved_official_invite(cx) {
-                                settings.error = Some(tr("onboarding.unsaved").into());
-                                cx.notify();
-                                return;
-                            }
-                            if settings.has_unsaved_rules(cx) {
-                                settings.error = Some(tr("rules.unsaved").to_owned());
-                                cx.notify();
-                                return;
-                            }
+                            settings.unsaved_prompt = false;
                             settings.roles_tab = tab == 1;
                             settings.onboarding_tab = tab == 2;
                             settings.rules_tab = tab == 3;
@@ -1000,6 +988,7 @@ impl Workspace {
     fn reset_server_settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ModalContent::ServerSettings(settings)) = self.modal.as_mut().map(|m| &mut m.content) else { return; };
         if settings.pending || settings.official_busy || settings.rules_editor.busy { return; }
+        settings.unsaved_prompt = false;
         if settings.roles_tab { self.reset_role(window, cx); return; }
         if settings.rules_tab { self.discard_rules_changes(window, cx); return; }
         if settings.onboarding_tab {
@@ -1029,6 +1018,17 @@ impl Workspace {
         let busy = settings.pending || settings.official_busy || settings.rules_editor.busy;
         if !dirty && !invite_dirty && !busy { return None; }
         Some(super::modals::settings_action_dock(cx)
+            .when(settings.unsaved_prompt && (dirty || invite_dirty), |dock| {
+                dock.child(div().flex_1().min_w(px(160.)).text_sm().child(tr("settings.unsaved_changes")))
+                    .child(Button::new("settings-continue-editing").ghost().label(tr("settings.continue_editing"))
+                        .disabled(busy)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if let Some(ModalContent::ServerSettings(settings)) = view.modal.as_mut().map(|modal| &mut modal.content) {
+                                settings.unsaved_prompt = false;
+                                cx.notify();
+                            }
+                        })))
+            })
             .child(Button::new("settings-reset").ghost().label(tr("common.reset")).disabled(busy)
                 .on_click(cx.listener(|view, _, window, cx| view.reset_server_settings_page(window, cx))))
             .when(dirty || (busy && !invite_dirty), |dock| dock.child(

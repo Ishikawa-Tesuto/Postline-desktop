@@ -2,7 +2,7 @@
 use gpui::prelude::FluentBuilder;
 use std::{fs, io, path::PathBuf};
 use gpui::{div, px, AppContext, Context, Entity, IntoElement, ParentElement, Styled, Window};
-use gpui_component::{button::ButtonVariants, input::{Input, InputState}, Theme};
+use gpui_component::{button::ButtonVariants, input::{Input, InputEvent, InputState}, Disableable, Theme};
 use postline_core::{Api, Config, ProxyMode, ProxySettings};
 use crate::{locale::tr, ui::controls::Button};
 use super::{modals::ModalContent, Workspace};
@@ -68,6 +68,15 @@ impl ProxyState {
         let port = initialized_input(&if settings.port == 0 { "".into() } else { settings.port.to_string() }, "7890", false, window, cx);
         let username = initialized_input(&settings.username, tr("proxy.username_placeholder"), false, window, cx);
         let password = initialized_input(&settings.password, tr("proxy.password_placeholder"), true, window, cx);
+        for field in [&host, &port, &username, &password] {
+            cx.subscribe(field, |view, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    view.proxy.error = None;
+                    view.proxy.status = None;
+                    cx.notify();
+                }
+            }).detach();
+        }
         Self { saved: settings, mode, host, port, username, password, error: None, status: None }
     }
 
@@ -154,10 +163,18 @@ impl Workspace {
     }
 
     pub(super) fn proxy_action_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let edited = self.proxy.read(cx).map_or(true, |draft| draft != self.proxy.saved);
+        let colors = Theme::global(cx).colors;
+        let feedback = self.proxy.error.as_deref().map(|message| (message, colors.danger))
+            .or_else(|| self.proxy.status.as_deref().map(|message| (message, colors.success)))
+            .or_else(|| edited.then_some((tr("proxy.unsaved_changes"), colors.muted_foreground)));
         super::modals::settings_action_dock(cx)
-            .child(Button::new("proxy-reset").ghost().label(tr("common.reset"))
+            .when_some(feedback, |dock, (message, color)| {
+                dock.child(div().flex_1().min_w(px(120.)).text_sm().text_color(color).child(message.to_owned()))
+            })
+            .child(Button::new("proxy-reset").ghost().label(tr("common.reset")).disabled(!edited)
                 .on_click(cx.listener(|view, _, window, cx| view.reset_proxy(window, cx))))
-            .child(Button::new("proxy-apply").primary().label(tr("proxy.apply"))
+            .child(Button::new("proxy-apply").primary().label(tr("proxy.apply")).disabled(!edited)
                 .on_click(cx.listener(|view, _, window, cx| view.apply_proxy(window, cx))))
     }
 
@@ -207,8 +224,5 @@ impl Workspace {
             ))
             .when(self.proxy.mode == ProxyMode::System, |body| body.child(div().text_sm()
                 .text_color(colors.muted_foreground).child(tr("proxy.system_hint"))))
-            .children(self.proxy.error.iter().map(|error| div().text_sm().text_color(colors.danger).child(error.clone())))
-            .children(self.proxy.status.iter().map(|text| div().text_sm().text_color(colors.success).child(text.clone())))
-
     }
 }

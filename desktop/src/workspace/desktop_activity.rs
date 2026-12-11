@@ -328,13 +328,12 @@ impl Workspace {
                             view.commit_desktop_activity(cx);
                         })),
                     )
-                    .children(
-                        state
-                            .published
-                            .as_ref()
-                            .filter(|_| state.preferences.enabled)
-                            .map(|name| div().child(name.clone())),
-                    )
+                    .when(state.preferences.enabled, |card| {
+                        card.child(div().text_sm().child(match &state.published {
+                            Some(name) => crate::locale::tf!("activity.visible_now", name = name.as_str()),
+                            None => tr("activity.nothing_visible").to_owned(),
+                        }))
+                    })
                     .children(
                         state
                             .error
@@ -344,6 +343,38 @@ impl Workspace {
             )
             .child(
                 settings_card(tr("activity.programs"), None, cx)
+                    .child(
+                        controls::labelled_action("activity-scan", tr("activity.scan"))
+                            .disabled(state.scanning)
+                            .on_click(cx.listener(|view, _, _, cx| view.scan_desktop_programs(cx))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(candidates.map(|process| {
+                                let process = process.clone();
+                                controls::labelled_action(
+                                    gpui::SharedString::from(format!("activity-found-{process}")),
+                                    process.clone(),
+                                )
+                                .on_click(cx.listener(
+                                    move |view, _, window, cx| {
+                                        view.desktop_activity.process.update(cx, |input, cx| {
+                                            input.set_value(process.clone(), window, cx)
+                                        });
+                                        if view.desktop_activity.name.read(cx).value().trim().is_empty() {
+                                            let display = process.strip_suffix(".exe").unwrap_or(&process);
+                                            view.desktop_activity.name.update(cx, |input, cx| {
+                                                input.set_value(display.chars().take(40).collect::<String>(), window, cx)
+                                            });
+                                        }
+                                        cx.notify();
+                                    },
+                                ))
+                            })),
+                    )
                     .child(
                         div()
                             .flex()
@@ -412,32 +443,6 @@ impl Workspace {
                                     },
                                 )),
                             ),
-                    )
-                    .child(
-                        controls::labelled_action("activity-scan", tr("activity.scan"))
-                            .disabled(state.scanning)
-                            .on_click(cx.listener(|view, _, _, cx| view.scan_desktop_programs(cx))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .children(candidates.map(|process| {
-                                let process = process.clone();
-                                controls::labelled_action(
-                                    gpui::SharedString::from(format!("activity-found-{process}")),
-                                    process.clone(),
-                                )
-                                .on_click(cx.listener(
-                                    move |view, _, window, cx| {
-                                        view.desktop_activity.process.update(cx, |input, cx| {
-                                            input.set_value(process.clone(), window, cx)
-                                        });
-                                        cx.notify();
-                                    },
-                                ))
-                            })),
                     )
                     .children(state.preferences.programs.iter().map(|entry| {
                         let process = entry.process.clone();

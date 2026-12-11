@@ -25,7 +25,7 @@ use livekit::{
     },
 };
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     sync::{mpsc, watch},
 };
 
@@ -39,6 +39,13 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    pub(super) fn local_feed_id(self) -> &'static str {
+        match self {
+            Self::Camera => "local:camera",
+            Self::Screen => "local:screen",
+        }
+    }
+
     fn source(self) -> TrackSource {
         match self {
             Self::Camera => TrackSource::Camera,
@@ -269,9 +276,6 @@ impl Drop for PortalEvents {
     }
 }
 
-// A stable local key is independent of the LiveKit SID (which may change on reconnect).
-pub(super) const LOCAL_SCREEN_FEED: &str = "local:screen";
-
 #[derive(Clone, Debug)]
 pub(super) struct FeedInfo {
     pub(super) owner_id: String,
@@ -301,9 +305,10 @@ impl Render for Feed {
         // GPUI overflow masks are rectangular. Round the actual image as well
         // as the background, using the same geometry as the stage tile.
         let radius = crate::appearance::themes::FrameTarget::VoiceTile.current(cx);
-        div().size_full().rounded(radius).overflow_hidden().bg(Theme::global(cx).colors.sidebar)
+        div().relative().size_full().rounded(radius).overflow_hidden().bg(Theme::global(cx).colors.sidebar)
             .children(self.image.as_ref().map(|image| {
-                img(image.clone()).size_full().object_fit(ObjectFit::Contain).rounded(radius)
+                img(image.clone()).absolute().top_0().left_0().size_full()
+                    .object_fit(ObjectFit::Contain).rounded(radius)
             }))
     }
 }
@@ -436,9 +441,9 @@ async fn publish_until_stopped(
     let mut audio_task = screen_audio_source.filter(|_| !*stop.borrow()).map(|selected| {
         tokio::spawn(screen_audio::publish(selected, participant.clone(), audio_shutdown))
     });
-    let preview = if !*stop.borrow() && kind == Kind::Screen {
+    let preview = if !*stop.borrow() {
         let (sender, receiver) = watch::channel(None);
-        let _ = events.send(Event::VideoSubscribed(LOCAL_SCREEN_FEED.into(), FeedInfo {
+        let _ = events.send(Event::VideoSubscribed(kind.local_feed_id().into(), FeedInfo {
             owner_id: participant.identity().to_string(),
             name: participant.name(),
             kind,
@@ -459,7 +464,7 @@ async fn publish_until_stopped(
             // Reuse the outgoing frame, after handing it to WebRTC. No second
             // capture or loopback subscription. Keep only the latest preview.
             if let Some(preview) = preview.as_ref().filter(|preview| !preview.is_closed()) {
-                if let Some(image) = preview_image(&mut frame.buffer, Kind::Screen) {
+                if let Some(image) = preview_image(&mut frame.buffer, kind) {
                     let _ = preview.send(Some(image));
                 }
             }
@@ -665,28 +670,65 @@ async fn capture_camera(sender: mpsc::Sender<I420Buffer>) -> Result<()> {
     command.creation_flags(0x08000000);
     let mut process = command
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-f", &backend, "-i", &input,
-               "-an", "-vf", "fps=15,scale=640:480:force_original_aspect_ratio=decrease,pad=640:480:(ow-iw)/2:(oh-ih)/2",
-               "-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1"])
+               "-an", "-vf", CAMERA_FILTER, "-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", "pipe:1"])
         .stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn().context(tr("voice.camera_ffmpeg"))?;
-    let mut video = process
+    let stdout = process
         .stdout
         .take()
         .context(tr("voice.camera_unavailable"))?;
-    let mut bytes = vec![0; 640 * 480 * 3 / 2];
-    loop {
-        tokio::select! {
-            _ = sender.closed() => return Ok(()),
-            result = video.read_exact(&mut bytes) => { result.context(tr("voice.camera_unavailable"))?; }
+    tokio::select! {
+        _ = sender.closed() => Ok(()),
+        result = read_camera_frames(BufReader::new(stdout), &sender) => {
+            result.context(tr("voice.camera_unavailable"))
         }
-        let mut frame = I420Buffer::new(640, 480);
+    }
+}
+
+// Fit the source's display aspect ratio into the camera bandwidth budget.
+// The even dimensions are required for I420. Use square pixels on the wire.
+const CAMERA_FILTER: &str =
+    "fps=15,scale=w='max(2,2*trunc(min(640,480*dar)/2))':h='max(2,2*trunc(min(480,640/dar)/2))',setsar=1";
+
+fn camera_dimensions(header: &str) -> Option<(u32, u32)> {
+    let mut fields = header.split_ascii_whitespace();
+    if fields.next()? != "YUV4MPEG2" {
+        return None;
+    }
+    if !fields.clone().any(|field| matches!(field, "C420" | "C420jpeg" | "C420mpeg2" | "C420paldv")) {
+        return None;
+    }
+    let dimension = |tag, limit| {
+        let value: u32 = fields.clone().find_map(|field| field.strip_prefix(tag))?.parse().ok()?;
+        (value >= 2 && value <= limit && value % 2 == 0).then_some(value)
+    };
+    Some((dimension('W', 640)?, dimension('H', 480)?))
+}
+
+async fn read_camera_frames(
+    mut video: impl tokio::io::AsyncBufRead + Unpin,
+    sender: &mpsc::Sender<I420Buffer>,
+) -> Result<()> {
+    let mut header = String::new();
+    video.read_line(&mut header).await?;
+    let (width, height) = camera_dimensions(&header).context("Invalid camera stream header")?;
+    let (w, h) = (width as usize, height as usize);
+    let luma_len = w * h;
+    let chroma_len = luma_len / 4;
+    let mut bytes = vec![0; luma_len + 2 * chroma_len];
+    loop {
+        header.clear();
+        video.read_line(&mut header).await?;
+        ensure!(header.split_ascii_whitespace().next() == Some("FRAME"), "Invalid camera frame header");
+        video.read_exact(&mut bytes).await?;
+        let mut frame = I420Buffer::new(width, height);
         let (y, u, v) = frame.data_mut();
-        let (input_y, uv) = bytes.split_at(640 * 480);
-        let (input_u, input_v) = uv.split_at(320 * 240);
-        let (sy, su, sv) = (y.len() / 480, u.len() / 240, v.len() / 240);
+        let (input_y, uv) = bytes.split_at(luma_len);
+        let (input_u, input_v) = uv.split_at(chroma_len);
+        let (sy, su, sv) = (y.len() / h, u.len() / (h / 2), v.len() / (h / 2));
         for (destination, source, stride, width) in [
-            (y, input_y, sy, 640),
-            (u, input_u, su, 320),
-            (v, input_v, sv, 320),
+            (y, input_y, sy, w),
+            (u, input_u, su, w / 2),
+            (v, input_v, sv, w / 2),
         ] {
             for (row, input) in destination
                 .chunks_mut(stride)

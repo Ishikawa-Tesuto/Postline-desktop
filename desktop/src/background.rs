@@ -392,7 +392,7 @@ impl State {
 
     /// Whether a notification should be delivered directly by the background
     /// service, without a Workspace or any native window.
-    fn background_alert(&mut self, event: &PresenceEvent) -> Option<(String, String)> {
+    fn background_alert(&mut self, event: &PresenceEvent) -> Option<desktop_notifications::Alert> {
         let PresenceEvent::Notification(notification) = event else {
             return None;
         };
@@ -426,7 +426,7 @@ impl State {
         }
         self.last_alert.retain(|_, time| time.elapsed() < Duration::from_secs(60));
         self.last_alert.insert(message.channel_id.clone(), Instant::now());
-        Some(desktop_notifications::message_text(notification, preferences.global.preview))
+        Some(desktop_notifications::Alert::new(notification, preferences.global.preview, user_id))
     }
 }
 
@@ -451,11 +451,17 @@ fn account_key(api: &Api, user_id: &str) -> String {
 pub(crate) struct BackgroundGateway {
     runtime: Handle,
     accounts: Arc<Mutex<AccountRuntime>>,
+    notification_tx: Option<mpsc::Sender<desktop_notifications::Alert>>,
 }
 
 impl BackgroundGateway {
     pub(crate) fn new(runtime: Handle) -> Self {
-        Self { runtime, accounts: Arc::new(Mutex::new(AccountRuntime::default())) }
+        Self { runtime, accounts: Arc::new(Mutex::new(AccountRuntime::default())), notification_tx: None }
+    }
+
+    pub(crate) fn with_notifications(mut self, sender: mpsc::Sender<desktop_notifications::Alert>) -> Self {
+        self.notification_tx = Some(sender);
+        self
     }
 
     fn current_state(&self) -> Arc<Mutex<State>> {
@@ -900,6 +906,7 @@ impl BackgroundGateway {
     ) -> AbortHandle {
         let (network_tx, mut network_rx) = mpsc::channel(128);
         let weak_state = Arc::downgrade(&state_arc);
+        let notification_tx = self.notification_tx.clone();
         let worker = self.runtime.spawn(async move {
             let stream = watch_presence(api, session, network_tx, activity_rx, hidden_rx);
             tokio::pin!(stream);
@@ -923,14 +930,8 @@ impl BackgroundGateway {
                             let alert = state.background_alert(&event);
                             (state.ui_updates.clone(), alert)
                         };
-                        if let Some((title, body)) = background_alert {
-                            // The OS notification must not block the socket's
-                            // ping/reconnect and incoming event processing.
-                            tokio::task::spawn_blocking(move || {
-                                if let Err(error) = desktop_notifications::desktop_alert(&title, &body) {
-                                    eprintln!("Postline background notification: {error}");
-                                }
-                            });
+                        if let (Some(alert), Some(sender)) = (background_alert, &notification_tx) {
+                            let _ = sender.try_send(alert);
                         }
                         if let Some(ui) = ui {
                             // Slow or suspended UI must not block the Gateway.

@@ -905,11 +905,11 @@ impl Workspace {
                         Event::VideoStatus(kind, active, error) => {
                             view.voice.video_pending.remove(&kind);
                             if active { view.voice.video_active.insert(kind); } else { view.voice.video_active.remove(&kind); }
+                            if !active {
+                                view.voice.video_readers.remove(kind.local_feed_id());
+                                view.remove_voice_feed(kind.local_feed_id(), cx);
+                            }
                             if kind == video::Kind::Screen {
-                                if !active {
-                                    view.voice.video_readers.remove(video::LOCAL_SCREEN_FEED);
-                                    view.remove_voice_feed(video::LOCAL_SCREEN_FEED, cx);
-                                }
                                 view.update_system_screen_picker_error(error.clone());
                             }
                             view.voice.video_error = error;
