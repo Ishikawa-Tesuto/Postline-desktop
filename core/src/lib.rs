@@ -12,7 +12,7 @@ pub use embeds::{valid_url, Embed, EmbedAuthor, EmbedField, EmbedFooter};
 pub use api::{
     auth_error_code, is_unauthorized, AccountBadge, AccountInfo, Api, Category, Channel, ChannelDraft, ChannelKind, ChannelOverwrite,
     Config, DirectCall, DirectCallPhase, DirectMessage, DmFolder, DmPreferences, History, Member, Profile, Registration,
-    Relationship, RelationshipType, Role, RolePatch, SearchFilters, SearchHit, SearchPage, Server,
+    Relationship, RelationshipType, RichPresence, Role, RolePatch, SearchFilters, SearchHit, SearchPage, Server,
     OnboardingSettings, OnboardingSettingsPatch, OfficialInvite, InvitePreview, InviteDestination,
     RulesImage, RulesSection, RulesDocument, RulesRevision, RulesDraft, RulesChannel,
     ServerRules, InviteRules, RulesRevisionSummary,

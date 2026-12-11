@@ -1490,7 +1490,57 @@ impl Workspace {
         }
         if !reused || card.read(cx).result.as_ref().is_some_and(Result::is_err) {
             self.refresh_profile_card(user_id, card, session, cx);
+        } else {
+            self.watch_profile_activity(user_id, &card, session, cx);
         }
+    }
+
+    fn watch_profile_activity(
+        &mut self,
+        user_id: String,
+        card: &Entity<ProfileCard>,
+        session: postline_core::Session,
+        cx: &mut Context<Self>,
+    ) {
+        if !card.update(cx, |card, _| !std::mem::replace(&mut card.activity_polling, true)) {
+            return;
+        }
+        let card = card.downgrade();
+        let account = self.account_revision;
+        let api = self.api.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |view, cx| {
+            let mut supported = false;
+            loop {
+                let request = runtime.spawn({
+                    let (api, session, user_id) = (api.clone(), session.clone(), user_id.clone());
+                    async move { api.rich_presence(&session, &user_id).await }
+                });
+                let result = request.await.ok().and_then(Result::ok);
+                supported |= result.is_some();
+                let activity = result.flatten();
+                let visible = view.update(cx, |view, cx| {
+                    if view.account_revision != account { return false; }
+                    let Some(card) = card.upgrade() else { return false; };
+                    let id = card.entity_id();
+                    let visible = view.mini_profile.as_ref().is_some_and(|mini| mini.uses_card(id))
+                        || view.modal.as_ref().is_some_and(|modal| {
+                            matches!(&modal.content, ModalContent::Profile { card, .. } if card.entity_id() == id)
+                        });
+                    let polling = visible && supported;
+                    card.update(cx, |card, cx| {
+                        card.activity_polling = polling;
+                        if card.activity != activity {
+                            card.activity = activity;
+                            cx.notify();
+                        }
+                    });
+                    polling
+                }).unwrap_or(false);
+                if !visible { break; }
+                cx.background_executor().timer(std::time::Duration::from_secs(10)).await;
+            }
+        }).detach();
     }
 
     pub(super) fn refresh_profile_card(
@@ -1500,6 +1550,7 @@ impl Workspace {
         session: postline_core::Session,
         cx: &mut Context<Self>,
     ) {
+        self.watch_profile_activity(user_id.clone(), &card, session.clone(), cx);
         let Some(generation) = card.update(cx, |card, _| {
             if card.profile_fetched_at.is_some_and(|when| when.elapsed() < std::time::Duration::from_secs(60)) {
                 return None;
@@ -1596,6 +1647,8 @@ pub(super) struct ProfileCard {
     pub(super) name_override: Option<String>,
     pub(super) generation: usize,
     profile_fetched_at: Option<std::time::Instant>,
+    activity: Option<postline_core::RichPresence>,
+    activity_polling: bool,
     pub(super) compact_user: Option<String>,
     avatar: Option<Arc<RenderImage>>,
     banner: Option<Arc<RenderImage>>,
@@ -1640,6 +1693,8 @@ impl ProfileCard {
             name_override: None,
             generation: 0,
             profile_fetched_at: None,
+            activity: None,
+            activity_polling: false,
             compact_user: None,
             preview_style: None,
         }
@@ -1896,6 +1951,16 @@ impl Render for ProfileCard {
                             }))
                     })),
             )
+            .when_some(self.activity.as_ref().filter(|activity| {
+                activity.expires_at > chrono::Utc::now().timestamp_millis()
+            }), |body, activity| {
+                body.child(div().mx(identity_padding).p_2().rounded(radius)
+                    .bg(colors.list_hover).flex().flex_col().gap_1()
+                    .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(activity.application.clone()))
+                    .child(div().text_sm().child(activity.details.clone()))
+                    .children(activity.state.as_ref().map(|state|
+                        div().text_xs().text_color(colors.muted_foreground).child(state.clone()))))
+            })
             .children(match &self.result {
                 None => None,
                 Some(Err(_)) => Some(

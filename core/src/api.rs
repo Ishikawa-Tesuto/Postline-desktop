@@ -201,6 +201,15 @@ struct ProfileReply {
     user: Profile,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RichPresence {
+    pub application: String,
+    pub details: String,
+    pub state: Option<String>,
+    pub expires_at: i64,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Relationship {
@@ -1187,6 +1196,13 @@ impl Api {
     pub async fn profile(&self, session: &Session, user_id: &str) -> Result<Profile> {
         let reply: ProfileReply = response(self.get(session, &["users", user_id]).await?).await?;
         Ok(reply.user)
+    }
+
+    pub async fn rich_presence(&self, session: &Session, user_id: &str) -> Result<Option<RichPresence>> {
+        #[derive(Deserialize)]
+        struct Reply { activity: Option<RichPresence> }
+        let reply: Reply = response(self.get(session, &["integrations", "v1", "users", user_id, "activity"]).await?).await?;
+        Ok(reply.activity)
     }
 
     pub async fn update_profile(

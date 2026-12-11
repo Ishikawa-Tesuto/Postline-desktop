@@ -36,6 +36,12 @@ pub(in crate::workspace) struct MiniProfile {
     _message_subscription: Option<Subscription>,
 }
 
+impl MiniProfile {
+    pub(in crate::workspace) fn uses_card(&self, id: EntityId) -> bool {
+        self.card.entity_id() == id && !self.motion.closing()
+    }
+}
+
 impl Workspace {
     pub(in crate::workspace) fn show_mini_profile(
         &mut self,
