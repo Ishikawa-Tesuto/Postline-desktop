@@ -13,7 +13,7 @@ use gpui::{
 use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarShow};
 use gpui_component::{
     button::ButtonVariants,
-    input::{Enter, Input, InputState},
+    input::{Enter, Input, InputState, Paste},
     tooltip::Tooltip,
     Disableable, Theme,
 };
@@ -110,8 +110,8 @@ pub(crate) fn init(cx: &mut App) {
             Some("PostlineComposer > Input"),
         ),
         KeyBinding::new("escape", CancelEdit, Some("PostlineComposer > Input")),
-        KeyBinding::new("ctrl-v", PasteChatAttachment, Some("PostlineComposer > Input")),
-        KeyBinding::new("cmd-v", PasteChatAttachment, Some("PostlineComposer > Input")),
+        KeyBinding::new("ctrl-v", PasteChatAttachment, Some(selection::CONTEXT)),
+        KeyBinding::new("cmd-v", PasteChatAttachment, Some(selection::CONTEXT)),
     ]);
 }
 
@@ -543,6 +543,29 @@ impl Workspace {
                     view.copy_selection(history_view, cx);
                 }
             }))
+            .on_action(cx.listener(move |view, _: &PasteChatAttachment, window, cx| {
+                if !view.selection_focus(history_view).is_focused(window)
+                    || view.session.is_none()
+                    || view.modal.is_some()
+                    || view.image_viewer.is_some()
+                    || view.media_player.as_ref().is_some_and(|player| player.expanded)
+                    || view.mini_profile.is_some()
+                    || view.inbox.visible()
+                    || view.context_menu.as_ref().is_some_and(|menu| !menu.closing())
+                    || view.panel_drag.is_some()
+                    || view.layout_editor.editing()
+                    || view.edit_pending(surface)
+                {
+                    return;
+                }
+                let Some(channel) = view.channel_id_on_surface(surface) else { return };
+                if surface == Surface::History && view.voice_room_for_chat(channel).is_some() {
+                    return;
+                }
+                view.composer_input(surface).focus_handle(cx).focus(window);
+                view.paste_chat_attachment(surface, window, cx);
+                cx.stop_propagation();
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, _, _, cx| {
@@ -732,9 +755,13 @@ impl Workspace {
         div()
             .id("chat-composer")
             .key_context(composer_key_context(cx))
-            .on_action(cx.listener(move |view, _: &PasteChatAttachment, window, cx| {
-                view.paste_chat_attachment(surface, window, cx);
-                cx.stop_propagation();
+            // Capture the standard input action before gpui-component consumes
+            // it. This keeps keyboard and dispatched paste actions on one path.
+            .capture_action(cx.listener(move |view, _: &Paste, window, cx| {
+                if view.composer_input(surface).focus_handle(cx).is_focused(window) {
+                    view.paste_chat_attachment(surface, window, cx);
+                    cx.stop_propagation();
+                }
             }))
             .on_action(cx.listener(move |view, _: &SubmitChat, window, cx| {
                 view.submit_composer(surface, window, cx);

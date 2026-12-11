@@ -6,7 +6,7 @@ use super::{
     Workspace,
 };
 use crate::{locale::tr, server_icons::{DOWNLOAD, PAPERCLIP}};
-use gpui::{div, prelude::*, px, App, Context, IntoElement, PathPromptOptions, WeakEntity, Window};
+use gpui::{div, prelude::*, px, App, Context, Focusable, IntoElement, PathPromptOptions, WeakEntity, Window};
 use gpui_component::{scroll::ScrollableElement, Disableable, Theme};
 use postline_core::{Media, ATTACHMENT_COUNT_LIMIT};
 use std::{
@@ -52,17 +52,38 @@ impl AttachmentInput {
 enum ClipboardData {
     Files(Vec<PathBuf>),
     Image(Vec<u8>),
-    Text,
+    Text(String),
+    Unavailable,
 }
 
-fn clipboard_data() -> anyhow::Result<ClipboardData> {
-    let Ok(mut clipboard) = arboard::Clipboard::new() else { return Ok(ClipboardData::Text) };
-    if let Ok(files) = clipboard.get().file_list() {
-        if !files.is_empty() {
-            return Ok(ClipboardData::Files(files));
+fn clipboard_text(text: String) -> ClipboardData {
+    if text.is_empty() {
+        ClipboardData::Unavailable
+    } else {
+        ClipboardData::Text(text.replace("\r\n", "\n").replace('\r', "\n"))
+    }
+}
+
+fn clipboard_data(allow_attachments: bool) -> anyhow::Result<ClipboardData> {
+    let Ok(mut clipboard) = arboard::Clipboard::new() else {
+        return Ok(ClipboardData::Unavailable);
+    };
+    if allow_attachments {
+        if let Ok(files) = clipboard.get().file_list() {
+            if !files.is_empty() {
+                return Ok(ClipboardData::Files(files));
+            }
+        }
+        if let Ok(image) = clipboard.get().image() {
+            return encode_clipboard_image(image);
         }
     }
-    let Ok(image) = clipboard.get().image() else { return Ok(ClipboardData::Text) };
+    // Carry the actual text back to the original input instead of dispatching
+    // a second paste action that would read a potentially different clipboard.
+    Ok(clipboard.get_text().map(clipboard_text).unwrap_or(ClipboardData::Unavailable))
+}
+
+fn encode_clipboard_image(image: arboard::ImageData<'_>) -> anyhow::Result<ClipboardData> {
     let width = u32::try_from(image.width)?;
     let height = u32::try_from(image.height)?;
     anyhow::ensure!(width <= 8192 && height <= 8192
@@ -187,16 +208,43 @@ impl Workspace {
         &mut self, surface: media_player::Surface, window: &mut Window, cx: &mut Context<Self>,
     ) {
         let Some(channel) = self.channel_id_on_surface(surface).map(str::to_owned) else { return };
+        if self.modal.is_some() || self.session.is_none() || self.edit_pending(surface) {
+            return;
+        }
+        let input = self.composer_input(surface).clone();
+        if !input.focus_handle(cx).is_focused(window) {
+            return;
+        }
         let revision = self.account_revision;
-        let focus = window.focused(cx);
-        let job = self.runtime.spawn_blocking(clipboard_data);
+        let allow_attachments = self.accepts_attachment(surface, &channel);
+        let job = self.runtime.spawn_blocking(move || clipboard_data(allow_attachments));
         cx.spawn_in(window, async move |view, cx| {
             let result = job.await.map_err(anyhow::Error::from).and_then(|result| result);
             let _ = view.update_in(cx, |view, window, cx| {
-                if view.account_revision != revision || view.channel_id_on_surface(surface) != Some(&channel)
-                    || focus != window.focused(cx) { return; }
+                if view.account_revision != revision
+                    || view.channel_id_on_surface(surface) != Some(channel.as_str())
+                    || view.composer_input(surface) != &input
+                    || !input.focus_handle(cx).is_focused(window)
+                    || !window.is_window_active()
+                    || view.modal.is_some()
+                    || view.edit_pending(surface)
+                {
+                    return;
+                }
                 match result {
-                    Ok(ClipboardData::Text) => window.dispatch_action(Box::new(gpui_component::input::Paste), cx),
+                    Ok(ClipboardData::Text(text)) => {
+                        input.update(cx, |input, cx| input.replace(text, window, cx));
+                    }
+                    Ok(ClipboardData::Unavailable) => {
+                        // Some Wayland compositors do not expose data-control to
+                        // arboard. The focused GPUI window can still read text.
+                        // Never replace a selection with an empty/non-text item.
+                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                            if let ClipboardData::Text(text) = clipboard_text(text) {
+                                input.update(cx, |input, cx| input.replace(text, window, cx));
+                            }
+                        }
+                    }
                     Ok(ClipboardData::Files(files)) if view.accepts_attachment(surface, &channel) => {
                         view.stage_attachment_paths(channel, files, cx);
                     }
@@ -1178,6 +1226,33 @@ pub(super) fn media_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_text_preserves_unicode_whitespace_and_normalizes_line_endings() {
+        let ClipboardData::Text(text) = clipboard_text("  Привет\r\n写真\r🦈\n ".into()) else {
+            panic!("expected text");
+        };
+        assert_eq!(text, "  Привет\n写真\n🦈\n ");
+        assert!(matches!(clipboard_text(" ".into()), ClipboardData::Text(_)));
+        assert!(matches!(clipboard_text(String::new()), ClipboardData::Unavailable));
+    }
+
+    #[test]
+    fn clipboard_image_preserves_dimensions_and_alpha() {
+        let rgba = vec![255, 0, 0, 255, 0, 0, 255, 128];
+        let data = arboard::ImageData {
+            width: 2,
+            height: 1,
+            bytes: std::borrow::Cow::Owned(rgba.clone()),
+        };
+        let ClipboardData::Image(bytes) = encode_clipboard_image(data).unwrap() else {
+            panic!("expected PNG image");
+        };
+        let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 1));
+        assert_eq!(decoded.into_raw(), rgba);
+    }
+
     #[test]
     fn attachment_dimensions_preserve_aspect_ratio() {
         let landscape = Media { width: Some(1600), height: Some(900), ..Default::default() };

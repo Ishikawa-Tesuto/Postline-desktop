@@ -21,7 +21,7 @@ pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 
 /// Text mime types that we'll accept from other programs.
-pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
+pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 3] = TEXT_MIME_TYPES;
 
 pub(crate) struct Clipboard {
     connection: Connection,
@@ -98,11 +98,12 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 
     fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
-        let mime_type = self.mime_types.iter().find(|&mime_type| {
-            ALLOWED_TEXT_MIME_TYPES
-                .iter()
-                .any(|&allowed| allowed == mime_type)
-        })?;
+        // Prefer explicit UTF-8, but accept plain text from applications that
+        // only advertise text/plain (including clipboard managers).
+        let mime_type = ALLOWED_TEXT_MIME_TYPES
+            .iter()
+            .copied()
+            .find(|mime_type| self.has_mime_type(mime_type))?;
         let bytes = self.read_bytes(connection, mime_type)?;
         let text_content = match String::from_utf8(bytes) {
             Ok(content) => content,
