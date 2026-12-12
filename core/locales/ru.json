@@ -1444,6 +1444,7 @@
     "voice.mute_participant_locally": "Заглушить для себя",
     "voice.noise_suppression": "Шумоподавление",
     "voice.open_profile": "Открыть профиль",
+    "voice.output_start_failed": "Не удалось запустить воспроизведение на выбранном устройстве.",
     "voice.output_device": "Динамики или наушники",
     "voice.screen_volume_label": "Громкость демонстрации",
     "voice.participant_volume_label": "Громкость собеседника",

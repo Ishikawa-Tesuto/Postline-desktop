@@ -270,3 +270,22 @@ extern "C" int32_t postline_wasapi_capture(uint32_t pid, uint64_t created, void*
     CancelCallback cancelled, ReadyCallback ready, PcmCallback pcm) noexcept {
     try { return capture(pid, created, context, cancelled, ready, pcm); } catch (...) { return E_FAIL; }
 }
+
+// Resolve the normal Windows playback endpoint, which may differ from the
+// communications endpoint. This does not open a stream or change OS routing.
+extern "C" size_t postline_wasapi_default_output(wchar_t* out, size_t capacity) noexcept {
+    ComApartment apartment;
+    if (FAILED(apartment.status) && apartment.status != RPC_E_CHANGED_MODE) return 0;
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+        IID_PPV_ARGS(enumerator.GetAddressOf())))) return 0;
+    ComPtr<IMMDevice> endpoint;
+    if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia,
+        endpoint.GetAddressOf()))) return 0;
+    LPWSTR id = nullptr;
+    if (FAILED(endpoint->GetId(&id)) || !id) return 0;
+    const size_t length = std::wcslen(id);
+    if (length <= capacity) std::wmemcpy(out, id, length);
+    CoTaskMemFree(id);
+    return length <= capacity ? length : 0;
+}

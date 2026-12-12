@@ -1436,6 +1436,7 @@
     "voice.mute_participant_locally": "Mute locally",
     "voice.noise_suppression": "Noise suppression",
     "voice.open_profile": "Open profile",
+    "voice.output_start_failed": "Could not start playback on the selected device.",
     "voice.output_device": "Speakers or headphones",
     "voice.screen_volume_label": "Stream volume",
     "voice.participant_volume_label": "User volume",

@@ -9,6 +9,8 @@ use gpui::{div, prelude::*, px, Context, Entity, Pixels, Point, Window};
 use gpui_component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_component::{Disableable, Icon, IconName, Selectable, Theme};
 use livekit::webrtc::audio_source::AudioSourceOptions;
+use livekit::rtc_engine::lk_runtime::LkRuntime;
+use livekit::webrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use livekit::{PlatformAudio, PlayoutDeviceId, RecordingDeviceId};
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +27,31 @@ struct Device {
     name: String,
 }
 
+#[cfg(target_os = "windows")]
+fn windows_default_output() -> Option<String> {
+    extern "C" {
+        fn postline_wasapi_default_output(out: *mut u16, capacity: usize) -> usize;
+    }
+    let mut buffer = [0u16; 512];
+    // The adapter writes at most capacity UTF-16 units and retains no pointer.
+    let len = unsafe { postline_wasapi_default_output(buffer.as_mut_ptr(), buffer.len()) };
+    if len == 0 { return None; }
+    String::from_utf16(buffer.get(..len)?).ok()
+}
+
 impl Device {
+    // PulseAudio exposes a movable "default: <endpoint>" alias. Index zero
+    // alone is not evidence that a device represents the system default.
+    fn system_default(&self) -> bool {
+        self.id == "default" || (self.id == "index:0"
+            && self.name.split_once(':').is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case("default")))
+    }
+
+    fn default_route(devices: &[Self]) -> Option<&Self> {
+        devices.iter().find(|d| d.id == "default")
+            .or_else(|| devices.iter().find(|d| d.system_default()))
+    }
+
     fn stable_id(id: &str) -> bool {
         !id.is_empty() && !id.starts_with("index:")
     }
@@ -40,6 +66,9 @@ impl Device {
     fn resolve<'a>(&self, devices: &'a [Self]) -> Option<&'a Self> {
         if !Self::valid_id(&self.id) || self.name.trim().is_empty() {
             return None;
+        }
+        if self.system_default() {
+            return Self::default_route(devices);
         }
         let mut matches = devices.iter().filter(|candidate| {
             if Self::stable_id(&self.id) {
@@ -222,13 +251,25 @@ impl AudioPreferences {
                 None => warnings[0] = Some(crate::locale::tf!("voice.device_selection_failed", name = preferred.name.as_str(), error = tr("voice.device_disconnected"))),
             }
         }
-        if let Some(preferred) = self.output.as_ref() {
+        if let Some(preferred) = self.output.as_ref().filter(|d| !d.system_default()) {
             match preferred.resolve(&available.output) {
                 Some(device) => match audio.set_playout_device(&PlayoutDeviceId::from_unchecked_guid(&device.id)) {
                     Ok(()) => routes.output = Some(device.clone()),
                     Err(error) => warnings[1] = Some(crate::locale::tf!("voice.device_selection_failed", name = preferred.name.as_str(), error = error)),
                 },
                 None => warnings[1] = Some(crate::locale::tf!("voice.device_selection_failed", name = preferred.name.as_str(), error = tr("voice.device_disconnected"))),
+            }
+        }
+        // The native audio module can outlive a call and retain its old selection.
+        if routes.output.is_none() {
+            if let Some(default) = available.system_route(Direction::Output) {
+                if let Err(error) = audio.set_playout_device(&PlayoutDeviceId::from_unchecked_guid(&default.id)) {
+                    let failure = crate::locale::tf!("voice.device_selection_failed", name = default.name.as_str(), error = error);
+                    warnings[1] = Some(match warnings[1].take() {
+                        Some(previous) => format!("{previous} {failure}"),
+                        None => failure,
+                    });
+                }
             }
         }
         (routes, warnings)
@@ -259,6 +300,24 @@ pub(super) enum RouteUpdate {
     NextConnection,
 }
 
+// Only used for a live call. LiveKit's switch_playout_device only starts
+// playback when it was initialized on entry. A failed switch can leave it
+// uninitialized, so recovery must explicitly reopen and start the endpoint.
+fn reopen_output(audio: &PlatformAudio, id: &str) -> Result<(), String> {
+    let runtime = LkRuntime::instance();
+    let factory = runtime.pc_factory();
+    if factory.playout_is_initialized() && !factory.stop_playout() {
+        return Err(tr("voice.device_change_unavailable").into());
+    }
+    audio.set_playout_device(&PlayoutDeviceId::from_unchecked_guid(id))
+        .map_err(|error| error.to_string())?;
+    if !factory.init_playout() || !factory.start_playout() {
+        factory.stop_playout();
+        return Err(tr("voice.output_start_failed").into());
+    }
+    Ok(())
+}
+
 impl DeviceChange {
     pub(super) fn apply(&self, audio: &PlatformAudio, routes: &mut AudioRoutes) -> Result<RouteUpdate, String> {
         let available = AudioDevices::list(audio);
@@ -270,24 +329,24 @@ impl DeviceChange {
             Direction::Input => &mut routes.input,
             Direction::Output => &mut routes.output,
         };
-        self.switch_route(devices, current, |id| match self.direction {
-            Direction::Input => audio.switch_recording_device(&RecordingDeviceId::from_unchecked_guid(id)),
-            Direction::Output => audio.switch_playout_device(&PlayoutDeviceId::from_unchecked_guid(id)),
+        self.switch_route(devices, available.system_route(self.direction), current, |id| match self.direction {
+            Direction::Input => audio.switch_recording_device(&RecordingDeviceId::from_unchecked_guid(id)).map_err(|error| error.to_string()),
+            Direction::Output => reopen_output(audio, id),
         })
     }
 
     fn switch_route<E: std::fmt::Display>(
         &self,
         devices: &[Device],
+        default: Option<&Device>,
         current: &mut Option<Device>,
         mut switch: impl FnMut(&str) -> Result<(), E>,
     ) -> Result<RouteUpdate, String> {
-        if *current == self.device && self.device.as_ref().is_none_or(|device| {
+        if self.direction == Direction::Input && *current == self.device && self.device.as_ref().is_none_or(|device| {
             Device::stable_id(&device.id) && device.resolve(devices).is_some()
         }) {
             return Ok(RouteUpdate::Applied);
         }
-        let default = devices.iter().find(|device| device.id == "default");
         let choice = match self.device.as_ref() {
             Some(preferred) => preferred.resolve(devices)
                 .ok_or_else(|| tr("voice.device_disconnected").to_owned())?,
@@ -315,9 +374,31 @@ impl DeviceChange {
 pub(super) struct AudioDevices {
     input: Vec<Device>,
     output: Vec<Device>,
+    system_output_id: Option<String>,
 }
 
 impl AudioDevices {
+    fn system_route(&self, direction: Direction) -> Option<&Device> {
+        match direction {
+            Direction::Input => Device::default_route(&self.input),
+            Direction::Output => self.system_output_id.as_deref()
+                .and_then(|id| self.output.iter().find(|d| d.id.eq_ignore_ascii_case(id)))
+                .or_else(|| Device::default_route(&self.output)),
+        }
+    }
+
+    fn system_label(&self, direction: Direction) -> String {
+        let label = tr("voice.system_device");
+        let Some(device) = self.system_route(direction) else { return label.to_owned() };
+        let name = if device.system_default() {
+            device.name.split_once(':').map_or("", |(_, name)| name.trim())
+        } else {
+            device.name.as_str()
+        };
+        if name.is_empty() { label.to_owned() } else { format!("{label} · {name}") }
+    }
+
+
     fn collect_devices(devices: impl IntoIterator<Item = (String, String)>) -> Vec<Device> {
         let mut seen = std::collections::BTreeSet::new();
         devices.into_iter().filter_map(|(id, name)| {
@@ -328,6 +409,10 @@ impl AudioDevices {
 
     pub(super) fn list(audio: &PlatformAudio) -> Self {
         Self {
+            #[cfg(target_os = "windows")]
+            system_output_id: windows_default_output(),
+            #[cfg(not(target_os = "windows"))]
+            system_output_id: None,
             input: Self::collect_devices(audio.recording_devices().map(|device| (device.id.as_str().to_owned(), device.name))),
             output: Self::collect_devices(audio.playout_devices().map(|device| (device.id.as_str().to_owned(), device.name))),
         }
@@ -457,12 +542,12 @@ mod tests {
         let new = Device { id: "new".into(), name: "New".into() };
         let change = DeviceChange { direction: Direction::Output, device: Some(new.clone()) };
         let mut active = Some(old.clone());
-        assert!(change.switch_route(&[old.clone()], &mut active, |_| -> Result<(), &str> {
+        assert!(change.switch_route(&[old.clone()], None, &mut active, |_| -> Result<(), &str> {
             panic!("a disconnected device must not reach the driver")
         }).is_err());
 
         let mut attempted = Vec::new();
-        let result = change.switch_route(&[old.clone(), new.clone()], &mut active, |id| {
+        let result = change.switch_route(&[old.clone(), new.clone()], None, &mut active, |id| {
             attempted.push(id.to_owned());
             if id == "new" { Err("device error") } else { Ok(()) }
         });
@@ -470,7 +555,7 @@ mod tests {
         assert_eq!(attempted, ["new", "old"]);
         assert_eq!(active, Some(old.clone()));
 
-        assert_eq!(change.switch_route(&[old, new.clone()], &mut active, |_| Ok::<_, &str>(())), Ok(RouteUpdate::Applied));
+        assert_eq!(change.switch_route(&[old, new.clone()], None, &mut active, |_| Ok::<_, &str>(())), Ok(RouteUpdate::Applied));
         assert_eq!(active, Some(new));
     }
 
@@ -498,7 +583,7 @@ mod tests {
         assert!(preferred.resolve(&[wrong]).is_none());
         let mut active = None;
         let change = DeviceChange { direction: Direction::Input, device: Some(preferred.clone()) };
-        assert_eq!(change.switch_route(&devices, &mut active, |id| {
+        assert_eq!(change.switch_route(&devices, None, &mut active, |id| {
             assert_eq!(id, "index:3");
             Ok::<_, &str>(())
         }), Ok(RouteUpdate::Applied));
@@ -517,16 +602,73 @@ mod tests {
     }
 
     #[test]
+    fn windows_output_uses_endpoint_id_and_keeps_manual_selection() {
+        let speakers = Device { id: "communications".into(), name: "Speakers".into() };
+        let headphones = Device { id: "endpoint-A".into(), name: "MiniFuse 1".into() };
+        let mut devices = AudioDevices {
+            output: vec![speakers.clone(), headphones.clone()],
+            system_output_id: Some("endpoint-a".into()),
+            ..Default::default()
+        };
+        let default = devices.system_route(Direction::Output);
+        assert_eq!(default, Some(&headphones));
+        let mut active = Some(speakers.clone());
+        let mut selected = Vec::new();
+        for device in [None, Some(speakers)] {
+            let change = DeviceChange { direction: Direction::Output, device };
+            let result = change.switch_route(&devices.output, default, &mut active, |id| {
+                selected.push(id.to_owned());
+                Ok::<_, &str>(())
+            });
+            assert_eq!(result, Ok(RouteUpdate::Applied));
+        }
+        assert_eq!(selected, ["endpoint-A", "communications"]);
+        devices.system_output_id = Some("unplugged".into());
+        assert!(devices.system_route(Direction::Output).is_none());
+    }
+
+    #[test]
+    fn indexed_system_output_tracks_the_alias_not_the_old_headset() {
+        let saved = Device { id: "index:0".into(), name: "default: USB headset".into() };
+        let current = Device { id: "index:0".into(), name: "default: Speakers".into() };
+        let physical = Device { id: "index:0".into(), name: "Speakers".into() };
+        assert_eq!(saved.resolve(std::slice::from_ref(&current)), Some(&current));
+        assert!(Device::default_route(&[physical]).is_none());
+        let change = DeviceChange { direction: Direction::Output, device: None };
+        let mut calls = Vec::new();
+        let mut active = None;
+        assert_eq!(change.switch_route(std::slice::from_ref(&current), Device::default_route(std::slice::from_ref(&current)), &mut active, |id| {
+            calls.push(id.to_owned());
+            Ok::<_, &str>(())
+        }), Ok(RouteUpdate::Applied));
+        assert_eq!(calls, ["index:0"]);
+    }
+
+    #[test]
+    fn reselecting_a_silent_usb_output_reopens_it_even_with_an_unchanged_guid() {
+        let card = Device { id: "usb".into(), name: "Headphones".into() };
+        let mut active = Some(card.clone());
+        let change = DeviceChange { direction: Direction::Output, device: active.clone() };
+        let mut attempts = 0;
+        let result = change.switch_route(&[card], None, &mut active, |_| {
+            attempts += 1;
+            if attempts == 1 { Err("initialization failed") } else { Ok(()) }
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
     fn system_default_defers_only_when_there_is_no_default_route_in_the_driver_list() {
         let explicit = Device { id: "usb".into(), name: "USB".into() };
         let change = DeviceChange { direction: Direction::Input, device: None };
         let mut active = Some(explicit.clone());
-        assert_eq!(change.switch_route(&[explicit.clone()], &mut active, |_| -> Result<(), &str> {
+        assert_eq!(change.switch_route(&[explicit.clone()], None, &mut active, |_| -> Result<(), &str> {
             panic!("index zero must not be treated as system default")
         }), Ok(RouteUpdate::NextConnection));
         assert_eq!(active, Some(explicit.clone()));
         let default = Device { id: "default".into(), name: "System".into() };
-        assert_eq!(change.switch_route(&[explicit, default], &mut active, |id| {
+        assert_eq!(change.switch_route(&[explicit, default.clone()], Some(&default), &mut active, |id| {
             assert_eq!(id, "default");
             Ok::<_, &str>(())
         }), Ok(RouteUpdate::Applied));
@@ -570,6 +712,11 @@ impl VoiceSettings {
             .and_then(|bytes| serde_json::from_slice::<AudioPreferences>(&bytes).map_err(io::Error::other));
         match result {
             Ok(mut preferences) => {
+                for route in [&mut preferences.input, &mut preferences.output] {
+                    if route.as_ref().is_some_and(Device::system_default) {
+                        *route = None;
+                    }
+                }
                 preferences.speech_threshold_db = activity::clamp_threshold(preferences.speech_threshold_db);
                 Self { preferences, ..Self::default() }
             },
@@ -869,7 +1016,7 @@ impl Workspace {
         };
         let resolved_saved = saved.as_ref().and_then(|device| device.resolve(devices));
         let options = std::iter::once(None)
-            .chain(devices.iter().filter(|device| device.id != "default").cloned().map(Some));
+            .chain(devices.iter().filter(|device| !device.system_default()).cloned().map(Some));
         let weak = cx.weak_entity();
         let menu = Menu::build(window, cx, |menu, _, _| {
             options.fold(menu.min_w(px(240.)), |menu, device| {
@@ -879,7 +1026,7 @@ impl Workspace {
                 };
                 let ambiguous = device.as_ref().is_some_and(|device| device.resolve(devices).is_none());
                 let name = device.as_ref().map_or_else(
-                    || tr("voice.system_device").to_owned(),
+                    || state.devices.system_label(direction),
                     |device| if ambiguous {
                         format!("{} ({})", device.name, tr("voice.device_ambiguous"))
                     } else { device.name.clone() },
@@ -914,7 +1061,7 @@ impl Workspace {
         };
         let selected = if self.voice.phase == Phase::Connected { active } else { saved };
         let selected_name = selected.as_ref().map_or_else(
-            || tr("voice.system_device").to_owned(),
+            || state.devices.system_label(direction),
             |device| device.name.clone(),
         );
         let colors = Theme::global(cx).colors;
@@ -1083,4 +1230,44 @@ impl Workspace {
                     .child(div().text_sm().child(crate::locale::tf!("voice.connection_quality", quality = quality)))))
             .child(self.obs_overlay_card(cx))
     }
+}
+
+#[test]
+#[ignore = "requires a local audio session with input and output devices"]
+fn probe_local_audio_routes() {
+    let audio = PlatformAudio::new().expect("initialize WebRTC audio");
+    let devices = AudioDevices::list(&audio);
+    for device in &devices.input {
+        let result = audio.set_recording_device(&RecordingDeviceId::from_unchecked_guid(&device.id));
+        println!("input {} {} {result:?}", device.id, device.name);
+        assert!(result.is_ok());
+    }
+    for device in &devices.output {
+        let result = audio.set_playout_device(&PlayoutDeviceId::from_unchecked_guid(&device.id));
+        println!("output {} {} {result:?}", device.id, device.name);
+        assert!(result.is_ok());
+    }
+    assert!(!devices.input.is_empty() && !devices.output.is_empty());
+}
+
+#[test]
+#[ignore = "opens a silent WebRTC stream on POSTLINE_TEST_OUTPUT"]
+fn probe_output_restart() {
+    let name = std::env::var("POSTLINE_TEST_OUTPUT").expect("set the exact output name");
+    let audio = PlatformAudio::new().expect("initialize WebRTC audio");
+    let devices = AudioDevices::list(&audio);
+    let output = devices.output.iter().find(|d| d.name == name).expect("output not found");
+    let runtime = LkRuntime::instance();
+    let factory = runtime.pc_factory();
+    for _ in 0..2 {
+        reopen_output(&audio, &output.id).expect("open selected output");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(factory.playout_is_initialized());
+    }
+    // A failed selection leaves the old stream stopped. Recovery must start it again.
+    assert!(reopen_output(&audio, "missing-output-for-test").is_err());
+    assert!(!factory.playout_is_initialized());
+    reopen_output(&audio, &output.id).expect("recover selected output");
+    assert!(factory.playout_is_initialized());
+    assert!(factory.stop_playout());
 }
