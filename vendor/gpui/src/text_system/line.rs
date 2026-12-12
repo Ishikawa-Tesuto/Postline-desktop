@@ -7,6 +7,20 @@ use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
 use std::{ops::Range, sync::Arc};
 
+/// Application-supplied artwork for byte ranges of shaped text.
+pub type InlineTextImage = (Range<usize>, Arc<RenderImage>);
+
+/// Optional paint-only replacement for text glyphs. Text layout, selection,
+/// clipboard and input methods continue to operate on the original text.
+pub struct InlineTextImages(pub fn(&str) -> Vec<InlineTextImage>);
+
+impl crate::Global for InlineTextImages {}
+
+fn application_images(text: &str, cx: &App) -> Vec<InlineTextImage> {
+    cx.try_global::<InlineTextImages>()
+        .map_or_else(Vec::new, |resolver| (resolver.0)(text))
+}
+
 /// Set the text decoration for a run of text.
 #[derive(Debug, Clone)]
 pub struct DecorationRun {
@@ -67,6 +81,7 @@ impl ShapedLine {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<()> {
+        let images = application_images(&self.text, cx);
         paint_line(
             origin,
             &self.layout,
@@ -75,7 +90,7 @@ impl ShapedLine {
             None,
             &self.decoration_runs,
             &[],
-            &[],
+            &images,
             window,
             cx,
         )?;
@@ -148,6 +163,13 @@ impl WrappedLine {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<()> {
+        let application_artwork;
+        let images = if images.is_empty() {
+            application_artwork = application_images(&self.text, cx);
+            &application_artwork
+        } else {
+            images
+        };
         let align_width = match bounds {
             Some(bounds) => Some(bounds.size.width),
             None => self.layout.wrap_width,

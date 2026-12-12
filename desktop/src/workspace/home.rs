@@ -1,6 +1,7 @@
 use crate::locale::tr;
 use crate::ui::controls::Button;
 use crate::ui::menu::{Item, Menu};
+use crate::ui::navigation as nav_row;
 use chrono::{DateTime, Local};
 use std::{
     collections::HashMap,
@@ -1383,113 +1384,34 @@ impl Workspace {
                                 };
                                 let timestamp = dm.last_message_at.and_then(dm_time_label);
                                 let selected_dm = dm.clone();
-                                // Give the text column a *definite* width. In GPUI a
-                                // flex child containing only `truncate()` children can be
-                                // measured at its minimum (ellipsis-only) intrinsic size.
-                                // Reserve space for the avatar, gaps, padding and time.
-                                let text_width = (width - 140.0).max(48.0);
-                                div().flex().flex_col().gap_1().child(
-                                    navigation(
-                                        format!("dm-{}", dm.id),
-                                        div()
-                                            .w_full()
-                                            .min_w(px(0.0))
-                                            .flex()
-                                            .items_center()
-                                            .gap_3()
-                                            .py_2()
-                                            .child(
-                                                home_avatar(
-                                                    peer_status,
-                                                    self.person_avatar(
-                                                        &channel.name,
-                                                        dm.recipient_avatar_url
-                                                            .as_deref()
-                                                            .filter(|_| !dm.is_group),
-                                                        px(40.),
-                                                        cx.weak_entity(),
-                                                    ),
-                                                    40.,
-                                                    cx,
-                                                )
-                                                .flex_shrink_0(),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .flex_shrink_0()
-                                                    .w(px(text_width))
-                                                    .min_w(px(0.0))
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .w_full()
-                                                            .min_w(px(0.0))
-                                                            .whitespace_nowrap()
-                                                            .overflow_hidden()
-                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .child(channel.name),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .w_full()
-                                                            .min_w(px(0.0))
-                                                            .whitespace_nowrap()
-                                                            .overflow_hidden()
-                                                            .text_xs()
-                                                            .text_color(if draft_text.is_some() {
-                                                                colors.list_active_border
-                                                            } else if dm.unread_count > 0 {
-                                                                colors.foreground
-                                                            } else {
-                                                                colors.muted_foreground
-                                                            })
-                                                            .child(preview),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .flex_shrink_0()
-                                                    .items_end()
-                                                    .gap_2()
-                                                    .children(timestamp.map(|time| {
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(colors.muted_foreground)
-                                                            .child(time)
-                                                    }))
-                                                    .when(dm.pinned && !dm.archived, |col| {
-                                                        col.child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(colors.muted_foreground)
-                                                                .child("📌"),
-                                                        )
-                                                    })
-                                                    .when(dm.unread_count > 0, |col| {
-                                                        col.child(
-                                                            div()
-                                                                .px_2()
-                                                                .rounded(Theme::global(cx).radius)
-                                                                .bg(colors.list_active_border)
-                                                                .text_color(colors.background)
-                                                                .text_xs()
-                                                                .child(
-                                                                    dm.unread_count
-                                                                        .min(999)
-                                                                        .to_string(),
-                                                                ),
-                                                        )
-                                                    }),
-                                            ),
-                                        selected,
-                                        cx,
-                                    )
-                                    .w_full()
-                                    .min_w(px(0.0))
+                                let preview_color = if draft_text.is_some() {
+                                    colors.list_active_border
+                                } else if dm.unread_count > 0 {
+                                    colors.foreground
+                                } else {
+                                    colors.muted_foreground
+                                };
+                                nav_row::row(format!("dm-{}", dm.id).into(), selected, None, cx)
+                                    .cursor_pointer()
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .focus(move |row| row.border_color(colors.ring))
+                                    .child(nav_row::content().py_2()
+                                        .child(home_avatar(peer_status, self.person_avatar(
+                                            &channel.name,
+                                            dm.recipient_avatar_url.as_deref().filter(|_| !dm.is_group),
+                                            px(40.),
+                                            cx.weak_entity(),
+                                        ), 40., cx).flex_shrink_0())
+                                        .child(nav_row::labels()
+                                            .child(div().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(channel.name))
+                                            .child(nav_row::secondary(preview, preview_color)))
+                                        .child(div().flex().flex_col().flex_shrink_0().items_end().gap_1()
+                                            .children(timestamp.map(|time| div().text_xs().text_color(colors.muted_foreground).child(time)))
+                                            .when(dm.pinned && !dm.archived, |metadata| {
+                                                metadata.child(action_icon(crate::server_icons::PIN).size(px(12.)).text_color(colors.muted_foreground))
+                                            })
+                                            .children(nav_row::unread_badge(dm.unread_count, cx))))
                                     .on_mouse_down(
                                         gpui::MouseButton::Right,
                                         cx.listener({
@@ -1505,13 +1427,16 @@ impl Workspace {
                                             }
                                         }),
                                     )
+                                    .on_mouse_down(gpui::MouseButton::Middle, cx.listener({
+                                        let channel = dm.channel();
+                                        move |view, _, _, cx| view.open_channel_tab(&channel, cx)
+                                    }))
                                     .on_click(cx.listener(
                                         move |view, _, window, cx| {
                                             view.home.manage_dm = None;
                                             view.select_dm(selected_dm.clone(), window, cx);
                                         },
-                                    )),
-                                )
+                                    ))
                             }))
                             .children(people.into_iter().map(|friend| {
                                 let id = friend.user_id.clone();
@@ -2067,24 +1992,9 @@ impl Workspace {
         let accept = id.clone();
         let relationship = friend.relationship_type;
         let label = friend.username.clone();
-        div()
-            .flex()
-            .w_full()
-            .items_center()
-            .gap_3()
-            .px_3()
-            .py_2()
-            .border_t_1()
-            .border_color(colors.border)
-            .id(gpui::SharedString::from(format!("friend-row-{id}")))
-            .hover(|row| row.bg(colors.list_hover))
+        nav_row::row(format!("friend-row-{id}").into(), false, None, cx)
             .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .items_center()
-                    .min_w(px(0.0))
-                    .gap_3()
+                nav_row::content().py_2()
                     .child(home_avatar(
                         &friend.status,
                         self.person_avatar(
@@ -2095,11 +2005,9 @@ impl Workspace {
                         ),
                         30.,
                         cx,
-                    ))
+                    ).flex_shrink_0())
                     .child(
-                        div()
-                            .min_w(px(0.0))
-                            .flex_1()
+                        nav_row::labels()
                             .child(
                                 Button::new(gpui::SharedString::from(format!("profile-{id}")))
                                     .link()
@@ -2123,21 +2031,14 @@ impl Workspace {
                                         )
                                     })),
                             )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(colors.muted_foreground)
-                                    .child(label),
-                            ),
+                            .child(nav_row::secondary(label, colors.muted_foreground)),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .flex_shrink_0()
+                    .pr_2()
                     .gap_2()
                     .items_center()
                     .child(div().text_xs().text_color(colors.muted_foreground).child(

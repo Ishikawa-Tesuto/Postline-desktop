@@ -74,6 +74,7 @@ pub(crate) struct Button {
     selected: bool,
     row: bool,
     icon_only: bool,
+    focus_ring: bool,
     appearance: Option<PreviewStyle>,
 }
 impl Button {
@@ -87,6 +88,7 @@ impl Button {
             selected: false,
             row: false,
             icon_only: false,
+            focus_ring: true,
             appearance: None,
         }
     }
@@ -96,6 +98,10 @@ impl Button {
     }
     pub fn icon_only(mut self) -> Self {
         self.icon_only = true;
+        self
+    }
+    pub fn focus_ring(mut self, enabled: bool) -> Self {
+        self.focus_ring = enabled;
         self
     }
     pub fn preview_style(mut self, appearance: &PreviewStyle) -> Self {
@@ -303,7 +309,9 @@ impl RenderOnce for Button {
             })
             .selected(self.selected)
             .disabled(disabled)
-            .focus(move |style| style.border_1().border_color(focus_color))
+            .when(self.focus_ring, |button| {
+                button.focus(move |style| style.border_1().border_color(focus_color))
+            })
             .when(disabled, |button| button.bg(bg).opacity(0.55))
             .when(
                 self.state == State::Focus || self.state == State::Error,

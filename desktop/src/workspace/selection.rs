@@ -163,7 +163,7 @@ pub(super) fn message_text(
     let range = history.selection
         .as_ref()
         .and_then(|selection| selection.range(message));
-    let text = super::chat_picker::emoji_text(&message.content).with_wrap_limit(wrap_limit).with_highlights(range.map(|range| {
+    let text = gpui::StyledText::new(message.content.clone()).with_wrap_limit(wrap_limit).with_highlights(range.map(|range| {
         (
             range,
             HighlightStyle {

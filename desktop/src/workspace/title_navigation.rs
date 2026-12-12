@@ -48,7 +48,7 @@ impl TitleHistory {
 }
 
 impl Workspace {
-    fn title_destination(&self) -> Destination {
+    pub(super) fn title_destination(&self) -> Destination {
         if let Some(server) = &self.server {
             Destination::Server { id: server.id.clone(), channel: self.channel.as_ref().map(|ch| ch.id.clone()) }
         } else if let Some(channel) = &self.channel {
@@ -61,6 +61,7 @@ impl Workspace {
     pub(super) fn record_title_navigation(&mut self, next: Destination) {
         if self.session.is_none() { return; }
         let current = self.title_destination();
+        if current != next && !self.title_history.replaying { self.leave_pinned_chat_tab(); }
         self.title_history.visit(current, &next);
     }
 
@@ -74,6 +75,54 @@ impl Workspace {
         self.record_title_navigation(Destination::Server { id: server.id.clone(), channel: Some(id) });
     }
 
+    pub(super) fn open_title_destination(
+        &mut self, next: Destination, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        match next {
+            Destination::Home => {
+                self.show_home(window, cx);
+                true
+            }
+            Destination::Dm(id) => {
+                if let Some(dm) = self.home.find_dm(&id) {
+                    self.select_dm_restored(dm, window, cx);
+                    true
+                } else { false }
+            }
+            Destination::Server { id, channel } => {
+                if self.server.as_ref().is_some_and(|s| s.id == id) {
+                    if channel.is_none() { return true; }
+                    // The stored channel is a text channel, including the
+                    // linked text channel of a Voice Stage. Never join voice
+                    // merely because the user pressed Back or Forward.
+                    if let Some(ch) = channel.as_ref().and_then(|id| self.channels.iter()
+                        .find(|ch| &ch.id == id && !ch.is_voice() && !ch.is_rules()).cloned()) {
+                        self.pending_message_jump = None;
+                        self.exact_server_channel = Some(ch.id.clone());
+                        self.select_channel(ch, window, cx);
+                        true
+                    } else { false }
+                } else if let Some(server) = self.servers.iter().find(|s| s.id == id).cloned() {
+                    self.pending_message_jump = None;
+                    self.select_server_preferring(server, channel.clone(), window, cx);
+                    self.exact_server_channel = channel;
+                    true
+                } else { false }
+            }
+        }
+    }
+
+    pub(super) fn open_tab_destination(
+        &mut self, target: Destination, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let current = self.title_destination();
+        self.title_history.replaying = true;
+        let opened = self.open_title_destination(target.clone(), window, cx);
+        self.title_history.replaying = false;
+        if opened { self.title_history.visit(current, &target); }
+        opened
+    }
+
     pub(super) fn step_title_history(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.is_none() || self.modal.is_some() || self.layout_editor.editing() { return; }
         let current = self.title_destination();
@@ -81,36 +130,9 @@ impl Workspace {
             if next == current { continue; }
             // Resolve IDs against the current account's data, never snapshots
             // of messages or credentials. Re-enter through normal access checks.
+            self.leave_pinned_chat_tab();
             self.title_history.replaying = true;
-            let opened = match next {
-                Destination::Home => {
-                    self.show_home(window, cx);
-                    true
-                }
-                Destination::Dm(id) => {
-                    if let Some(dm) = self.home.find_dm(&id) {
-                        self.select_dm(dm, window, cx);
-                        true
-                    } else { false }
-                }
-                Destination::Server { id, channel } => {
-                    if self.server.as_ref().is_some_and(|s| s.id == id) {
-                        // The stored channel is a text channel, including the
-                        // linked text channel of a Voice Stage. Never join voice
-                        // merely because the user pressed Back or Forward.
-                        if let Some(ch) = channel.as_ref().and_then(|id| self.channels.iter()
-                            .find(|ch| &ch.id == id && !ch.is_voice() && !ch.is_rules()).cloned()) {
-                            self.pending_message_jump = None;
-                            self.select_channel(ch, window, cx);
-                            true
-                        } else { false }
-                    } else if let Some(server) = self.servers.iter().find(|s| s.id == id).cloned() {
-                        self.pending_message_jump = None;
-                        self.select_server_preferring(server, channel, window, cx);
-                        true
-                    } else { false }
-                }
-            };
+            let opened = self.open_title_destination(next, window, cx);
             self.title_history.replaying = false;
             if opened {
                 self.title_history.remember_opposite(forward, current);

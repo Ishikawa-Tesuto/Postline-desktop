@@ -12,6 +12,7 @@ use gpui::{
 };
 use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarShow};
 use gpui_component::{
+    Selectable,
     button::ButtonVariants,
     input::{Enter, Input, InputState, Paste},
     tooltip::Tooltip,
@@ -92,9 +93,10 @@ fn animate_send(
     ).into_any_element()
 }
 
-actions!(postline_chat, [SubmitChat, CancelEdit, PasteChatAttachment]);
+actions!(postline_chat, [SubmitChat, CancelEdit, PasteChatAttachment, ReplyToLatest, EditLatest]);
 
 pub(crate) fn init(cx: &mut App) {
+    cx.set_global(gpui::InlineTextImages(super::chat_picker::inline_emoji_images));
     selection::init(cx);
     cx.bind_keys([
         KeyBinding::new(
@@ -109,6 +111,8 @@ pub(crate) fn init(cx: &mut App) {
             Enter { secondary: true },
             Some("PostlineComposer > Input"),
         ),
+        KeyBinding::new("ctrl-up", ReplyToLatest, Some("PostlineComposer > Input")),
+        KeyBinding::new("ctrl-shift-up", EditLatest, Some("PostlineComposer > Input")),
         KeyBinding::new("escape", CancelEdit, Some("PostlineComposer > Input")),
         KeyBinding::new("ctrl-v", PasteChatAttachment, Some(selection::CONTEXT)),
         KeyBinding::new("cmd-v", PasteChatAttachment, Some(selection::CONTEXT)),
@@ -767,6 +771,14 @@ impl Workspace {
                 view.submit_composer(surface, window, cx);
                 cx.stop_propagation();
             }))
+            .on_action(cx.listener(move |view, _: &ReplyToLatest, window, cx| {
+                view.latest_message_action(surface, false, window, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(move |view, _: &EditLatest, window, cx| {
+                view.latest_message_action(surface, true, window, cx);
+                cx.stop_propagation();
+            }))
             .when(editing, |composer| {
                 composer.on_action(cx.listener(move |view, _: &CancelEdit, window, cx| {
                     view.cancel_message_edit(surface, window, cx);
@@ -987,7 +999,7 @@ impl Workspace {
 
     fn can_delete_message(&self, message: &Message, surface: Surface) -> bool {
         let Some(session) = &self.session else { return false; };
-        if session.user.id == message.author_id { return true; }
+        if session.user.id == message.author_id && !message.is_system_membership() { return true; }
         let server = self.server_id_on_surface(surface);
         self.channel_config(&message.channel_id, server)
             .and_then(|channel| channel.can_manage_messages)
@@ -1063,17 +1075,21 @@ impl Workspace {
         let can_start_edit = can_write && self.editing_on(surface).is_none();
         let revision = self.channel_revision;
         let account_revision = self.account_revision;
+        let channel = message.channel_id.clone();
         let view = cx.entity().downgrade();
         let item =
             |label: &'static str,
              action: fn(&mut Workspace, u64, &mut Window, &mut Context<Self>)| {
                 let view = view.clone();
+                let channel = channel.clone();
                 PopupMenuItem::new(label).on_click(move |_, window, cx| {
                     let view = view.clone();
+                    let channel = channel.clone();
                     window.defer(cx, move |window, cx| {
                         let _ = view.update(cx, |view, cx| {
                             if view.account_revision == account_revision
                                 && (!main || revision == view.channel_revision)
+                                && view.channel_id_on_surface(surface) == Some(channel.as_str())
                                 && view.message_on_surface(id, surface).is_some()
                                 && view.modal.is_none()
                             {
@@ -1121,19 +1137,35 @@ impl Workspace {
                         cx.write_to_clipboard(ClipboardItem::new_string(id.to_string()));
                     }),
                 )
-                .item(item(tr("messages.add_reaction"), if main {
-                    Self::react_to_main_message
-                } else {
-                    Self::react_to_voice_message
-                }).disabled(!self.chat_live(surface) || message.is_system_membership()))
+                .when(!message.is_system_membership(), |menu| {
+                    let label = if self.is_saved_message(surface, id) {
+                        tr("chat_tools.remove_saved")
+                    } else {
+                        tr("chat_tools.save_message")
+                    };
+                    menu.item(item(label, if main {
+                        |view, id, _, cx| view.toggle_saved_message(Surface::History, id, cx)
+                    } else {
+                        |view, id, _, cx| view.toggle_saved_message(Surface::VoiceChat, id, cx)
+                    }))
+                })
+                .when(!message.is_system_membership(), |menu| {
+                    menu.item(item(tr("messages.add_reaction"), if main {
+                        Self::react_to_main_message
+                    } else {
+                        Self::react_to_voice_message
+                    }).disabled(!self.chat_live(surface)))
+                })
                 .when(main && own && has_embeds && can_write && can_embed, |menu| {
                     menu.item(item(tr("messages.edit_embeds"), Self::edit_message_embeds))
                 })
-                .item(item(tr("messages.reply_2"), if main {
-                    Self::start_reply_to_message
-                } else {
-                    Self::start_voice_reply
-                }).disabled(!can_start_edit))
+                .when(!message.is_system_membership(), |menu| {
+                    menu.item(item(tr("messages.reply_2"), if main {
+                        Self::start_reply_to_message
+                    } else {
+                        Self::start_voice_reply
+                    }).disabled(!can_start_edit))
+                })
                 .when(can_edit || can_delete, |menu| {
                     menu.separator()
                         .when(can_edit, |menu| {
@@ -1162,6 +1194,29 @@ impl Workspace {
 
     fn react_to_voice_message(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.open_chat_picker(Surface::VoiceChat, Some(id), window.mouse_position(), window, cx);
+    }
+
+    fn latest_message_action(&mut self, surface: Surface, edit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.chat_live(surface) || self.editing_on(surface).is_some() { return; }
+        let history = match surface {
+            Surface::History => HistoryView::Main,
+            Surface::VoiceChat => HistoryView::VoiceChat,
+            Surface::Inbox => return,
+        };
+        let history = self.history(history);
+        if history.browsing_history() { return; }
+        let latest = history.timeline.items().iter().rev().find(|message| {
+            if edit { self.can_edit_message_text(message) } else { !message.is_system_membership() }
+        }).map(|message| message.id);
+        if let Some(id) = latest {
+            if edit {
+                self.start_message_edit(surface, id, window, cx);
+            } else if surface == Surface::VoiceChat {
+                self.start_voice_reply(id, window, cx);
+            } else {
+                self.start_reply_to_message(id, window, cx);
+            }
+        }
     }
 
     fn start_reply_to_message(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -1739,26 +1794,50 @@ fn message_row(
     let day_label = time.filter(|_| new_day)
         .map(|time| crate::locale::date(&time, crate::locale::DateStyle::Date));
     if message.is_system_membership() {
-        let actor = if message.content.trim().is_empty() {
-            author_name(workspace, message, surface, cx).to_owned()
-        } else { message.content.clone() };
-        let label = postline_core::locale::message(
-            if message.kind == "system_join" { "messages.system_join" } else { "messages.system_leave" },
-            &[("name", actor)],
-        );
+        let id = message.id;
+        let name = author_name(workspace, message, surface, cx);
+        let actor = if name == message.author_id && !message.content.trim().is_empty() {
+            message.content.trim()
+        } else {
+            name
+        };
+        let label = tr(if message.kind == "system_join" { "messages.system_join" } else { "messages.system_leave" });
+        let (prefix, suffix) = label.split_once("{name}").unwrap_or(("", label));
+        let profile_view = view.downgrade();
+        let menu_view = view.downgrade();
+        let author = Button::new(("system-message-author", id)).link().compact()
+            .p_0().min_w(px(0.)).h_auto()
+            .child(div().min_w(px(0.)).truncate().child(actor.to_owned()))
+            .tooltip(tr("common.profile"))
+            .on_click(move |event, window, cx| {
+                let _ = profile_view.update(cx, |view, cx| {
+                    if let Some(target) = view.message_profile_target(id, surface) {
+                        view.show_mini_profile(target, super::controls::menu_position(event), window, cx);
+                    }
+                });
+            });
         return div().relative().w_full().min_w(px(0.)).flex().flex_col()
-            .when_some(drag_zones, |row, zones| zones.protect(row))
             .when_some(day_label, |wrapper, label| {
                 wrapper.child(div().w_full().flex().justify_center().py_2().child(
                     div().px_2().py_1().text_xs().rounded(theme.radius)
                         .bg(colors.muted).text_color(colors.muted_foreground).child(label)))
             })
-            .child(div().w_full().min_w(px(0.)).flex().items_center().justify_center()
+            .child(div().id(("system-message", id)).w_full().min_w(px(0.)).flex().items_center().justify_center()
+                .when_some(drag_zones, |row, zones| zones.protect(row))
+                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    cx.stop_propagation();
+                    let _ = menu_view.update(cx, |view, cx| {
+                        view.open_message_menu(id, surface, None, event.position, window, cx);
+                    });
+                })
                 .gap_2().px_4().py_2().text_sm().text_color(colors.muted_foreground)
                 .child(div().flex_shrink_0().child(crate::server_icons::action_icon(
                     if message.kind == "system_join" { crate::server_icons::JOIN } else { crate::server_icons::BACK }
                 ).size(px(14.))))
-                .child(div().min_w(px(0.)).child(label))
+                .child(div().flex().min_w(px(0.)).items_center()
+                    .when(!prefix.is_empty(), |row| row.child(div().whitespace_nowrap().child(prefix.to_owned())))
+                    .child(author)
+                    .when(!suffix.is_empty(), |row| row.child(div().whitespace_nowrap().child(suffix.to_owned()))))
                 .when_some(time, |row, time| row.child(div().flex_shrink_0().text_xs()
                     .child(crate::locale::date(&time, crate::locale::DateStyle::Time)))))
             .into_any_element();
@@ -1837,7 +1916,7 @@ fn message_row(
     } else { None };
     let revision = history.viewport_revision;
     let (text, text_layout) = if local {
-        let text = super::chat_picker::emoji_text(&message.content).with_wrap_limit(wrap_limit);
+        let text = gpui::StyledText::new(message.content.clone()).with_wrap_limit(wrap_limit);
         let text = if let Some(label) = bubble_metadata.as_deref().filter(|_| metadata_in_text) {
             text.with_trailing_label(label.to_owned(), colors.muted_foreground)
         } else { text };
@@ -2282,7 +2361,45 @@ fn message_toolbar(
         .bg(colors.popover)
         .border_1()
         .border_color(colors.border)
+        .children(workspace.emoji_preferences.iter().flat_map(|preferences| preferences.quick_reactions())
+            .filter(|_| writable && !message.is_system_membership())
+            .map(|glyph| {
+                let view = view.clone();
+                let glyph = glyph.to_owned();
+                let channel = message.channel_id.clone();
+                Button::new(gpui::SharedString::from(format!("quick-reaction-{id}-{glyph}")))
+                    .ghost().compact().size(px(26.))
+                    .label(glyph.clone()).tooltip(tr("messages.add_reaction"))
+                    .on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |view, cx| {
+                            if view.account_revision == account_revision && view.modal.is_none()
+                                && view.channel_id_on_surface(surface) == Some(channel.as_str())
+                            {
+                                view.toggle_message_reaction(surface, id, &glyph, cx);
+                            }
+                        });
+                    })
+            }))
         .child(react)
+        .when(!message.is_system_membership(), |toolbar| {
+            let channel = message.channel_id.clone();
+            let saved = workspace.is_saved_message(surface, id);
+            let view = view.clone();
+            toolbar.child(super::controls::icon_action(
+                ("message-bookmark", id),
+                if saved { tr("chat_tools.remove_saved") } else { tr("chat_tools.save_message") },
+                icons::bookmark_icon(saved),
+            ).size(px(26.)).min_w(px(26.)).selected(saved)
+                .on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |view, cx| {
+                        if view.account_revision == account_revision && view.modal.is_none()
+                            && view.channel_id_on_surface(surface) == Some(channel.as_str())
+                        {
+                            view.toggle_saved_message(surface, id, cx);
+                        }
+                    });
+                }))
+        })
         .child(action(
             "message-copy-id",
             tr("messages.copy_id"),

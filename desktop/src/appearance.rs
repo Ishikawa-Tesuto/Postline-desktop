@@ -69,6 +69,7 @@ pub(crate) struct ClientOptions {
     pub(crate) language: Language,
     pub(crate) animate_modals: bool,
     pub(crate) enter_sends: bool,
+    pub(crate) chat_tabs: bool,
     pub(crate) panels: PanelWidths,
     pub(crate) positions: themes::PanelPositions,
 }
@@ -145,6 +146,7 @@ impl Default for ClientOptions {
             language: Language::DEFAULT,
             animate_modals: true,
             enter_sends: true,
+            chat_tabs: false,
             panels: PanelWidths::default(),
             positions: themes::PanelPositions::default(),
         }
@@ -158,6 +160,7 @@ impl ClientOptions {
             match line.trim() {
                 "animate_modals=false" => options.animate_modals = false,
                 "enter_sends=false" => options.enter_sends = false,
+                "chat_tabs=true" => options.chat_tabs = true,
                 line => {
                     let Some((key, value)) = line.split_once('=') else {
                         continue;
@@ -237,6 +240,7 @@ fn save_preferences(path: &Path, choice: ThemeChoice, options: ClientOptions) ->
     writeln!(pending, "language={}", options.language.key())?;
     writeln!(pending, "animate_modals={}", options.animate_modals)?;
     writeln!(pending, "enter_sends={}", options.enter_sends)?;
+    writeln!(pending, "chat_tabs={}", options.chat_tabs)?;
     for panel in Panel::ALL {
         writeln!(pending, "{}={}", panel.key(), options.panels.get(panel))?;
     }
@@ -422,6 +426,7 @@ mod tests {
         save_preferences(&path, ThemeChoice::Light, ClientOptions::default()).unwrap();
         let mut options = ClientOptions {
             enter_sends: false,
+            chat_tabs: true,
             animate_modals: false,
             ..Default::default()
         };

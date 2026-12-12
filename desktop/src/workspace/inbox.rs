@@ -28,6 +28,13 @@ pub(super) enum Tab {
     #[default]
     Unread,
     Mentions,
+    Saved,
+    Channels,
+}
+impl Tab {
+    pub(super) fn bookmarks(self) -> bool {
+        matches!(self, Self::Saved | Self::Channels)
+    }
 }
 struct OpenInbox {
     motion: Motion,
@@ -38,6 +45,7 @@ struct OpenInbox {
 #[derive(Default)]
 pub(super) struct Inbox {
     pub trigger: Arc<Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
+    pub bookmarks_trigger: Arc<Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
     open: Option<OpenInbox>,
     pub tab: Tab,
     pub items: Vec<InboxItem>,
@@ -114,12 +122,28 @@ impl Workspace {
         }
     }
     pub(super) fn toggle_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.inbox.is_open() {
+        let tab = if self.inbox.tab.bookmarks() { Tab::Unread } else { self.inbox.tab };
+        self.toggle_inbox_panel(tab, window, cx);
+    }
+
+    pub(super) fn toggle_bookmarks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = if self.inbox.tab.bookmarks() { self.inbox.tab } else { Tab::Saved };
+        self.toggle_inbox_panel(tab, window, cx);
+    }
+
+    fn toggle_inbox_panel(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inbox.is_open() && self.inbox.tab == tab {
             self.close_inbox(window, cx);
             return;
         }
         if self.session.is_none() || self.modal.is_some() {
             return;
+        }
+        let switched = self.inbox.tab != tab;
+        if switched {
+            self.inbox.tab = tab;
+            self.inbox.items.clear();
+            self.inbox.next = None;
         }
         self.dismiss_mini_profile_now(window, cx);
         self.dismiss_account_popup_now(window, cx);
@@ -137,7 +161,7 @@ impl Workspace {
             }
             open.focus.focus(window);
             open.motion.reopen(cx.global::<AppearancePreferences>().options.animate_modals);
-            if self.inbox.dirty && !self.inbox.loading {
+            if switched || (self.inbox.dirty && !self.inbox.loading) {
                 self.load_inbox(false, cx);
             }
             cx.notify();
@@ -229,6 +253,13 @@ impl Workspace {
         .detach();
     }
     pub(super) fn load_inbox(&mut self, more: bool, cx: &mut Context<Self>) {
+        if self.inbox.tab.bookmarks() {
+            self.inbox.generation += 1;
+            self.inbox.loading = false;
+            self.inbox.error = None;
+            cx.notify();
+            return;
+        }
         let Some(session) = self.session.clone() else {
             return;
         };
@@ -432,9 +463,22 @@ impl Workspace {
         let open = self.inbox.open.as_ref()?;
         let progress = open.motion.frame(window, surface);
         let width = (f32::from(window.viewport_size().width) - 24.).clamp(200., 480.);
-        let anchor = self.inbox.trigger.lock().ok().and_then(|bounds| *bounds);
-        let top = anchor.map_or(px(crate::title_bar::HEIGHT + 4.), |bounds| bounds.bottom() + px(4.));
-        let right = anchor.map_or(px(12.), |bounds| (window.viewport_size().width - bounds.right()).max(px(8.)));
+        let bookmarks = self.inbox.tab.bookmarks();
+        let trigger = if bookmarks { &self.inbox.bookmarks_trigger } else { &self.inbox.trigger };
+        let anchor = trigger.lock().ok().and_then(|bounds| *bounds);
+        let top = if bookmarks {
+            anchor.map_or(px(crate::title_bar::HEIGHT + 4.), |bounds| bounds.top())
+        } else { anchor.map_or(px(crate::title_bar::HEIGHT + 4.), |bounds| bounds.bottom() + px(4.)) };
+        let right = anchor.map_or(px(12.), |bounds| {
+            let viewport = window.viewport_size().width;
+            if bookmarks && bounds.left() > viewport / 2. {
+                viewport - bounds.left() + px(6.)
+            } else if bookmarks {
+                (viewport - bounds.right() - px(width + 6.)).max(px(8.))
+            } else {
+                (viewport - bounds.right()).max(px(8.))
+            }
+        });
         let width = width.min((f32::from(window.viewport_size().width - right) - 8.).max(1.));
         let height = (f32::from(window.viewport_size().height - top) - 12.).clamp(140., 700.);
         let colors = Theme::global(cx).colors;
@@ -458,14 +502,10 @@ impl Workspace {
                 )
                 .on_mouse_down_out(
                     cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
-                        if view
-                            .inbox
-                            .trigger
-                            .lock()
-                            .ok()
-                            .and_then(|bounds| *bounds)
-                            .is_some_and(|bounds| bounds.contains(&event.position))
-                        {
+                        if [&view.inbox.trigger, &view.inbox.bookmarks_trigger].iter().any(|trigger| {
+                            trigger.lock().ok().and_then(|bounds| *bounds)
+                                .is_some_and(|bounds| bounds.contains(&event.position))
+                        }) {
                             return;
                         }
                         view.close_inbox(window, cx);
@@ -493,6 +533,7 @@ impl Workspace {
         let view = cx.weak_entity();
         let count = self.inbox.unread_count();
         let busy = self.inbox.read_pending;
+        let saved = self.inbox.tab.bookmarks();
         let mut groups = Vec::<(String, Vec<&InboxItem>)>::new();
         for item in &self.inbox.items {
             if let Some((_, items)) = groups
@@ -518,15 +559,15 @@ impl Workspace {
                     .gap_1()
                     .p_3()
                     .flex_shrink_0()
-                    .child(action_icon(INBOX).size(px(18.)))
+                    .child(action_icon(if saved { crate::server_icons::BOOKMARK } else { INBOX }).size(px(18.)))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(tr("common.inbox")),
+                            .child(if saved { tr("chat_tools.bookmarks") } else { tr("common.inbox") }),
                     )
-                    .child(
+                    .when(!saved, |header| header.child(
                         icon_action(
                             "inbox-read-all",
                             tr("inbox.mark_displayed_as_read"),
@@ -540,7 +581,8 @@ impl Workspace {
                             .disabled(self.inbox.loading)
                             .on_click(cx.listener(|view, _, _, cx| view.load_inbox(false, cx))),
                     )
-                    .child(
+                    )
+                    .when(!saved, |header| header.child(
                         icon_action(
                             "inbox-settings",
                             tr("inbox.notification_settings"),
@@ -549,7 +591,7 @@ impl Workspace {
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.open_notification_settings(None, window, cx)
                         })),
-                    )
+                    ))
                     .child(
                         icon_action("inbox-close", tr("common.close"), CLOSE).on_click(
                             cx.listener(|view, _, window, cx| view.close_inbox(window, cx)),
@@ -565,15 +607,16 @@ impl Workspace {
                     .border_b_1()
                     .border_color(colors.border)
                     .children(
-                        [
-                            (Tab::Unread, tr("inbox.unreads")),
-                            (Tab::Mentions, tr("common.mentions")),
-                        ]
-                        .map(|(tab, label)| {
-                            Button::new(if tab == Tab::Unread {
-                                "inbox-unread-tab"
-                            } else {
-                                "inbox-mentions-tab"
+                        (if saved {
+                            [(Tab::Saved, tr("chat_tools.saved_messages")), (Tab::Channels, tr("chat_tools.saved_channels"))]
+                        } else {
+                            [(Tab::Unread, tr("inbox.unreads")), (Tab::Mentions, tr("common.mentions"))]
+                        }).map(|(tab, label)| {
+                            Button::new(match tab {
+                                Tab::Unread => "inbox-unread-tab",
+                                Tab::Mentions => "inbox-mentions-tab",
+                                Tab::Saved => "inbox-saved-tab",
+                                Tab::Channels => "inbox-saved-channels-tab",
                             })
                             .ghost()
                             .selected(tab == self.inbox.tab)
@@ -592,7 +635,9 @@ impl Workspace {
                         }),
                     ),
             )
-            .child(
+            .when(self.inbox.tab == Tab::Saved, |body| body.child(self.saved_message_list(cx)))
+            .when(self.inbox.tab == Tab::Channels, |body| body.child(self.saved_channel_list(cx)))
+            .when(!saved, |body| body.child(
                 div()
                     .id("inbox-scroll")
                     .flex_1()
@@ -793,7 +838,7 @@ impl Workspace {
                                 .on_click(cx.listener(|view, _, _, cx| view.load_inbox(true, cx))),
                         )
                     }),
-            )
+            ))
             .child(gpui::canvas(|_, _, _| {}, move |_, _, window, cx| {
                 previews.flush(&view, window, cx);
             }).absolute().inset_0())

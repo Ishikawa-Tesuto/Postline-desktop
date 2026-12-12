@@ -333,7 +333,7 @@ impl Workspace {
                             .map(|friend| friend.label().to_owned());
                         div().flex_shrink_0().flex().flex_col().gap_1()
                             .children(name.map(|name| div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(name)))
-                            .child(div().text_sm().whitespace_normal().child(super::chat_picker::emoji_text(&message.content)))
+                            .child(div().text_sm().whitespace_normal().child(gpui::StyledText::new(message.content.clone())))
                     }))
             })
             .children(if self.restore_server_hint || cached_chat.is_some() { None } else { home }.into_iter()
@@ -595,6 +595,7 @@ impl Workspace {
             .flex_col()
             .size_full()
             .child(self.workspace_title_bar(window, cx))
+            .children(self.conversation_tab_bar(cx))
             .child(self.workspace_columns(&layout, left_panel, member_slot, progress, window, cx))
     }
 
@@ -648,7 +649,7 @@ impl Workspace {
                 .size(px(30.))
                 .p_0()
                 .relative()
-                .selected(self.inbox.is_open())
+                .selected(self.inbox.is_open() && !self.inbox.tab.bookmarks())
                 .when(
                     self.inbox.dirty || self.inbox.unread_count() > 0,
                     |button| {
@@ -1243,6 +1244,17 @@ impl Workspace {
         cx.notify();
     }
 
+    fn bookmarks_rail_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let trigger = self.inbox.bookmarks_trigger.clone();
+        div().relative().flex_shrink_0()
+            .child(rail_action("rail-bookmarks", tr("chat_tools.bookmarks"), crate::server_icons::BOOKMARK)
+                .selected(self.inbox.is_open() && self.inbox.tab.bookmarks())
+                .on_click(cx.listener(|view, _, window, cx| view.toggle_bookmarks(window, cx))))
+            .child(gpui::canvas(move |bounds, _, _| {
+                if let Ok(mut stored) = trigger.lock() { *stored = Some(bounds); }
+            }, |_, _, _, _| {}).absolute().inset_0())
+    }
+
     fn server_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let mut rail = div()
@@ -1273,6 +1285,7 @@ impl Workspace {
                     .selected(self.server.is_none())
                     .on_click(cx.listener(|view, _, window, cx| view.show_home(window, cx))),
             )
+            .child(self.bookmarks_rail_button(cx))
             .children(self.servers.iter().map(|server| {
                 let selected = self
                     .server

@@ -7,6 +7,7 @@ mod attachments;
 mod channel_layout;
 mod channel_list;
 pub(crate) mod chat;
+mod chat_tools;
 mod chat_picker;
 mod direct_calls;
 mod controls;
@@ -369,6 +370,7 @@ pub struct Workspace {
     startup_writer: Arc<startup_cache::Writer>,
     startup_channel_hint: Option<String>,
     pending_server_channel: Option<String>,
+    exact_server_channel: Option<String>,
     restore_retry: bool,
     account_avatar: Option<Arc<RenderImage>>,
     account_mini_details: Option<postline_core::Profile>,
@@ -420,6 +422,11 @@ pub struct Workspace {
     positions: HashMap<String, HistoryScrollBookmark>,
     pending_dm_restore: Option<String>,
     title_history: title_navigation::TitleHistory,
+    conversation_tabs: Vec<crate::navigation::ConversationTab>,
+    primary_tab: Option<crate::navigation::ConversationTab>,
+    active_chat_tab: usize,
+    saved_channels: Vec<crate::navigation::ConversationTab>,
+    saved_messages: Vec<crate::navigation::SavedMessage>,
     server_revision: u64,
     server_list_revision: u64,
     channel_revision: u64,
@@ -613,7 +620,7 @@ impl Workspace {
             notifications: notifications::Notifications::default(),
             inbox: inbox::Inbox::default(),
             chat_picker: None,
-            emoji_preferences: None,
+            emoji_preferences: Some(chat_picker::EmojiPreferences::load()),
             reactions: Default::default(),
             direct_calls: direct_calls::State::default(),
             theme_workshop: theme_workshop::Workshop::default(),
@@ -677,6 +684,7 @@ impl Workspace {
             startup_writer: Default::default(),
             startup_channel_hint: startup_navigation.as_ref().and_then(|nav| nav.channel_id.clone()),
             pending_server_channel: None,
+            exact_server_channel: None,
             restore_retry: false,
             account_avatar: None,
             account_mini_details: None,
@@ -728,6 +736,11 @@ impl Workspace {
             positions: HashMap::new(),
             pending_dm_restore: None,
             title_history: Default::default(),
+            conversation_tabs: Vec::new(),
+            primary_tab: None,
+            active_chat_tab: 0,
+            saved_channels: Vec::new(),
+            saved_messages: Vec::new(),
             server_revision: 0,
             server_list_revision: 0,
             channel_revision: 0,
@@ -1858,6 +1871,7 @@ impl Workspace {
         self.invite_result = None;
         self.server = None;
         self.pending_server_channel = None;
+        self.exact_server_channel = None;
         self.voice.clear_rosters();
         self.server_banner = None;
         self.server_access = ServerAccess::default();
@@ -2023,16 +2037,23 @@ impl Workspace {
         }).collect();
         let channel_id = self.channel.as_ref().map(|channel| channel.id.clone())
             .or_else(|| if self.server.is_some() {
-                self.pending_server_channel.clone()
+                self.pending_server_channel.clone().or_else(|| self.exact_server_channel.clone())
             } else {
                 self.pending_dm_restore.clone()
             });
+        let (primary_tab, conversation_tabs) = self.chat_tools_snapshot();
         crate::navigation::Navigation {
             server_id: self.server.as_ref().map(|server| server.id.clone()),
             friends: channel_id.is_none(),
+            exact_channel: self.exact_server_channel.is_some(),
             channel_id,
             settings_tab,
             bookmarks,
+            conversation_tabs,
+            primary_tab,
+            active_tab: self.active_chat_tab,
+            saved_channels: self.saved_channels.clone(),
+            saved_messages: self.saved_messages.clone(),
         }
     }
 
@@ -2054,12 +2075,21 @@ impl Workspace {
 
     fn restore_navigation(&mut self, state: crate::navigation::Navigation,
         window: &mut Window, cx: &mut Context<Self>) {
+        self.conversation_tabs = state.conversation_tabs;
+        self.primary_tab = state.primary_tab;
+        self.active_chat_tab = if cx.global::<crate::appearance::AppearancePreferences>().options.chat_tabs {
+            state.active_tab
+        } else { 0 };
+        self.saved_channels = state.saved_channels;
+        self.saved_messages = state.saved_messages;
         self.positions = state.bookmarks.into_iter()
             .map(|(channel, bookmark)| (channel, Self::history_bookmark(bookmark))).collect();
         if let Some(server) = state.server_id.as_ref().and_then(|id| {
             self.servers.iter().find(|server| &server.id == id).cloned()
         }) {
+            let exact = state.exact_channel.then(|| state.channel_id.clone()).flatten();
             self.select_server_preferring(server, state.channel_id, window, cx);
+            self.exact_server_channel = exact;
         } else if state.server_id.is_none() && self.channel.is_none() {
             // DM data is loaded by refresh_home; resolve its ID against the
             // authoritative list before attaching the channel's receiver.
@@ -2201,6 +2231,9 @@ impl Workspace {
     }
 
     fn select_channel(&mut self, channel: Channel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exact_server_channel.as_ref().is_some_and(|id| id != &channel.id) && !channel.is_rules() {
+            self.exact_server_channel = None;
+        }
         self.select_channel_with_watcher(channel, None, window, cx);
         if self.channel.is_some() {
             self.persist_selected_channel();

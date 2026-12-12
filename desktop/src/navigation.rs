@@ -1,4 +1,4 @@
-//! Account-scoped UI navigation snapshots. No credentials, messages or drafts.
+//! Account-scoped UI navigation snapshots. Includes short excerpts of explicitly saved messages.
 //! Saved at account switches and when a native window closes; the UI never
 //! writes to disk during an animation or individual scroll event.
 use std::{collections::HashMap, fs, io::Write, path::{Path, PathBuf}};
@@ -18,19 +18,70 @@ pub(crate) enum Bookmark {
     Message { id: u64, offset_px: f32 },
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ConversationTab {
+    pub server_id: Option<String>,
+    pub channel_id: String,
+    pub label: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct SavedMessage {
+    pub conversation: ConversationTab,
+    pub id: u64,
+    #[serde(default)]
+    pub preview: Option<SavedMessagePreview>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct SavedMessagePreview {
+    pub author: String,
+    pub text: String,
+    pub timestamp: Option<u64>,
+    pub attachment: bool,
+    pub sticker: bool,
+    pub embed: bool,
+}
+
+pub(crate) const MAX_TABS: usize = 8;
+pub(crate) const MAX_SAVED_MESSAGES: usize = 200;
+
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub(crate) struct Navigation {
     pub server_id: Option<String>,
     pub channel_id: Option<String>,
+    pub exact_channel: bool,
     pub friends: bool,
     /// None means that settings were closed when the account was left.
     pub settings_tab: Option<String>,
     pub bookmarks: HashMap<String, Bookmark>,
+    pub conversation_tabs: Vec<ConversationTab>,
+    pub primary_tab: Option<ConversationTab>,
+    pub active_tab: usize,
+    pub saved_channels: Vec<ConversationTab>,
+    pub saved_messages: Vec<SavedMessage>,
 }
 
 impl Navigation {
     fn normalize(&mut self) {
+        let valid = |tab: &ConversationTab| tab.channel_id.len() <= 256
+            && tab.label.len() <= 1024 && tab.server_id.as_ref().is_none_or(|id| id.len() <= 256);
+        self.conversation_tabs.retain(valid);
+        self.conversation_tabs.truncate(MAX_TABS);
+        if self.active_tab > self.conversation_tabs.len() { self.active_tab = 0; }
+        if self.primary_tab.as_ref().is_some_and(|tab| !valid(tab)) { self.primary_tab = None; }
+        self.saved_channels.retain(|tab| valid(tab) && !tab.channel_id.is_empty());
+        self.saved_channels.truncate(MAX_SAVED_MESSAGES);
+        self.saved_messages.retain(|message| message.id > 0 && !message.conversation.channel_id.is_empty() && valid(&message.conversation));
+        self.saved_messages.truncate(MAX_SAVED_MESSAGES);
+        for preview in self.saved_messages.iter_mut().filter_map(|saved| saved.preview.as_mut()) {
+            preview.author = preview.author.chars().take(80).collect();
+            preview.text = preview.text.chars().take(240).collect();
+        }
         // Treat a compromised or malformed local JSON as untrusted input.
         if self.server_id.as_ref().is_some_and(|id| id.len() > 256) { self.server_id = None; }
         if self.channel_id.as_ref().is_some_and(|id| id.len() > 256) { self.channel_id = None; }
@@ -142,8 +193,17 @@ mod tests {
         let path = dir.path().join("navigation.json");
         let mut registry = Registry::default();
         registry.version = VERSION;
+        let tab = ConversationTab { server_id: Some("server-a".into()), channel_id: "chat-a".into(), label: "General".into(), pinned: false };
+        let saved = SavedMessage { conversation: tab.clone(), id: 12,
+            preview: Some(SavedMessagePreview { text: "Saved excerpt".into(), ..Default::default() }) };
         registry.entries.push(Entry { api: api.credential_key(), user_id: "a".into(), state: Navigation {
-            channel_id: Some("chat-a".into()), ..Default::default()
+            channel_id: Some("chat-a".into()),
+            conversation_tabs: vec![ConversationTab { pinned: true, ..tab.clone() }],
+            primary_tab: Some(tab.clone()),
+            active_tab: 1,
+            saved_channels: vec![tab.clone()],
+            saved_messages: vec![saved.clone()],
+            ..Default::default()
         }});
         registry.entries.push(Entry { api: api.credential_key(), user_id: "b".into(), state: Navigation {
             channel_id: Some("chat-b".into()), ..Default::default()
@@ -152,6 +212,14 @@ mod tests {
         let restored = load_at(&path).unwrap();
         assert_eq!(restored.entries[0].state.channel_id.as_deref(), Some("chat-a"));
         assert_eq!(restored.entries[1].state.channel_id.as_deref(), Some("chat-b"));
+        assert_eq!(restored.entries[0].state.conversation_tabs, vec![ConversationTab { pinned: true, ..tab.clone() }]);
+        assert_eq!(restored.entries[0].state.active_tab, 1);
+        assert_eq!(restored.entries[0].state.primary_tab, Some(tab.clone()));
+        assert_eq!(restored.entries[0].state.saved_channels, vec![tab]);
+        assert_eq!(restored.entries[0].state.saved_messages, vec![saved]);
+        assert!(restored.entries[1].state.conversation_tabs.is_empty());
+        assert!(restored.entries[1].state.saved_messages.is_empty());
+        assert!(restored.entries[1].state.saved_channels.is_empty());
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("refresh_token"));
     }

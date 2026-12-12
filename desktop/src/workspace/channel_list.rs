@@ -356,10 +356,7 @@ impl Workspace {
         let group = SharedString::from(format!("channel-row-{}", item.id));
         let manage = self.can_manage_channels() && !channel.is_rules();
         let settings = self.can_change_channel_access() && !channel.is_rules();
-        let theme = Theme::global(cx);
-        let accent = theme.colors.list_active_border;
-        let colors = theme.colors;
-        let radius = theme.radius;
+        let accent = Theme::global(cx).colors.list_active_border;
         let select = channel.clone();
         let voice_channel = channel.is_voice();
         let unread_count = if voice_channel {
@@ -431,39 +428,22 @@ impl Workspace {
                 }),
             )
             .child(
-                div()
+                navigation::content()
                     .id(SharedString::from(format!("channel-{}", channel.id)))
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .px_2()
-                    .py_1()
-                    .text_sm()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(channel_title(channel).flex_1().min_w(px(0.0)))
-                            .when(unread_count > 0, |label| {
-                                label.child(
-                                    div()
-                                        .px_2()
-                                        .rounded(radius)
-                                        .bg(accent)
-                                        .text_color(colors.background)
-                                        .text_xs()
-                                        .child(unread_count.min(999).to_string()),
-                                )
-                            }),
-                    )
+                    .child(channel_title(channel).flex_1().min_w(px(0.0)))
+                    .children(navigation::unread_badge(unread_count, cx))
+                    .on_mouse_down(gpui::MouseButton::Middle, cx.listener({
+                        let channel = channel.clone();
+                        move |view, _, _, cx| view.open_channel_tab(&channel, cx)
+                    }))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.activate_channel_row(select.clone(), window, cx);
                     })),
             )
-            .when(has_voice_chat || settings || manage, |row| {
+            .when(!channel.is_voice() && !channel.is_rules() || has_voice_chat || settings || manage, |row| {
                 row.child(
                     navigation::hover_actions(group)
+                        .children(self.channel_bookmark_button(channel, cx))
                         .when(has_voice_chat, |actions| {
                             actions.child(
                                 icon_button("voice-row-open-chat", tr("voice.chat_toggle"), CHAT)

@@ -1,6 +1,12 @@
 pub(super) const PROFILE_WIDTH: f32 = 300.;
 pub(super) const PROFILE_BANNER_ASPECT_RATIO: f32 = 600. / 240.;
 
+pub(super) fn profile_accent(value: &str) -> Option<gpui::Hsla> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) { return None; }
+    u32::from_str_radix(hex, 16).ok().map(|value| gpui::rgb(value).into())
+}
+
 mod menu;
 mod mini;
 pub(in crate::workspace) use menu::{init, ProfilePopover};
@@ -100,16 +106,19 @@ pub(super) struct ProfileEditor {
 struct ProfileFields {
     name: Entity<InputState>,
     bio: Entity<InputState>,
+    accent: Entity<InputState>,
     ready: bool,
     original_name: String,
     original_bio: String,
+    original_accent: String,
 }
 
 impl ProfileFields {
     fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx));
         let bio = cx.new(|cx| InputState::new(window, cx).auto_grow(2, 5));
-        for input in [&name, &bio] {
+        let accent = cx.new(|cx| InputState::new(window, cx));
+        for input in [&name, &bio, &accent] {
             cx.subscribe(
                 input,
                 |view, _, event: &gpui_component::input::InputEvent, cx| {
@@ -127,16 +136,20 @@ impl ProfileFields {
         Self {
             name,
             bio,
+            accent,
             ready: false,
             original_name: String::new(),
             original_bio: String::new(),
+            original_accent: String::new(),
         }
     }
-    fn set(&mut self, name: &str, bio: &str, window: &mut Window, cx: &mut Context<Workspace>) {
+    fn set(&mut self, name: &str, bio: &str, accent: &str, window: &mut Window, cx: &mut Context<Workspace>) {
         self.name
             .update(cx, |input, cx| input.set_value(name.to_owned(), window, cx));
         self.bio
             .update(cx, |input, cx| input.set_value(bio.to_owned(), window, cx));
+        self.accent.update(cx, |input, cx| input.set_value(accent.to_owned(), window, cx));
+        self.original_accent = accent.to_owned();
         self.ready = true;
         self.original_name = name.to_owned();
         self.original_bio = bio.to_owned();
@@ -296,6 +309,13 @@ impl Workspace {
             cx.notify();
             return;
         }
+        let accent = fields.accent.read(cx).value().trim().to_ascii_lowercase();
+        if save && !selected && !accent.is_empty() && profile_accent(&accent).is_none() {
+            editor.error = Some(tr("profiles.invalid_accent").into());
+            cx.notify();
+            return;
+        }
+        let accent = (!accent.is_empty()).then_some(accent);
         editor.loading = !save;
         editor.saving = save;
         let server = editor.server.clone().filter(|_| selected);
@@ -313,7 +333,7 @@ impl Workspace {
                     .await
                     .map(EditResult::Server),
                 (None, true) => api
-                    .update_profile(&session, &name, &bio)
+                    .update_profile(&session, &name, &bio, accent.as_deref())
                     .await
                     .map(EditResult::Global),
                 (None, false) => api
@@ -343,6 +363,7 @@ impl Workspace {
                             editor.fields[0].set(
                                 data.global_name.as_deref().unwrap_or(""),
                                 data.bio.as_deref().unwrap_or(""),
+                                data.accent_color.as_deref().unwrap_or(""),
                                 window,
                                 cx,
                             );
@@ -368,6 +389,7 @@ impl Workspace {
                             editor.fields[1].set(
                                 data.nickname.as_deref().unwrap_or(""),
                                 data.bio.as_deref().unwrap_or(""),
+                                "",
                                 window,
                                 cx,
                             );
@@ -459,6 +481,31 @@ impl Workspace {
                         .label(tr("profiles.about_me"))
                         .disabled(editor.saving),
                 )
+                .when(!editor.selected, |body| {
+                    let active = fields.accent.read(cx).value().trim().to_ascii_lowercase();
+                    let preview = profile_accent(&active).unwrap_or(colors.accent);
+                    body.child(crate::ui::controls::Field::new(&fields.accent)
+                        .label(tr("profiles.accent_color"))
+                        .disabled(editor.saving))
+                        .child(div().flex().flex_wrap().items_center().gap_2()
+                            .child(div().w(px(32.)).h(px(26.)).rounded_md().bg(preview)
+                                .border_1().border_color(colors.border))
+                            .children(["#ca7dab", "#8d7ce2", "#5794d2", "#50a88f", "#c68947"]
+                                .into_iter().chain([""]).enumerate().map(|(index, color)| {
+                                    let input = fields.accent.clone();
+                                    let button = crate::ui::controls::Button::new(("profile-accent", index))
+                                        .compact().ghost().disabled(editor.saving)
+                                        .on_click(cx.listener(move |_, _, window, cx| {
+                                            input.update(cx, |input, cx| input.set_value(color.to_owned(), window, cx));
+                                            cx.notify();
+                                        }));
+                                    if let Some(swatch) = profile_accent(color) {
+                                        button.tooltip(color).child(div().size(px(16.)).rounded_full().bg(swatch))
+                                    } else {
+                                        button.label(tr("profiles.default_accent"))
+                                    }
+                                })))
+                })
             })
             .when(editor.saved, |body| {
                 body.child(
@@ -478,7 +525,8 @@ impl Workspace {
 
     pub(super) fn profile_editor_dirty(&self, cx: &Context<Self>) -> bool {
         self.profile_editor.as_ref().is_some_and(|editor| editor.fields.iter().any(|f| f.ready &&
-            (f.name.read(cx).value().trim() != f.original_name || f.bio.read(cx).value().trim() != f.original_bio)))
+            (f.name.read(cx).value().trim() != f.original_name || f.bio.read(cx).value().trim() != f.original_bio
+                || !f.accent.read(cx).value().trim().eq_ignore_ascii_case(&f.original_accent))))
     }
 
     pub(super) fn block_close_for_profile_draft(&mut self, cx: &mut Context<Self>) -> bool {
@@ -500,7 +548,8 @@ impl Workspace {
                         for f in &mut editor.fields {
                             if f.ready {
                                 let name = f.original_name.clone(); let bio = f.original_bio.clone();
-                                f.set(&name, &bio, window, cx);
+                                let accent = f.original_accent.clone();
+                                f.set(&name, &bio, &accent, window, cx);
                             }
                         }
                         editor.saved = false; editor.error = None; cx.notify();

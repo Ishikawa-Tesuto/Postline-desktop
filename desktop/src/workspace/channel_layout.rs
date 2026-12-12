@@ -161,6 +161,13 @@ fn choose_layout_channel<'a>(
         }))
 }
 
+fn choose_exact_text_channel<'a>(
+    channels: &'a [postline_core::Channel],
+    id: &str,
+) -> Option<&'a postline_core::Channel> {
+    channels.iter().find(|channel| channel.id == id && !channel.is_voice() && !channel.is_rules())
+}
+
 async fn fetch_layout(api: &Api, session: &Session, id: &str) -> LayoutResult {
     tokio::try_join!(
         async {
@@ -233,9 +240,15 @@ impl Workspace {
                         let current = view.channel.as_ref().map(|channel| channel.id.as_str());
                         let preferred = preferred.as_deref()
                             .filter(|_| jump.is_none() && view.channel_revision == channel_revision);
-                        let chosen = main_destination
-                            .or_else(|| choose_layout_channel(&channels, preferred, current))
-                            .cloned();
+                        if jump.is_some() {
+                            view.exact_server_channel = None;
+                        }
+                        let exact = view.exact_server_channel.as_deref();
+                        let chosen = main_destination.or_else(|| match exact {
+                            Some(id) => choose_exact_text_channel(&channels, id),
+                            None => choose_layout_channel(&channels, preferred, current),
+                        }).cloned();
+                        let missing_exact = exact.is_some() && chosen.is_none();
                         let same = chosen
                             .as_ref()
                             .is_some_and(|channel| Some(channel.id.as_str()) == current);
@@ -252,6 +265,9 @@ impl Workspace {
                             Some(channel) => view.select_channel_with_watcher(channel, startup_channel, window, cx),
                             None if view.channel.is_some() => view.clear_channel(window, cx),
                             None => {}
+                        }
+                        if missing_exact {
+                            view.notice = Some(tr("channels.channel_is_no_longer_available").into());
                         }
                         if resolving_jump.is_some() {
                             view.pending_message_jump = resolving_jump;
@@ -1229,5 +1245,7 @@ mod tests {
         assert_eq!(choose_layout_channel(&channels, Some("general"), None).unwrap().id, "general");
         assert_eq!(choose_layout_channel(&channels, None, Some("general")).unwrap().id, "general");
         assert_eq!(choose_layout_channel(&channels[..1], None, Some("general")).unwrap().id, "system");
+        assert!(choose_exact_text_channel(&channels[..1], "general").is_none());
+        assert_eq!(choose_exact_text_channel(&channels, "general").unwrap().id, "general");
     }
 }

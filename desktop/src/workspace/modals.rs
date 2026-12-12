@@ -1274,6 +1274,10 @@ impl Workspace {
                             tr("settings.chat_keys_control_sends")
                         },
                     )),
+            ).child(
+                settings_card(tr("chat_tools.tabs"), Some(tr("chat_tools.tabs_help")), cx)
+                    .child(settings_toggle("chat-tabs", tr("chat_tools.show_tabs"), options.chat_tabs, cx)
+                        .on_click(cx.listener(|view, _, _, cx| view.toggle_chat_tabs(cx)))),
             ),
             SettingsTab::Notifications => content.child(self.notifications_body(cx)),
             SettingsTab::VoiceVideo => content.child(self.voice_video_body(cx)),
@@ -1886,13 +1890,10 @@ impl Render for ProfileCard {
         let username = profile
             .filter(|_| tag.is_none())
             .map(|profile| profile.username.clone());
-        let accent = profile
+        let custom_accent = profile
             .and_then(|profile| profile.accent_color.as_deref())
-            .and_then(|value| value.strip_prefix('#'))
-            .filter(|hex| hex.len() == 6)
-            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-            .map(|value| gpui::Hsla::from(gpui::rgb(value)))
-            .unwrap_or(base("highlight", colors.accent));
+            .and_then(super::profiles::profile_accent);
+        let accent = custom_accent.unwrap_or(base("highlight", colors.accent));
         let portrait = match &self.avatar {
             Some(image) => img(image.clone())
                 .size_full()
@@ -1965,6 +1966,7 @@ impl Render for ProfileCard {
                             .rounded(portrait_radius(px(96.)))
                             .p_1()
                             .bg(identity_background)
+                            .when_some(custom_accent, |avatar, accent| avatar.border_2().border_color(accent))
                             .child(portrait)
                             .children(profile.map(|profile| {
                                 let status = profile.status.as_deref().unwrap_or(

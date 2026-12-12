@@ -1285,13 +1285,14 @@ impl Api {
         session: &Session,
         name: &str,
         bio: &str,
+        accent_color: Option<&str>,
     ) -> Result<Profile> {
         let result = self
             .write_layout(
                 session,
                 reqwest::Method::PATCH,
                 &["me", "profile"],
-                json!({ "displayName": name, "bio": bio }),
+                json!({ "displayName": name, "bio": bio, "accentColor": accent_color }),
             )
             .await?;
         Ok(serde_json::from_value(result["profile"].clone())?)

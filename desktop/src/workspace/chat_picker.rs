@@ -69,6 +69,8 @@ fn picker_emoji() -> &'static [&'static Emoji] {
 pub(super) struct EmojiPreferences {
     favorites: Vec<String>,
     uses: HashMap<String, u32>,
+    #[serde(skip)]
+    quick: Vec<&'static str>,
 }
 
 impl EmojiPreferences {
@@ -76,10 +78,34 @@ impl EmojiPreferences {
         Some(dirs::config_dir()?.join("Postline").join("emoji.json"))
     }
 
-    fn load() -> Self {
-        Self::path().and_then(|path| fs::read(path).ok())
+    pub(super) fn load() -> Self {
+        let mut preferences: Self = Self::path().and_then(|path| fs::read(path).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        preferences.refresh_quick_reactions();
+        preferences
+    }
+
+    pub(super) fn quick_reactions(&self) -> impl Iterator<Item = &str> {
+        self.quick.iter().copied()
+    }
+
+    fn refresh_quick_reactions(&mut self) {
+        let known = |glyph: &str| picker_emoji().iter().find(|emoji| emoji.glyph == glyph).map(|emoji| emoji.glyph);
+        let mut frequent: Vec<_> = self.uses.iter().collect();
+        frequent.sort_unstable_by_key(|(glyph, count)| (std::cmp::Reverse(**count), *glyph));
+        let mut quick = Vec::with_capacity(3);
+        for glyph in self.favorites.iter().map(String::as_str)
+            .chain(frequent.into_iter().map(|(glyph, _)| glyph.as_str()))
+            .filter_map(known)
+            .chain(["👍", "❤️", "😂"])
+        {
+            if !quick.contains(&glyph) {
+                quick.push(glyph);
+                if quick.len() == 3 { break; }
+            }
+        }
+        self.quick = quick;
     }
 
     fn save(&self) -> anyhow::Result<()> {
@@ -246,11 +272,7 @@ impl Emoji {
     }
 }
 
-pub(super) fn emoji_text(content: &str) -> gpui::StyledText {
-    gpui::StyledText::new(content.to_owned()).with_inline_images(inline_emoji_images(content))
-}
-
-fn inline_emoji_images(content: &str) -> Vec<(Range<usize>, Arc<RenderImage>)> {
+pub(super) fn inline_emoji_images(content: &str) -> Vec<(Range<usize>, Arc<RenderImage>)> {
     static LOOKUP: OnceLock<HashMap<&'static str, &'static Emoji>> = OnceLock::new();
     if content.is_ascii() {
         return Vec::new();
@@ -467,6 +489,7 @@ impl Workspace {
     ) {
         let preferences = self.emoji_preferences.get_or_insert_with(EmojiPreferences::load);
         update(preferences);
+        preferences.refresh_quick_reactions();
         if let Err(error) = preferences.save() {
             eprintln!("Postline emoji preferences: {error:#}");
         }

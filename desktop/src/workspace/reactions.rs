@@ -123,7 +123,7 @@ impl Reactions {
                                 .items_center()
                                 .gap_1()
                                 .text_xs()
-                                .child(div().text_size(px(13.)).child(super::chat_picker::emoji_text(&emoji)))
+                                .child(div().text_size(px(13.)).child(gpui::StyledText::new(emoji.clone())))
                                 .child(reaction.count.to_string()),
                         )
                         .on_click(move |_, _, cx| {

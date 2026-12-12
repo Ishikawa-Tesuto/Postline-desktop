@@ -177,6 +177,13 @@ pub(crate) const LANGUAGE: &str = "rail/language.svg";
 pub(crate) const PEOPLE: &str = "rail/people.svg";
 pub(crate) const HISTORY: &str = "rail/history.svg";
 pub(crate) const SEARCH: &str = "rail/search.svg";
+pub(crate) const PIN: &str = "rail/pin.svg";
+pub(crate) fn bookmark_icon(saved: bool) -> &'static str {
+    if saved { BOOKMARK_FILLED } else { BOOKMARK }
+}
+
+pub(crate) const BOOKMARK: &str = "rail/bookmark.svg";
+const BOOKMARK_FILLED: &str = "rail/bookmark-filled.svg";
 pub(crate) const CHAT: &str = "rail/chat.svg";
 pub(crate) const VOICE: &str = "rail/voice.svg";
 pub(crate) const MIC: &str = "rail/mic.svg";
@@ -237,6 +244,9 @@ impl AssetSource for RailAssets {
             HISTORY => include_bytes!("rail/history.svg").as_slice(),
             SEARCH => include_bytes!("rail/search.svg").as_slice(),
             CHAT => include_bytes!("rail/chat.svg").as_slice(),
+            PIN => include_bytes!("rail/pin.svg").as_slice(),
+            BOOKMARK_FILLED => include_bytes!("rail/bookmark-filled.svg").as_slice(),
+            BOOKMARK => include_bytes!("rail/bookmark.svg").as_slice(),
             VOICE => include_bytes!("rail/voice.svg").as_slice(),
             MIC => include_bytes!("rail/mic.svg").as_slice(),
             MIC_OFF => include_bytes!("rail/mic-off.svg").as_slice(),

@@ -16,6 +16,14 @@ pub(super) struct MessageTarget {
 }
 
 impl MessageTarget {
+    pub(super) fn from_saved(saved: &crate::navigation::SavedMessage) -> Self {
+        Self {
+            channel_id: saved.conversation.channel_id.clone(),
+            message_id: saved.id,
+            server_id: saved.conversation.server_id.clone(),
+        }
+    }
+
     pub(super) fn from_hit(hit: &SearchHit) -> Option<Self> {
         let server_id = if hit.is_dm { None } else { Some(hit.server_id.clone()?) };
         Some(Self {

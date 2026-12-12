@@ -19,6 +19,7 @@ pub(super) enum MenuKind {
     ChannelList(String),
     ChannelListBackground,
     DirectMessage(String),
+    ChatTab(usize),
     VoiceDevices { input: bool },
     VoiceParticipant(String),
 }

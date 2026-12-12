@@ -1026,6 +1026,11 @@ impl Workspace {
         self.startup_preview = None;
         self.restore_server_hint = false;
         self.title_history = Default::default();
+        self.conversation_tabs.clear();
+        self.primary_tab = None;
+        self.active_chat_tab = 0;
+        self.saved_channels.clear();
+        self.saved_messages.clear();
         self.message_edits.clear();
         self.read_state = Default::default();
         self.account_remove_confirm = None;
