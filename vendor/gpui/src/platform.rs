@@ -1779,8 +1779,14 @@ impl Image {
             ImageFormat::Svg => {
                 let pixmap = svg_renderer.render_pixmap(&self.bytes, SvgSize::ScaleFactor(1.0))?;
 
+                let (width, height) = (pixmap.width(), pixmap.height());
+                // tiny-skia returns RGBA. RenderImage uses BGRA, just like raster assets above.
+                let mut pixels = pixmap.take();
+                for pixel in pixels.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
                 let buffer =
-                    image::ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take())
+                    image::ImageBuffer::from_raw(width, height, pixels)
                         .unwrap();
 
                 SmallVec::from_elem(Frame::new(buffer), 1)

@@ -104,9 +104,7 @@ pub(crate) fn bar(
         .items_center()
         .flex_shrink_0()
         .h(px(HEIGHT))
-        .bg(crate::appearance::themes::surface(
-            crate::appearance::themes::Surface::Toolbar, cx,
-        ))
+        .bg(crate::appearance::wallpaper::Region::Toolbar.surface(cx))
         .border_b_1()
         .border_color(colors.border)
         .child(div().flex().items_center().h_full().w(px(side)).flex_shrink_0()

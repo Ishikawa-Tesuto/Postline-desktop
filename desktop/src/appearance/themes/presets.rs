@@ -3,6 +3,7 @@ use super::*;
 
 fn geometry(radius: u8, large_radius: u8, media_radius: u8, presence_radius: u8, round_avatars: bool, shadows: bool, gloss: bool) -> Geometry {
     Geometry {
+        design: ConversationDesign::Classic,
         message_style: MessageStyle::Inline,
         radius,
         large_radius,
@@ -99,6 +100,7 @@ fn observatory() -> Document {
         "#101526", "#191f35", "#edf1ff", "#a7b3d1", "#354261", "#28334f", "#394d78", "#aebdff",
         "#90a9f6", "#101526", "#6cd4ac", "#f0bf74", "#ff839c", "#7b89a6", "#23213e", "#ff839c",
     ], geometry(12, 24, 14, 32, true, true, false));
+    doc.geometry.design = ConversationDesign::Timeline;
     doc.components.surfaces.canvas_angle = 155;
     doc.components.surfaces.light = surfaces(["#f5f8ff", "#e5ecfb", "#eff4ff", "#e1e9fa"]);
     doc.components.surfaces.dark = surfaces(["#222b45", "#191e34", "#202944", "#161b2d"]);
@@ -119,6 +121,8 @@ fn sakura() -> Document {
         "#241b23", "#322630", "#fce9e9", "#c5a5b0", "#624653", "#483440", "#674655", "#ffc0d4",
         "#e8a2bb", "#341d2b", "#87c6a9", "#f1bc78", "#ff879e", "#9c7f8a", "#35212d", "#ff879e",
     ], geometry(14, 24, 16, 32, true, true, false));
+    doc.geometry.design = ConversationDesign::Letter;
+    doc.geometry.message_style = MessageStyle::Bubbles;
     doc.components.surfaces.canvas_angle = 130;
     doc.components.surfaces.light = surfaces(["#fffbf8", "#fbe8eb", "#fff6f5", "#f9dfe6"]);
     doc.components.surfaces.dark = surfaces(["#3b2b36", "#30232d", "#49303d", "#342530"]);
@@ -140,6 +144,7 @@ fn terminal() -> Document {
         "#14120e", "#201b12", "#ffe2a1", "#c3a36a", "#514027", "#302516", "#4c391e", "#ffca73",
         "#f3b953", "#211609", "#9ac37b", "#ffd36f", "#ff927a", "#8e7951", "#14120e", "#ff927a",
     ], geometry(0, 0, 0, 0, false, false, false));
+    doc.geometry.design = ConversationDesign::Console;
     doc.geometry.font_size = 14;
     doc.components.controls.height = 28;
     doc.components.controls.row_height = 32;
@@ -160,6 +165,8 @@ fn crystal() -> Document {
         "#20243c", "#2d3451", "#f0f3ff", "#c9d2ec", "#526496", "#3c496e", "#536795", "#b4c9ff",
         "#a7bbff", "#202746", "#80d9bf", "#ffd08d", "#ff9bbd", "#8794b8", "#34304e", "#ff9bbd",
     ], geometry(18, 30, 20, 32, true, true, true));
+    doc.geometry.design = ConversationDesign::Prism;
+    doc.geometry.message_style = MessageStyle::Bubbles;
     doc.components.surfaces.canvas_angle = 140;
     doc.components.surfaces.light = surfaces(["#ffffff", "#d9e3ff", "#ffffff", "#bacafa"]);
     doc.components.surfaces.dark = surfaces(["#46557a", "#282e48", "#435377", "#2b324d"]);
@@ -188,6 +195,7 @@ fn graphite() -> Document {
         "#191a1c", "#222326", "#f1f1f2", "#aeafb5", "#414247", "#303136", "#4b4d55", "#e1e2e5",
         "#d5d6da", "#202126", "#79cd9e", "#f0c46d", "#ff8b93", "#82848b", "#191a1c", "#ff8b93",
     ], geometry(4, 8, 4, 4, false, false, false));
+    doc.geometry.design = ConversationDesign::Ledger;
     doc.geometry.font_size = 14;
     doc.components.controls.height = 30;
     doc.components.controls.row_height = 34;
@@ -209,6 +217,7 @@ fn copper() -> Document {
         "#211b19", "#302622", "#f9eadc", "#c6ac99", "#60483b", "#44332b", "#644634", "#ffc19a",
         "#e8aa7d", "#2b1d17", "#8fc7a0", "#f3c171", "#ff8d83", "#9b8173", "#35251f", "#ff8d83",
     ], geometry(8, 16, 10, 8, false, true, false));
+    doc.geometry.design = ConversationDesign::Atelier;
     doc.components.surfaces.canvas_angle = 155;
     doc.components.surfaces.light = surfaces(["#fcf6ef", "#f2e3d6", "#fff4e7", "#ecd7c6"]);
     doc.components.surfaces.dark = surfaces(["#3b2e27", "#2d231f", "#49362b", "#352823"]);

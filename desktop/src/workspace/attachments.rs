@@ -183,7 +183,7 @@ impl Workspace {
             || self.attachments.pending.get(channel).is_some_and(|pending| !pending.is_empty())
     }
 
-    fn attachment_count(&self, channel: &str) -> usize {
+    pub(super) fn attachment_count(&self, channel: &str) -> usize {
         self.drafts.get(channel).map_or(0, |draft| draft.media.len())
             + self.attachments.pending.get(channel).map_or(0, Vec::len)
     }
@@ -557,6 +557,7 @@ impl Workspace {
         let can_embed = self.can_create_embeds_on(surface);
         let embed_disabled = !self.chat_live(surface);
         let upload_channel = channel.clone();
+        let plugins = self.plugin_composer_item(surface, &channel, window, cx);
         let menu = Menu::build(window, cx, move |menu, _, _| {
             menu.item(
                 Item::new(tr("attachments.attach_file"))
@@ -579,6 +580,7 @@ impl Workspace {
                         });
                     }),
             )
+            .when_some(plugins, |menu, item| menu.separator().item(item))
             .when(can_embed, |menu| {
                 menu.separator().item(
                     Item::new(tr("messages.create_embed"))

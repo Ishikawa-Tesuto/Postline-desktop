@@ -8,6 +8,7 @@ mod channel_layout;
 mod channel_list;
 pub(crate) mod chat;
 mod chat_tools;
+mod chat_commands;
 mod chat_picker;
 mod direct_calls;
 mod controls;
@@ -37,6 +38,7 @@ mod notifications;
 mod obs_overlay;
 mod panels;
 mod people;
+mod plugins;
 mod profiles;
 mod read_state;
 mod reactions;
@@ -320,6 +322,7 @@ pub struct Workspace {
     pending_message_jump: Option<message_jump::PendingMessageJump>,
     chat_focus: gpui::FocusHandle,
     message_edits: HashMap<String, chat::EditingMessage>,
+    message_preview: Option<(media_player::Surface, String)>,
     context_menu: Option<menus::ContextMenu>,
     popup_outside_press: Option<menus::OutsidePress>,
     image_viewer: Option<image_viewer::Opened>,
@@ -406,6 +409,7 @@ pub struct Workspace {
     voice: voice::Voice,
     obs_overlay: obs_overlay::ObsOverlay,
     desktop_activity: desktop_activity::DesktopActivity,
+    plugins: plugins::Plugins,
     voice_chat: voice_chat::VoiceChat,
     history: history::ChatHistory,
     // The keystroke observer must follow the actual native window.
@@ -634,6 +638,7 @@ impl Workspace {
             pending_message_jump: None,
             chat_focus: cx.focus_handle(),
             message_edits: HashMap::new(),
+            message_preview: None,
             context_menu: None,
             popup_outside_press: None,
             image_viewer: None,
@@ -720,6 +725,7 @@ impl Workspace {
             voice: voice::Voice::new(),
             obs_overlay: Default::default(),
             desktop_activity: desktop_activity::DesktopActivity::new(window, cx),
+            plugins: plugins::Plugins::load(),
             hide_muted_channels: Default::default(),
             update_check: updates::UpdateCheck::default(),
             voice_chat: voice_chat::VoiceChat::new(window, cx),
@@ -2717,6 +2723,7 @@ impl Workspace {
             sending: true,
             error: None,
         };
+        self.clear_message_preview(surface, &channel);
         self.outbox.entry(channel.clone()).or_default().push(outgoing.clone());
         self.clear_attachment_preview(&channel);
         self.embed_drafts.remove(&channel);

@@ -204,7 +204,7 @@ impl Workspace {
     pub(in crate::workspace) fn role_picker_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let ModalContent::ServerSettings(settings) = &self.modal.as_ref()?.content else { return None; };
         let editor = settings.role_editor.as_ref().filter(|editor| editor.picker_open && editor.tab == Tab::Display)?;
-        if !settings.roles_tab || settings.pending || (settings.base_role(&editor.original) && !self.owns_selected_server()) { return None; }
+        if settings.page != super::SettingsPage::Roles || settings.pending || (settings.base_role(&editor.original) && !self.owns_selected_server()) { return None; }
         let body = self.role_spectrum(editor, cx);
         Some(self.floating_color_picker("role-floating-picker", editor.picker_position?, body, cx))
     }

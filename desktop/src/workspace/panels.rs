@@ -147,7 +147,7 @@ impl Workspace {
             .flex()
             .items_center()
             .justify_center()
-            .bg(colors.background)
+            .bg(crate::appearance::wallpaper::Region::Navigation.tint(colors.background, cx))
             .hover(|bar| bar.bg(colors.accent))
             .when(active, |bar| bar.bg(colors.accent))
             .child(

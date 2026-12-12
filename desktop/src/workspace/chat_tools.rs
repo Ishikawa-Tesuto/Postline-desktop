@@ -1,5 +1,5 @@
 use gpui::{div, prelude::*, px, Context, SharedString};
-use gpui_component::{button::ButtonVariants, Selectable, Theme};
+use gpui_component::{Selectable, Theme};
 use postline_core::Channel;
 
 use crate::{
@@ -201,7 +201,6 @@ impl Workspace {
         let current = self.current_chat_tab();
         use crate::ui::navigation::{tab, tab_label, tab_strip};
         let primary = Button::new("primary-chat-tab")
-            .ghost()
             .child(tab_label(
                 action_icon(MAIL).size(px(16.)),
                 tr("chat_tools.primary_tab"),
@@ -211,6 +210,7 @@ impl Workspace {
             }));
         Some(
             tab_strip("conversation-tabs", cx)
+                .bg(crate::appearance::wallpaper::Region::Toolbar.tint(Theme::global(cx).colors.sidebar, cx))
                 .child(tab(
                     ("chat-tab", 0usize),
                     self.active_chat_tab == 0,
@@ -232,7 +232,6 @@ impl Workspace {
                             let label = &shown.label;
                             let pinned = entry.pinned;
                             let open = Button::new(("switch-chat-tab", index))
-                                .ghost()
                                 .tooltip(label.clone())
                                 .child(tab_label(self.chat_tab_icon(shown, cx), label.clone()))
                                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -267,6 +266,7 @@ impl Workspace {
                                         tr("chat_tools.close_tab"),
                                         CLOSE,
                                     )
+                                    .grouped()
                                     .size(px(22.))
                                     .min_w(px(22.))
                                     .p_0()
@@ -483,6 +483,7 @@ impl Workspace {
                 let target = destination(tab);
                 let remove = tab.clone();
                 bookmark_row(
+                    ("saved-channel-row", index),
                     Button::new(("open-saved-channel", index))
                         .child({
                             let (title, source) = self.bookmark_source(tab);
@@ -643,6 +644,7 @@ impl Workspace {
                 let key =
                     SharedString::from(format!("{}-{}", saved.conversation.channel_id, saved.id));
                 bookmark_row(
+                    SharedString::from(format!("saved-message-row-{key}")),
                     Button::new(SharedString::from(format!("open-saved-message-{key}")))
                         .tooltip(tr("chat_tools.open_message"))
                         .child(
@@ -696,11 +698,14 @@ impl Workspace {
     }
 }
 
-fn bookmark_row(open: Button, remove: Button, cx: &gpui::App) -> gpui::Div {
+fn bookmark_row(
+    id: impl Into<gpui::ElementId>,
+    open: Button,
+    remove: Button,
+    cx: &gpui::App,
+) -> gpui::Stateful<gpui::Div> {
     let theme = Theme::global(cx);
-    div()
-        .flex()
-        .items_center()
+    crate::ui::navigation::action_group(id, cx)
         .flex_shrink_0()
         .gap_1()
         .pr_2()
@@ -709,7 +714,7 @@ fn bookmark_row(open: Button, remove: Button, cx: &gpui::App) -> gpui::Div {
         .border_color(theme.colors.border)
         .bg(theme.colors.background)
         .child(
-            open.ghost()
+            open.grouped()
                 .flex_1()
                 .min_w(px(0.))
                 .justify_start()
@@ -717,7 +722,7 @@ fn bookmark_row(open: Button, remove: Button, cx: &gpui::App) -> gpui::Div {
                 .min_h(px(48.))
                 .py_2(),
         )
-        .child(remove.size(px(28.)).min_w(px(28.)))
+        .child(remove.grouped().size(px(28.)).min_w(px(28.)))
 }
 
 fn same_chat(a: &ConversationTab, b: &ConversationTab) -> bool {

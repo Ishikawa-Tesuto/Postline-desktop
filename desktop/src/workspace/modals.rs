@@ -103,6 +103,7 @@ pub(super) enum SettingsTab {
     Chat,
     VoiceVideo,
     RichPresence,
+    Plugins,
     Network,
     Notifications,
     Account,
@@ -120,7 +121,7 @@ impl SettingsTab {
     ];
     const ACCOUNT: [Self; 2] = [Self::Account, Self::Security];
     const ACTIVITY: [Self; 1] = [Self::RichPresence];
-    const ADVANCED: [Self; 2] = [Self::Network, Self::About];
+    const ADVANCED: [Self; 3] = [Self::Network, Self::Plugins, Self::About];
 
     pub(super) fn id(self) -> &'static str {
         match self {
@@ -129,6 +130,7 @@ impl SettingsTab {
             Self::Chat => "settings-chat",
             Self::VoiceVideo => "settings-voice-video",
             Self::RichPresence => "settings-rich-presence",
+            Self::Plugins => "settings-plugins",
             Self::Network => "settings-network",
             Self::Notifications => "settings-notifications",
             Self::Account => "settings-account",
@@ -152,6 +154,7 @@ impl SettingsTab {
             Self::Chat => CHAT,
             Self::VoiceVideo => crate::server_icons::VOICE,
             Self::RichPresence => MONITOR,
+            Self::Plugins => crate::server_icons::EMBED,
             Self::Network => crate::server_icons::SHIELD,
             Self::Notifications => BELL,
             Self::Account => PEOPLE,
@@ -167,6 +170,7 @@ impl SettingsTab {
             Self::Chat => tr("settings.chat"),
             Self::VoiceVideo => tr("voice.settings_title"),
             Self::RichPresence => tr("activity.title"),
+            Self::Plugins => tr("plugins.title"),
             Self::Network => tr("proxy.network"),
             Self::Notifications => tr("common.notifications"),
             Self::Account => tr("settings.account"),
@@ -885,7 +889,7 @@ impl Workspace {
             .relative()
             .occlude()
             .overflow_hidden()
-            .bg(colors.background)
+            .bg(crate::appearance::wallpaper::Region::Dialog.tint(colors.background, cx))
             .map(|mut frame| {
                 let stroke = Some(rems(1.0 / 16.0).into());
                 let edges = &mut frame.style().border_widths;
@@ -1228,6 +1232,7 @@ impl Workspace {
                         ))
                         .child(controls_workshop_entry(cx)),
                 )
+                .child(self.wallpaper_card(cx))
                 .child(
                     settings_card(
                         tr("settings.interface_section"),
@@ -1282,6 +1287,7 @@ impl Workspace {
             SettingsTab::Notifications => content.child(self.notifications_body(cx)),
             SettingsTab::VoiceVideo => content.child(self.voice_video_body(cx)),
             SettingsTab::RichPresence => content.child(self.desktop_activity_body(cx)),
+            SettingsTab::Plugins => content.child(self.plugins_body(cx)),
             SettingsTab::Network => content.child(self.proxy_body(cx)),
             SettingsTab::Security => content.child(self.security_body(cx)),
             SettingsTab::Account => content.child(self.account_settings_body(cx)),

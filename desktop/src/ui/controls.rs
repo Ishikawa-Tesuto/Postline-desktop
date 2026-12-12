@@ -100,6 +100,11 @@ impl Button {
         self.icon_only = true;
         self
     }
+    /// The enclosing row paints hover and press across all of its hit targets.
+    pub fn grouped(self) -> Self {
+        self.text()
+    }
+
     pub fn focus_ring(mut self, enabled: bool) -> Self {
         self.focus_ring = enabled;
         self
@@ -203,7 +208,13 @@ impl RenderOnce for Button {
                 gpui::transparent_black(),
                 gpui::transparent_black(),
             ),
-            ButtonVariant::Ghost | ButtonVariant::Text => (
+            ButtonVariant::Text => (
+                gpui::transparent_black(),
+                color(&palette.text, base("text", colors.foreground)),
+                gpui::transparent_black(),
+                gpui::transparent_black(),
+            ),
+            ButtonVariant::Ghost => (
                 gpui::transparent_black(),
                 color(&palette.text, base("text", colors.foreground)),
                 color(&palette.highlight, base("highlight", colors.list_hover)),
@@ -237,6 +248,7 @@ impl RenderOnce for Button {
             }
         };
         let border = match self.state {
+            _ if matches!(self.variant, ButtonVariant::Text) => gpui::transparent_black(),
             State::Focus => base("accent", colors.ring),
             State::Error => base("danger", colors.danger),
             _ => color(
@@ -272,12 +284,18 @@ impl RenderOnce for Button {
                 p.duration(MotionKind::Controls, 90) as u16
             } else { 0 }
         });
+        use crate::appearance::themes::ConversationDesign;
+        let glass = document.geometry.design == ConversationDesign::Glass && !disabled
+            && matches!(self.variant, ButtonVariant::Primary | ButtonVariant::Danger)
+            && !self.row;
         let caller_style = self.inner.style().clone();
         self.inner = self
             .inner
             .h(geometry.height)
             .px(geometry.padding)
             .rounded(geometry.radius)
+            .when(glass, |button| button.rounded_full().shadow_sm()
+                .bg(document.geometry.design.glossy_fill(bg, 0.38)))
             .when_some(preview_font, |button, font| button.text_size(font))
             .when(self.row, |button| {
                 button

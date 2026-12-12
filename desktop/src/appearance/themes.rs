@@ -15,6 +15,9 @@ use std::{
 };
 
 mod presets;
+pub(crate) mod aero;
+mod conversation;
+pub(crate) use conversation::ConversationDesign;
 
 pub(crate) const FORMAT_VERSION: u32 = 1;
 pub(crate) const MAX_BYTES: u64 = 4 * 1024 * 1024;
@@ -105,6 +108,8 @@ impl MessageStyle {
 pub(crate) struct Geometry {
     #[serde(default, skip_serializing_if = "MessageStyle::is_inline")]
     pub message_style: MessageStyle,
+    #[serde(default)]
+    pub design: ConversationDesign,
     pub radius: u8,
     pub large_radius: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -131,6 +136,7 @@ pub(crate) fn media_radius(cx: &App) -> gpui::Pixels {
 impl Default for Geometry {
     fn default() -> Self {
         Self {
+            design: ConversationDesign::Classic,
             message_style: MessageStyle::Inline,
             radius: 0,
             large_radius: 0,
@@ -694,7 +700,7 @@ pub(crate) fn paper() -> Document {
             "#1b181f", "#24202a", "#f2e8dd", "#baaab2", "#544a54", "#36282e", "#78586d", "#daccd2",
             "#f2e8dd", "#1b181f", "#17b26a", "#f0b232", "#ed4245", "#baaab2", "#1b181f", "#e5484d",
         ]),
-        geometry: Geometry::default(),
+        geometry: Geometry { design: ConversationDesign::Notebook, ..Default::default() },
         layout: Layout::default(),
         components: Components::default(),
     }
@@ -715,7 +721,8 @@ pub(crate) fn aero() -> Document {
             "#7bdfff", "#092c40", "#57d795", "#ffc861", "#ff7f97", "#8babb9", "#164c49", "#ff7f97",
         ]),
         geometry: Geometry {
-            message_style: MessageStyle::Inline,
+            design: ConversationDesign::Glass,
+            message_style: MessageStyle::Bubbles,
             radius: 10,
             large_radius: 18,
             media_radius: None,
@@ -913,6 +920,7 @@ impl ThemeLibrary {
     }
     /// Called only after committing a saved theme to the catalog.
     pub fn apply_active(window: &mut Window, cx: &mut App) {
+        super::wallpaper::activate(cx);
         Self::apply(Some(window), cx);
     }
 }
@@ -1219,6 +1227,25 @@ mod tests {
         assert!(paper().paper_style());
         assert!(!aero().paper_style());
     }
+    #[test]
+    fn each_design_has_one_builtin_with_its_recommended_style() {
+        for design in ConversationDesign::ALL {
+            let mut matching = builtins().iter().filter(|doc| doc.geometry.design == design);
+            let doc = matching.next().expect("missing built-in design");
+            assert!(matching.next().is_none());
+            assert_eq!(doc.geometry.message_style, design.default_message_style());
+        }
+    }
+
+    #[test]
+    fn older_themes_keep_their_message_style_without_a_design_field() {
+        let mut data = serde_json::to_value(aero()).unwrap();
+        data["geometry"].as_object_mut().unwrap().remove("design").unwrap();
+        let restored: Document = serde_json::from_value(data).unwrap();
+        assert_eq!(restored.geometry.design, ConversationDesign::Classic);
+        assert_eq!(restored.geometry.message_style, MessageStyle::Bubbles);
+    }
+
     #[test]
     fn all_builtin_ids_are_unique_and_immutable_and_can_be_reactivated() {
         let mut ids = std::collections::HashSet::new();

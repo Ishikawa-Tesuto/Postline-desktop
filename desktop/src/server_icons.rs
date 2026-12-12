@@ -33,6 +33,15 @@ pub(crate) fn decode_banner(bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
     decode_image(&bytes, 768, 320, false, ARTWORK_MAX_SIDE)
 }
 
+pub(crate) fn decode_wallpaper(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    match image::guess_format(bytes).ok()? {
+        ImageFormat::Gif => decode_gif(bytes, 768, 768, false),
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP =>
+            decode_image(bytes, 2560, 2560, false, ATTACHMENT_MAX_SIDE),
+        _ => None,
+    }
+}
+
 pub(crate) fn decode_attachment(bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
     decode_attachment_ref(&bytes)
 }
@@ -94,9 +103,11 @@ fn decode_gif(bytes: &[u8], width: u32, height: u32, blurred: bool) -> Option<Ar
     for frame in decoder.into_frames() {
         let frame = frame.ok()?;
         let delay = frame.delay();
-        let mut pixels = image::DynamicImage::ImageRgba8(frame.into_buffer())
-            .thumbnail(width, height)
-            .into_rgba8();
+        let mut pixels = if source_w <= width && source_h <= height {
+            frame.into_buffer()
+        } else {
+            image::DynamicImage::ImageRgba8(frame.into_buffer()).thumbnail(width, height).into_rgba8()
+        };
         pixels_total += u64::from(pixels.width()) * u64::from(pixels.height());
         if frames.len() >= 120 || pixels_total > 40_000_000 {
             return None;

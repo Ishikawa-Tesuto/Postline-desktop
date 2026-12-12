@@ -166,10 +166,7 @@ impl Workspace {
             .min_h(px(0.0))
             .rounded(crate::appearance::themes::FrameTarget::Members.current(cx))
             .overflow_hidden()
-            .bg(crate::appearance::themes::surface(
-                crate::appearance::themes::Surface::Panel,
-                cx,
-            ))
+            .bg(crate::appearance::wallpaper::Region::Members.surface(cx))
             .p_2()
             .gap_1()
             .child(

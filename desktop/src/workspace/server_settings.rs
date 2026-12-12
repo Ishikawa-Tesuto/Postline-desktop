@@ -3,6 +3,7 @@ use crate::ui::controls::Button;
 use crate::ui::menu::{Item as PopupMenuItem, Menu as PopupMenu};
 mod onboarding;
 mod official_invite;
+mod invitations;
 mod role_editor;
 mod rules;
 mod lifecycle;
@@ -44,6 +45,27 @@ fn loading_cards(cx: &gpui::App) -> impl IntoElement {
         }))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsPage {
+    Overview,
+    Roles,
+    Onboarding,
+    Rules,
+    Invitations,
+}
+
+impl SettingsPage {
+    fn label(self) -> &'static str {
+        tr(match self {
+            Self::Overview => "servers.server_profile",
+            Self::Roles => "common.roles",
+            Self::Onboarding => "onboarding.title",
+            Self::Rules => "rules.title",
+            Self::Invitations => "servers.invitations",
+        })
+    }
+}
+
 pub(super) struct ServerSettings {
     original: Server,
     name: Entity<InputState>,
@@ -52,9 +74,8 @@ pub(super) struct ServerSettings {
     pending: bool,
     error: Option<String>,
     unsaved_prompt: bool,
-    roles_tab: bool,
-    onboarding_tab: bool,
-    rules_tab: bool,
+    page: SettingsPage,
+    invitation: invitations::InvitationForm,
     rules_editor: RulesEditor,
     onboarding_loading: bool,
     onboarding_error: Option<String>,
@@ -418,7 +439,7 @@ impl Workspace {
         // Only use delegated permissions for the active, authoritative projection.
         let can_invite = own || (selected && self.can_invite());
         let can_manage = own || (selected && (self.can_manage_server() || self.server_access.manage_roles
-            || self.can_manage_onboarding() || self.can_manage_rules()));
+            || self.can_manage_onboarding() || self.can_manage_rules() || self.can_invite()));
         let can_channels = own || (selected && self.can_manage_channels());
         let visibility = (session.user.id.clone(), id.clone());
         let muted = self.notifications.preferences.servers.get(&id)
@@ -519,18 +540,18 @@ impl Workspace {
         let Some(original) = self
             .server
             .clone()
-            .filter(|_| self.can_manage_server() || self.server_access.manage_roles || self.can_manage_onboarding() || self.can_manage_rules())
+            .filter(|_| self.can_manage_server() || self.server_access.manage_roles || self.can_manage_onboarding() || self.can_manage_rules() || self.can_invite())
         else {
             return;
         };
         let name = cx.new(|cx| InputState::new(window, cx).default_value(original.name.clone()));
         let icon = original.icon.clone();
         let banner = original.banner_url.clone();
-        let roles_tab = !self.can_manage_server() && self.server_access.manage_roles;
-        let onboarding_tab = !self.can_manage_server() && !self.server_access.manage_roles
-            && self.can_manage_onboarding();
-        let rules_tab = !self.can_manage_server() && !self.server_access.manage_roles
-            && !self.can_manage_onboarding() && self.can_manage_rules();
+        let page = if self.can_manage_server() { SettingsPage::Overview }
+            else if self.server_access.manage_roles { SettingsPage::Roles }
+            else if self.can_manage_onboarding() { SettingsPage::Onboarding }
+            else if self.can_manage_rules() { SettingsPage::Rules }
+            else { SettingsPage::Invitations };
         cx.subscribe(&name, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -562,9 +583,8 @@ impl Workspace {
                 pending: false,
                 error: None,
                 unsaved_prompt: false,
-                roles_tab,
-                onboarding_tab,
-                rules_tab,
+                page,
+                invitation: Default::default(),
                 rules_editor: RulesEditor::default(),
                 onboarding_loading: false,
                 onboarding_error: None,
@@ -604,13 +624,35 @@ impl Workspace {
                 if !view.modal.as_ref().is_some_and(|modal| {
                     modal.sequence == sequence && matches!(modal.content, ModalContent::ServerSettings(_))
                 }) { return; }
-                view.load_settings_roles(false, window, cx);
-                view.load_settings_role_members(window, cx);
-                view.load_onboarding_settings(window, cx);
-                view.load_official_invite(window, cx);
-                view.load_rules_editor(window, cx);
+                view.load_server_settings_page(page, window, cx);
             });
         });
+    }
+
+    fn load_server_settings_page(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
+        match page {
+            SettingsPage::Roles => {
+                if matches!(self.modal.as_ref().map(|m| &m.content), Some(ModalContent::ServerSettings(s)) if !s.roles_loaded) {
+                    self.load_settings_roles(false, window, cx);
+                }
+                self.load_settings_role_members(window, cx);
+            }
+            SettingsPage::Invitations => {
+                self.load_official_invite(window, cx);
+                self.refresh_invites(window, cx);
+            }
+            SettingsPage::Onboarding => {
+                if matches!(self.modal.as_ref().map(|m| &m.content), Some(ModalContent::ServerSettings(s)) if s.onboarding_original.is_none()) {
+                    self.load_onboarding_settings(window, cx);
+                }
+            }
+            SettingsPage::Rules => {
+                if matches!(self.modal.as_ref().map(|m| &m.content), Some(ModalContent::ServerSettings(s)) if !s.rules_editor.loaded) {
+                    self.load_rules_editor(window, cx);
+                }
+            }
+            SettingsPage::Overview => {}
+        }
     }
 
     pub(super) fn load_settings_roles(&mut self, create: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -727,24 +769,28 @@ impl Workspace {
 
     pub(super) fn server_settings_pending(&self) -> bool {
         matches!(self.modal.as_ref().map(|modal| &modal.content),
-            Some(ModalContent::ServerSettings(settings)) if settings.pending || settings.official_busy || settings.rules_editor.busy)
+            Some(ModalContent::ServerSettings(settings)) if settings.pending || settings.invitation.mutating() || settings.official_busy || settings.rules_editor.busy)
     }
 
     pub(super) fn submit_server_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.modal.as_ref().map(|m| &m.content), Some(ModalContent::ServerSettings(s)) if s.page == SettingsPage::Invitations) {
+            self.save_official_invite(window, cx);
+            return;
+        }
         if matches!(self.modal.as_ref().map(|modal| &modal.content),
-            Some(ModalContent::ServerSettings(settings)) if settings.rules_tab)
+            Some(ModalContent::ServerSettings(settings)) if settings.page == SettingsPage::Rules)
         {
             self.save_rules_editor(window, cx);
             return;
         }
         if matches!(self.modal.as_ref().map(|modal| &modal.content),
-            Some(ModalContent::ServerSettings(settings)) if settings.onboarding_tab)
+            Some(ModalContent::ServerSettings(settings)) if settings.page == SettingsPage::Onboarding)
         {
             self.save_onboarding_settings(window, cx);
             return;
         }
         if matches!(self.modal.as_ref().map(|modal| &modal.content),
-            Some(ModalContent::ServerSettings(settings)) if settings.roles_tab)
+            Some(ModalContent::ServerSettings(settings)) if settings.page == SettingsPage::Roles)
         {
             if matches!(self.modal.as_ref().map(|modal| &modal.content),
                 Some(ModalContent::ServerSettings(settings)) if settings.role_editor.is_some())
@@ -918,8 +964,18 @@ impl Workspace {
                                     .disabled(pending || self.artwork_loading)
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.choose_artwork(ArtworkTarget::ServerIcon, window, cx)
-                                    })),
-                                ),
+                                    })))
+                                .when(settings.icon.is_some(), |column| column.child(
+                                    Button::new("remove-server-icon").ghost().label(tr("servers.remove_icon"))
+                                        .disabled(pending || self.artwork_loading)
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            if let Some(ModalContent::ServerSettings(s)) = view.modal.as_mut().map(|m| &mut m.content) {
+                                                s.icon = None;
+                                                s.preview_icon = None;
+                                                cx.notify();
+                                            }
+                                        })),
+                                )),
                         )
                         .child(
                             div()
@@ -937,8 +993,18 @@ impl Workspace {
                                     .disabled(pending || self.artwork_loading)
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.choose_artwork(ArtworkTarget::ServerBanner, window, cx)
-                                    })),
-                                ),
+                                    })))
+                                .when(settings.banner.is_some(), |column| column.child(
+                                    Button::new("remove-server-banner").ghost().label(tr("servers.remove_banner"))
+                                        .disabled(pending || self.artwork_loading)
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            if let Some(ModalContent::ServerSettings(s)) = view.modal.as_mut().map(|m| &mut m.content) {
+                                                s.banner = None;
+                                                s.preview_banner = None;
+                                                cx.notify();
+                                            }
+                                        })),
+                                )),
                         ),
                 )
                 .when(self.artwork_loading, |card| {
@@ -960,43 +1026,22 @@ impl Workspace {
             )
             .children(
                 [
-                    (0_usize, tr("servers.server_profile"), self.can_manage_server()),
-                    (
-                        1,
-                        tr("common.roles"),
-                        self.can_manage_server() || self.server_access.manage_roles,
-                    ),
-                    (2, tr("onboarding.title"), self.can_manage_onboarding()),
-                    (3, tr("rules.title"), self.can_manage_rules()),
+                    (SettingsPage::Overview, crate::server_icons::IMAGE, self.can_manage_server()),
+                    (SettingsPage::Roles, crate::server_icons::PEOPLE, self.can_manage_server() || self.server_access.manage_roles),
+                    (SettingsPage::Onboarding, crate::server_icons::JOIN, self.can_manage_onboarding()),
+                    (SettingsPage::Rules, crate::server_icons::SHIELD, self.can_manage_rules()),
+                    (SettingsPage::Invitations, COPY, self.can_invite()),
                 ]
                 .into_iter()
                 .filter(|(_, _, visible)| *visible)
-                .map(|(tab, label, _)| {
-                    super::modals::settings_icon_nav_button(
-                        label,
-                        match tab {
-                            1 => crate::server_icons::PEOPLE,
-                            2 => crate::server_icons::JOIN,
-                            3 => crate::server_icons::SHIELD,
-                            _ => crate::server_icons::IMAGE,
-                        },
-                    )
-                    .selected(match tab {
-                        1 => settings.roles_tab,
-                        2 => settings.onboarding_tab,
-                        3 => settings.rules_tab,
-                        _ => !settings.roles_tab && !settings.onboarding_tab && !settings.rules_tab,
-                    })
-                    .disabled(pending)
+                .map(|(page, icon, _)| {
+                    super::modals::settings_icon_nav_button(page.label(), icon)
+                    .selected(settings.page == page)
+                    .disabled(self.server_settings_pending() || self.artwork_loading)
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        let mut load_roles = false;
-                        let mut load_onboarding = false;
-                        let mut load_rules = false;
                         if let Some(modal) = &mut view.modal {
                             let ModalContent::ServerSettings(settings) = &mut modal.content else { return; };
-                            let old_tab = if settings.roles_tab { 1 } else if settings.onboarding_tab { 2 }
-                                else if settings.rules_tab { 3 } else { 0 };
-                            if old_tab == tab {
+                            if settings.page == page {
                                 modal.settings_nav_open = false;
                                 cx.notify();
                                 return;
@@ -1008,39 +1053,20 @@ impl Workspace {
                             }
                             modal.settings_nav_open = false;
                             settings.unsaved_prompt = false;
-                            settings.roles_tab = tab == 1;
-                            settings.onboarding_tab = tab == 2;
-                            settings.rules_tab = tab == 3;
+                            settings.page = page;
                             settings.onboarding_channel_picker = false;
+                            settings.official_channel_picker = false;
+                            settings.invitation.confirm = None;
+                            settings.official_confirm_delete = false;
                             settings.error = None;
-                            load_roles = tab == 1 && !settings.roles_loaded;
-                            load_onboarding = tab == 2 && settings.onboarding_original.is_none();
-                            load_rules = tab == 3 && !settings.rules_editor.loaded;
                         }
-                        if load_roles {
-                            view.load_settings_roles(false, window, cx);
-                        }
-                        if tab == 1 {
-                            view.load_settings_role_members(window, cx);
-                        }
-                        if load_onboarding {
-                            view.load_onboarding_settings(window, cx);
-                        }
-                        if tab == 2 {
-                            view.load_official_invite(window, cx);
-                        }
-                        if load_rules {
-                            view.load_rules_editor(window, cx);
-                        }
+                        view.load_server_settings_page(page, window, cx);
                         cx.notify();
                     }))
                 }),
             );
         let width = super::modals::modal_inner_width(window, SERVER_SETTINGS_WIDTH);
-        let current_label = if settings.roles_tab { tr("common.roles") }
-            else if settings.onboarding_tab { tr("onboarding.title") }
-            else if settings.rules_tab { tr("rules.title") }
-            else { tr("servers.server_profile") };
+        let current_label = settings.page.label();
         let (tabs, picker) = self.settings_navigation(tabs.into_any_element(), current_label, width, window, cx);
         if let Some(picker) = picker {
             return super::modals::entity_settings_with_footer(Some(tabs), picker, None, width, window, cx).into_any_element();
@@ -1054,14 +1080,16 @@ impl Workspace {
             .children(settings.error.as_ref().map(|error| {
                 div().text_sm().text_color(colors.danger).child(error.clone())
             }))
-            .child(if settings.roles_tab {
+            .child(if settings.page == SettingsPage::Roles {
                 self.role_settings_body(settings, super::modals::settings_content_width(
                     width, f32::from(window.rem_size())),
                     f32::from(window.rem_size()), cx)
-            } else if settings.onboarding_tab {
+            } else if settings.page == SettingsPage::Onboarding {
                 self.onboarding_settings_body(settings, cx)
-            } else if settings.rules_tab {
+            } else if settings.page == SettingsPage::Rules {
                 self.rules_editor_body(settings, cx)
+            } else if settings.page == SettingsPage::Invitations {
+                self.invitations_page(settings, cx)
             } else {
                 overview().into_any_element()
             });
@@ -1073,10 +1101,11 @@ impl Workspace {
         let Some(ModalContent::ServerSettings(settings)) = self.modal.as_mut().map(|m| &mut m.content) else { return; };
         if settings.pending || settings.official_busy || settings.rules_editor.busy { return; }
         settings.unsaved_prompt = false;
-        if settings.roles_tab { self.reset_role(window, cx); return; }
-        if settings.rules_tab { self.discard_rules_changes(window, cx); return; }
-        if settings.onboarding_tab {
+        if settings.page == SettingsPage::Roles { self.reset_role(window, cx); return; }
+        if settings.page == SettingsPage::Rules { self.discard_rules_changes(window, cx); return; }
+        if settings.page == SettingsPage::Onboarding {
             settings.onboarding_edit = settings.onboarding_original.clone();
+        } else if settings.page == SettingsPage::Invitations {
             let slug = settings.official_invite.as_ref().map(|i| i.slug.clone()).unwrap_or_default();
             settings.official_channel_id = settings.official_invite.as_ref().and_then(|i| i.channel_id.clone());
             settings.official_slug.update(cx, |input, cx| input.set_value(slug, window, cx));
@@ -1094,11 +1123,11 @@ impl Workspace {
     }
 
     fn server_settings_actions(&self, settings: &ServerSettings, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let invite_dirty = settings.onboarding_tab && settings.has_unsaved_official_invite(cx);
-        let dirty = if settings.roles_tab { settings.has_unsaved_role(cx) }
-            else if settings.rules_tab { settings.has_unsaved_rules(cx) }
-            else if settings.onboarding_tab { settings.has_unsaved_onboarding() }
-            else { settings.has_unsaved_overview(cx) };
+        let invite_dirty = settings.page == SettingsPage::Invitations && settings.has_unsaved_official_invite(cx);
+        let dirty = if settings.page == SettingsPage::Roles { settings.has_unsaved_role(cx) }
+            else if settings.page == SettingsPage::Rules { settings.has_unsaved_rules(cx) }
+            else if settings.page == SettingsPage::Onboarding { settings.has_unsaved_onboarding() }
+            else { settings.page == SettingsPage::Overview && settings.has_unsaved_overview(cx) };
         let busy = settings.pending || settings.official_busy || settings.rules_editor.busy;
         if !dirty && !invite_dirty && !busy { return None; }
         Some(super::modals::settings_action_dock(cx)
@@ -1116,7 +1145,7 @@ impl Workspace {
             .child(Button::new("settings-reset").ghost().label(tr("common.reset")).disabled(busy)
                 .on_click(cx.listener(|view, _, window, cx| view.reset_server_settings_page(window, cx))))
             .when(dirty || (busy && !invite_dirty), |dock| dock.child(
-                Button::new("settings-save").primary().label(if settings.rules_tab { tr("rules.save_draft") } else { tr("common.save") })
+                Button::new("settings-save").primary().label(if settings.page == SettingsPage::Rules { tr("rules.save_draft") } else { tr("common.save") })
                     .disabled(busy).on_click(cx.listener(|view, _, window, cx| view.submit_server_settings(window, cx)))))
             .when(invite_dirty, |dock| dock.child(Button::new("settings-save-invite").primary().label(tr("settings.save_invitation"))
                 .disabled(busy || settings.official_slug.read(cx).value().trim().is_empty())

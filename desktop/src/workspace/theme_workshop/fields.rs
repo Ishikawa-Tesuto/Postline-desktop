@@ -7,6 +7,7 @@ impl Editor {
         let extra = match section {
             Section::Identity => document.name != original.name || document.author != original.author || document.description != original.description,
             Section::Geometry => document.geometry.round_avatars != original.geometry.round_avatars
+                || document.geometry.design != original.geometry.design
                 || document.geometry.message_style != original.geometry.message_style,
             Section::Surfaces => document.geometry.gloss != original.geometry.gloss || document.geometry.shadows != original.geometry.shadows,
             Section::Layout => document.layout != original.layout,
@@ -53,6 +54,7 @@ impl Workspace {
             Section::Geometry => {
                 editor.draft.geometry.round_avatars = editor.original.geometry.round_avatars;
                 editor.draft.geometry.message_style = editor.original.geometry.message_style;
+                editor.draft.geometry.design = editor.original.geometry.design;
             }
             Section::Surfaces => {
                 editor.draft.geometry.gloss = editor.original.geometry.gloss;
@@ -98,10 +100,26 @@ impl Workspace {
     ) -> Div {
         use themes::MessageStyle;
         div().flex().flex_col().gap_1()
-            .child(div().text_sm().child(tr("themes.message_style")))
+            .child(div().text_sm().child(tr("themes.design.title")))
+            .child(div().flex().flex_wrap().gap_1().children(themes::ConversationDesign::ALL.into_iter().enumerate().map(|(index, design)| {
+                Button::new(("design", index)).ghost().label(design.label())
+                    .selected(document.geometry.design == design).disabled(busy)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if view.workshop_busy(cx) { return; }
+                        if let Some(editor) = view.theme_workshop.editors.get_mut(&view.theme_workshop.selected) {
+                            if editor.draft.geometry.design == design { return; }
+                            editor.draft.geometry.design = design;
+                            editor.draft.geometry.message_style = design.default_message_style();
+                            view.queue_theme_preview(cx);
+                            cx.notify();
+                        }
+                    }))
+            })))
+            .child(div().text_xs().text_color(Theme::global(cx).colors.muted_foreground).child(tr("themes.design.hint")))
+            .child(div().text_sm().mt_2().child(tr("themes.message_style")))
             .child(div().flex().gap_2().children([
-                (MessageStyle::Inline, "Inline"),
-                (MessageStyle::Bubbles, "Bubbles"),
+                (MessageStyle::Inline, tr("themes.design.inline")),
+                (MessageStyle::Bubbles, tr("themes.design.bubbles")),
             ].map(|(style, label)| {
                 Button::new(label)
                     .ghost().label(label)

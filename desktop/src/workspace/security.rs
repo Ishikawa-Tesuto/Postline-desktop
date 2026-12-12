@@ -1032,6 +1032,7 @@ impl Workspace {
         self.saved_channels.clear();
         self.saved_messages.clear();
         self.message_edits.clear();
+        self.message_preview = None;
         self.read_state = Default::default();
         self.account_remove_confirm = None;
         self.account_remove_pending = None;

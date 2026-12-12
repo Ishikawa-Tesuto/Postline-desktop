@@ -4985,6 +4985,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "image",
+ "image-webp",
  "libloading",
  "livekit",
  "markdown",

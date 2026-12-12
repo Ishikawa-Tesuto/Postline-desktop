@@ -57,6 +57,8 @@ impl ThemeChoice {
     }
 }
 
+pub(crate) mod wallpaper;
+
 pub(crate) struct AppearancePreferences {
     pub(crate) choice: ThemeChoice,
     pub(crate) options: ClientOptions,
@@ -70,6 +72,9 @@ pub(crate) struct ClientOptions {
     pub(crate) animate_modals: bool,
     pub(crate) enter_sends: bool,
     pub(crate) chat_tabs: bool,
+    pub(crate) wallpaper_strength: u8,
+    pub(crate) wallpaper_fit: bool,
+    pub(crate) transparency: [u8; 8],
     pub(crate) panels: PanelWidths,
     pub(crate) positions: themes::PanelPositions,
 }
@@ -147,6 +152,9 @@ impl Default for ClientOptions {
             animate_modals: true,
             enter_sends: true,
             chat_tabs: false,
+            wallpaper_strength: 25,
+            wallpaper_fit: false,
+            transparency: wallpaper::DEFAULT_TRANSPARENCY,
             panels: PanelWidths::default(),
             positions: themes::PanelPositions::default(),
         }
@@ -169,7 +177,23 @@ impl ClientOptions {
                         options.language = Language::from_tag(value).unwrap_or_default();
                         continue;
                     }
+                    if let Some(region) = wallpaper::Region::ALL.into_iter().find(|region| region.key() == key) {
+                        if let Ok(percent @ (0 | 25 | 50 | 75 | 100)) = value.parse::<u8>() {
+                            options.transparency[region as usize] = percent;
+                        }
+                        continue;
+                    }
                     match (key, value) {
+                        ("wallpaper_strength", value) => {
+                            if let Ok(strength @ (10 | 25 | 40 | 55 | 75 | 100)) = value.parse::<u8>() {
+                                options.wallpaper_strength = strength;
+                            }
+                            continue;
+                        }
+                        ("wallpaper_fit", "true") => {
+                            options.wallpaper_fit = true;
+                            continue;
+                        }
                         ("navigation_side", "right") => {
                             options.positions.navigation = themes::Side::Right;
                             continue;
@@ -241,6 +265,11 @@ fn save_preferences(path: &Path, choice: ThemeChoice, options: ClientOptions) ->
     writeln!(pending, "animate_modals={}", options.animate_modals)?;
     writeln!(pending, "enter_sends={}", options.enter_sends)?;
     writeln!(pending, "chat_tabs={}", options.chat_tabs)?;
+    writeln!(pending, "wallpaper_strength={}", options.wallpaper_strength)?;
+    writeln!(pending, "wallpaper_fit={}", options.wallpaper_fit)?;
+    for region in wallpaper::Region::ALL {
+        writeln!(pending, "{}={}", region.key(), options.transparency[region as usize])?;
+    }
     for panel in Panel::ALL {
         writeln!(pending, "{}={}", panel.key(), options.panels.get(panel))?;
     }
@@ -368,6 +397,7 @@ pub fn install_paper_a3(cx: &mut App) {
         save_error: false,
     });
     themes::ThemeLibrary::install(cx);
+    wallpaper::install(cx);
 }
 
 fn paper_variant(base: &ThemeConfig, palette: PaperPalette) -> ThemeConfig {
@@ -427,9 +457,12 @@ mod tests {
         let mut options = ClientOptions {
             enter_sends: false,
             chat_tabs: true,
+            wallpaper_strength: 40,
+            wallpaper_fit: true,
             animate_modals: false,
             ..Default::default()
         };
+        options.transparency[super::wallpaper::Region::Members as usize] = 0;
         options.panels.set(Panel::Friends, 750.0);
         options.positions.navigation = super::themes::Side::Right;
         options.positions.members = super::themes::Side::Left;

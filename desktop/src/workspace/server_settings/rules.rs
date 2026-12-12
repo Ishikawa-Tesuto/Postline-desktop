@@ -165,7 +165,7 @@ impl Workspace {
                 let ModalContent::ServerSettings(settings) = &mut modal.content else { return; };
                 settings.rules_editor.loading = false;
                 match result {
-                    Ok(Ok(data)) if settings.rules_tab || settings.rules_editor.loaded => {
+                    Ok(Ok(data)) if settings.page == super::SettingsPage::Rules || settings.rules_editor.loaded => {
                         settings.rules_editor.install(data, window, cx);
                     }
                     Ok(Ok(data)) => settings.rules_editor.prefetched = Some(data),
@@ -183,7 +183,7 @@ impl Workspace {
         if !self.can_manage_rules() { return; }
         let (Some(session), Some(modal)) = (self.session.clone(), self.modal.as_mut()) else { return; };
         let ModalContent::ServerSettings(settings) = &mut modal.content else { return; };
-        if !settings.rules_tab || settings.rules_editor.loading || settings.rules_editor.busy || !settings.rules_editor.loaded { return; }
+        if settings.page != super::SettingsPage::Rules || settings.rules_editor.loading || settings.rules_editor.busy || !settings.rules_editor.loaded { return; }
         let doc = match settings.rules_editor.validate(cx) {
             Ok(doc) => doc,
             Err(error) => { settings.rules_editor.error = Some(error.to_owned()); cx.notify(); return; },
@@ -233,7 +233,7 @@ impl Workspace {
         if !self.can_manage_rules() { return; }
         let (Some(session), Some(modal)) = (self.session.clone(), self.modal.as_mut()) else { return; };
         let ModalContent::ServerSettings(settings) = &mut modal.content else { return; };
-        if !settings.rules_tab || settings.rules_editor.loading || settings.rules_editor.busy || settings.has_unsaved_rules(cx) { return; }
+        if settings.page != super::SettingsPage::Rules || settings.rules_editor.loading || settings.rules_editor.busy || settings.has_unsaved_rules(cx) { return; }
         let Some(snapshot) = &settings.rules_editor.snapshot else { return; };
         let Some(draft) = &snapshot.draft else { return; };
         let expected_draft = draft.revision;
@@ -320,7 +320,7 @@ impl Workspace {
         if !self.can_manage_rules() { return; }
         let (Some(session), Some(modal)) = (self.session.clone(), self.modal.as_mut()) else { return; };
         let ModalContent::ServerSettings(settings) = &mut modal.content else { return; };
-        if !settings.rules_tab || settings.rules_editor.loading || settings.rules_editor.busy { return; }
+        if settings.page != super::SettingsPage::Rules || settings.rules_editor.loading || settings.rules_editor.busy { return; }
         settings.rules_editor.busy = true;
         let id = settings.original.id.clone();
         let revision = self.server_revision;
@@ -349,7 +349,7 @@ impl Workspace {
         if !self.can_manage_rules() { return; }
         let (Some(session), Some(modal)) = (self.session.clone(), self.modal.as_mut()) else { return; };
         let ModalContent::ServerSettings(settings) = &mut modal.content else { return; };
-        if !settings.rules_tab || settings.rules_editor.loading || settings.rules_editor.busy || settings.rules_editor.snapshot
+        if settings.page != super::SettingsPage::Rules || settings.rules_editor.loading || settings.rules_editor.busy || settings.rules_editor.snapshot
             .as_ref().is_some_and(|s| s.channel.is_some()) { return; }
         settings.rules_editor.busy = true;
         let id = settings.original.id.clone();
@@ -474,7 +474,7 @@ impl Workspace {
     pub(super) fn discard_rules_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ModalContent::ServerSettings(settings)) =
             self.modal.as_mut().map(|m| &mut m.content) else { return; };
-        if !settings.rules_tab || settings.rules_editor.loading || settings.rules_editor.busy { return; }
+        if settings.page != super::SettingsPage::Rules || settings.rules_editor.loading || settings.rules_editor.busy { return; }
         if let Some(saved) = settings.rules_editor.saved.clone() {
             settings.rules_editor.sections = saved.sections.into_iter()
                 .map(|section| RulesEditorSection::new(section, window, cx)).collect();

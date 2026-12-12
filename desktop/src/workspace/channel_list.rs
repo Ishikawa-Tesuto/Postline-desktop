@@ -224,10 +224,7 @@ impl Workspace {
             .flex_shrink_0()
             .w(px(width))
             .min_h(px(0.0))
-            .bg(crate::appearance::themes::surface(
-                crate::appearance::themes::Surface::Panel,
-                cx,
-            ))
+            .bg(crate::appearance::wallpaper::Region::Navigation.surface(cx))
             .children(header)
             .child(
                 div()
@@ -699,7 +696,7 @@ impl Workspace {
             }));
         }
         if self.can_invite() {
-            items.push(item(tr("channels.invite_to_server"), |view, _, _, cx| view.invite(cx))
+            items.push(item(tr("servers.copy_invite"), |view, _, _, cx| view.invite(cx))
                 .disabled(self.invite_pending));
         }
         items

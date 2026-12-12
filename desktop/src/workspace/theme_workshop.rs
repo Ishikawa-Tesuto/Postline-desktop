@@ -1,5 +1,6 @@
 //! Editing is local; only Apply writes the catalog. Preview never writes files.
 mod gallery;
+mod background;
 mod picker;
 mod workbench;
 mod parameters;
@@ -29,6 +30,7 @@ use gpui_component::{
 use std::{collections::HashMap, time::Duration};
 
 struct Editor {
+    wallpaper_source: String,
     original: Document,
     draft: Document,
     // Last valid snapshot, owned by this editor, never by ThemeLibrary.
@@ -80,6 +82,7 @@ pub(super) struct Workshop {
     editors: HashMap<String, Editor>,
     page: Page,
     gallery_dark: bool,
+    gallery_tab: gallery::GalleryTab,
     selected: String,
     dark: bool,
     section: Section,
@@ -236,6 +239,7 @@ impl Editor {
             })
             .collect();
         Self {
+            wallpaper_source: document.id.clone(),
             original: document.clone(),
             preview_document: document.clone(),
             draft: document,
@@ -287,6 +291,7 @@ impl Editor {
 impl Workspace {
     pub(super) fn show_theme_workshop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.theme_workshop.page = Page::Gallery;
+        self.theme_workshop.gallery_tab = gallery::GalleryTab::All;
         self.theme_workshop.gallery_dark = Theme::global(cx).mode.is_dark();
         self.theme_workshop.preview_generation += 1;
         self.theme_workshop.preview_pending = false;
@@ -300,7 +305,7 @@ impl Workspace {
         self.theme_workshop.page == Page::Editor
     }
     pub(super) fn workshop_busy(&self, cx: &gpui::App) -> bool {
-        self.theme_workshop.io_pending || cx.global::<ThemeLibrary>().pending
+        self.theme_workshop.io_pending || cx.global::<ThemeLibrary>().pending || cx.global::<crate::appearance::wallpaper::Wallpaper>().busy
     }
     fn select_workshop_theme(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.workshop_busy(cx) {
@@ -351,7 +356,10 @@ impl Workspace {
             tr("themes.copy")
         );
         let id = document.id.clone();
-        self.theme_workshop.editors.insert(id.clone(), Editor::new(document, window, cx));
+        let source = editor.wallpaper_source.clone();
+        let mut copy = Editor::new(document, window, cx);
+        copy.wallpaper_source = source;
+        self.theme_workshop.editors.insert(id.clone(), copy);
         self.select_workshop_theme(id, window, cx);
     }
     fn delete_workshop_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -383,9 +391,12 @@ impl Workspace {
         cx.global_mut::<ThemeLibrary>().pending = true;
         self.theme_workshop.error = None;
         let saved = catalog.clone();
-        let request = self
-            .runtime
-            .spawn_blocking(move || themes::write_json(&path, &saved));
+        let removed = id.clone();
+        let request = self.runtime.spawn_blocking(move || {
+            themes::write_json(&path, &saved)?;
+            crate::appearance::wallpaper::forget_theme(&path, &removed);
+            Ok::<_, std::io::Error>(())
+        });
         cx.spawn_in(window, async move |view, cx| {
             let result = request.await;
             let _ = view.update_in(cx, |view, window, cx| {
@@ -394,8 +405,8 @@ impl Workspace {
                     Ok(Ok(())) => {
                         let active_changed = cx.global::<ThemeLibrary>().catalog.active != catalog.active;
                         cx.global_mut::<ThemeLibrary>().catalog = catalog;
-                        if active_changed { ThemeLibrary::apply_active(window, cx); }
                         view.finish_theme_deletion(&id, window, cx);
+                        if active_changed { ThemeLibrary::apply_active(window, cx); }
                     }
                     Ok(Err(error)) => view.theme_workshop.error = Some(error.to_string()),
                     Err(error) => view.theme_workshop.error = Some(error.to_string()),
@@ -424,9 +435,10 @@ impl Workspace {
             return;
         };
         let document = editor.original.clone();
-        self.theme_workshop
-            .editors
-            .insert(key, Editor::new(document, window, cx));
+        let source = editor.wallpaper_source.clone();
+        let mut reset = Editor::new(document, window, cx);
+        reset.wallpaper_source = source;
+        self.theme_workshop.editors.insert(key, reset);
         self.theme_workshop.error = None;
         self.theme_workshop.picker = None;
         self.preview_theme_now(window, cx);
@@ -484,7 +496,7 @@ impl Workspace {
         self.preview_theme_now(window, cx);
         cx.notify();
     }
-    fn apply_workshop_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_workshop_theme(&mut self, activate: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.workshop_busy(cx) {
             return;
         }
@@ -519,7 +531,7 @@ impl Workspace {
                 return;
             }
         }
-        catalog.active = document.id.clone();
+        if activate { catalog.active = document.id.clone(); }
         let Some(path) = cx.global::<ThemeLibrary>().path.clone() else {
             self.theme_workshop.error =
                 Some(tr("themes.configuration_directory_unavailable").into());
@@ -529,9 +541,12 @@ impl Workspace {
         cx.global_mut::<ThemeLibrary>().pending = true;
         self.theme_workshop.error = None;
         let saved = catalog.clone();
-        let request = self
-            .runtime
-            .spawn_blocking(move || themes::write_json(&path, &saved));
+        let source = editor.wallpaper_source.clone();
+        let target = document.id.clone();
+        let request = self.runtime.spawn_blocking(move || {
+            crate::appearance::wallpaper::copy_theme(&path, &source, &target)?;
+            themes::write_json(&path, &saved)
+        });
         cx.spawn_in(window, async move |view, cx| {
             let result = request.await;
             let _ = view.update_in(cx, |view, window, cx| {
@@ -541,7 +556,7 @@ impl Workspace {
                         let library = cx.global_mut::<ThemeLibrary>();
                         library.catalog = catalog;
                         library.load_error = None;
-                        if layout_changed || cx.global::<AppearancePreferences>().save_error {
+                        if activate && (layout_changed || cx.global::<AppearancePreferences>().save_error) {
                             AppearancePreferences::set_options(cx, |options| {
                                 if layout_changed {
                                     options.panels = document.layout.widths;
@@ -557,6 +572,11 @@ impl Workspace {
                         );
                         // Apply only after the catalog write succeeds; draft palette selection
                         // never changes the window's light/dark preference.
+                        if !activate {
+                            view.theme_workshop.feedback = Some(tr("themes.saved_in_library").into());
+                            cx.notify();
+                            return;
+                        }
                         ThemeLibrary::apply_active(window, cx);
                         if cx.global::<AppearancePreferences>().save_error {
                             view.theme_workshop.error=Some(tr("themes.theme_applied_but_the_layout_could_not_be_saved_retry_saving").into());
@@ -721,6 +741,10 @@ impl Workspace {
         let document = editor.document(cx);
         let validation = document.validate().err();
         let dirty = document != editor.original;
+        let catalog = &cx.global::<ThemeLibrary>().catalog;
+        let can_save_only = document.layout == editor.original.layout
+            && (dirty || catalog.get(&state.selected).is_none())
+            && (state.selected != catalog.active || themes::builtin(&state.selected).is_some());
         let available = studio_layout::available_width(window);
         let widths = state.studio_layout.widths(available);
         let rem = f32::from(window.rem_size());
@@ -974,7 +998,6 @@ impl Workspace {
         let preview_dark = preview_style.dark;
         let sample = match state.section {
             Section::Identity => div().flex().flex_col().gap_3()
-                .child(self.theme_gallery_art(preview_document, preview_dark, preview_content_width, cx))
                 .child(self.theme_preview_card(preview_document, preview_dark, preview_content_width, cx)).into_any_element(),
             Section::Geometry => div().flex().flex_col().gap_3()
                 .child(self.theme_preview_card(preview_document, preview_dark, preview_content_width, cx))
@@ -1190,8 +1213,10 @@ impl Workspace {
             .child(super::modals::settings_action_dock(cx)
                 .child(controls::labelled_action("theme-reset", tr("common.reset")).ghost()
                     .disabled(busy || !dirty).on_click(cx.listener(|view, _, window, cx| view.reset_workshop_draft(window, cx))))
+                .when(can_save_only, |dock| dock.child(controls::labelled_action("theme-save-only", tr("themes.save_in_library"))
+                    .disabled(busy || validation.is_some()).on_click(cx.listener(|view, _, window, cx| view.save_workshop_theme(false, window, cx)))))
                 .child(controls::labelled_action("theme-apply", if busy { tr("themes.saving") } else { tr("themes.save_and_apply") })
-                    .primary().disabled(busy || validation.is_some()).on_click(cx.listener(|view, _, window, cx| view.apply_workshop_theme(window, cx)))))
+                    .primary().disabled(busy || validation.is_some()).on_click(cx.listener(|view, _, window, cx| view.save_workshop_theme(true, window, cx)))))
             .into_any_element()
     }
     fn frame_preview(&self, document: &Document, dark: bool) -> impl IntoElement {

@@ -732,6 +732,35 @@ struct Invite {
     code: String,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerInvite {
+    pub code: String,
+    pub created_by: String,
+    pub uses: u32,
+    pub max_uses: Option<u32>,
+    #[serde(default, deserialize_with = "invite_expiry")]
+    pub expires_at: Option<i64>,
+}
+
+// PostgreSQL BIGINT timestamps may arrive as decimal strings.
+fn invite_expiry<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<i64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Timestamp { Millis(i64), Decimal(String) }
+    Option::<Timestamp>::deserialize(input)?.map(|value| match value {
+        Timestamp::Millis(ms) => Ok(ms),
+        Timestamp::Decimal(text) => text.parse().map_err(serde::de::Error::custom),
+    }).transpose()
+}
+
+impl ServerInvite {
+    pub fn active_at(&self, now: i64) -> bool {
+        self.expires_at.is_none_or(|expires| expires > now)
+            && self.max_uses.is_none_or(|limit| self.uses < limit)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct OfficialInvite {
@@ -1944,12 +1973,32 @@ impl Api {
         Ok(())
     }
 
+    pub async fn server_invites(&self, session: &Session, server_id: &str) -> Result<Vec<ServerInvite>> {
+        let reply: Items<ServerInvite> = response(
+            self.get(session, &["servers", server_id, "invites"]).await?,
+        ).await?;
+        Ok(reply.items)
+    }
+
+    pub async fn revoke_invite(&self, session: &Session, code: &str) -> Result<()> {
+        let _: serde_json::Value = response(
+            self.client.delete(append(&self.base, &["invites", code]))
+                .bearer_auth(self.access_token(session).await?),
+        ).await?;
+        Ok(())
+    }
+
     pub async fn create_invite(&self, session: &Session, server_id: &str) -> Result<String> {
+        self.create_limited_invite(session, server_id, Some(1), None).await
+    }
+
+    pub async fn create_limited_invite(&self, session: &Session, server_id: &str,
+        max_uses: Option<u32>, expires_at: Option<i64>) -> Result<String> {
         let reply: Item<Invite> = response(
             self.client
                 .post(append(&self.base, &["servers", server_id, "invites"]))
                 .bearer_auth(self.access_token(session).await?)
-                .json(&json!({ "maxUses": 1 })),
+                .json(&json!({ "maxUses": max_uses, "expiresAt": expires_at })),
         )
         .await?;
         Ok(reply.item.code)
@@ -3086,5 +3135,25 @@ mod history_lookahead_tests {
         assert_eq!(older.items.last().unwrap().id, (PAGE_SIZE + 1) as u64);
         assert_eq!(newer.items.first().unwrap().id, 1);
         assert_eq!(newer.items.last().unwrap().id, PAGE_SIZE as u64);
+    }
+}
+
+#[cfg(test)]
+mod invitation_tests {
+    use super::*;
+
+    #[test]
+    fn invite_limits_handle_database_timestamps_and_exhausted_links() {
+        for expiry in [json!("1800000000000"), json!(1800000000000_i64), json!(null)] {
+            let mut invite: ServerInvite = serde_json::from_value(json!({
+                "code": "TEST", "createdBy": "alice", "uses": 0, "maxUses": 1, "expiresAt": expiry
+            })).unwrap();
+            assert!(invite.active_at(1799999999999));
+            assert_eq!(invite.active_at(1800000000000), expiry.is_null());
+            invite.uses = 1;
+            assert!(!invite.active_at(1799999999999));
+            invite.max_uses = None;
+            assert!(invite.active_at(1799999999999));
+        }
     }
 }

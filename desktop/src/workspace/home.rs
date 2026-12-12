@@ -1150,10 +1150,7 @@ impl Workspace {
             .min_h(px(0.0))
             .p_2()
             .gap_1()
-            .bg(crate::appearance::themes::surface(
-                crate::appearance::themes::Surface::Panel,
-                cx,
-            ))
+            .bg(crate::appearance::wallpaper::Region::Navigation.surface(cx))
             // Search and folder controls share a single toolbar.
             .child(
                 div()

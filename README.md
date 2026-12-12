@@ -104,6 +104,35 @@ The copied URLs use the local JSON-RPC endpoint on port `17845` and contain
 a private key that persists across restarts. Published images require a Postline
 server with the Reactive Images API and migration.
 
+### Client plugins
+
+Open **Settings → Plugins**, install **Preview Message**, and enable it.
+The eye button in the message composer opens a live draft preview.
+
+
+Open **Settings → Plugins**, import a JSON manifest and enable the plugin.
+Choose a template under **+ → Plugins** in the message composer. Postline
+inserts the text at the cursor or replaces a selection. Use the normal send
+action when the draft is ready. Imports and enabled states are stored on this
+device. Reimporting the same ID replaces that plugin and disables it until
+you enable it again.
+
+Version 1 manifests describe local text templates. Save this example as
+`quick-replies.json` and import it:
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "example.quick-replies",
+  "name": "Quick replies",
+  "snippets": [
+    { "label": "Greeting", "text": "Hi! I’ll take a look. 👋" }
+  ]
+}
+```
+
+The composer always uses the same draft and send flow for inserted templates.
+
 ### Attachment Playback
 
 Video and audio play inside the message with play/pause, seeking, volume,

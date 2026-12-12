@@ -13,7 +13,7 @@ pub use api::{
     auth_error_code, is_unauthorized, AccountBadge, AccountInfo, Api, Category, Channel, ChannelDraft, ChannelKind, ChannelOverwrite,
     Config, DirectCall, DirectCallPhase, DirectMessage, DmFolder, DmPreferences, History, Member, Profile, ProfileActivity, RecentGame, Registration,
     Relationship, RelationshipType, RichPresence, RichPresenceButton, Role, RolePatch, SearchFilters, SearchHit, SearchPage, Server,
-    OnboardingSettings, OnboardingSettingsPatch, OfficialInvite, InvitePreview, InviteDestination,
+    OnboardingSettings, OnboardingSettingsPatch, OfficialInvite, ServerInvite, InvitePreview, InviteDestination,
     RulesImage, RulesSection, RulesDocument, RulesRevision, RulesDraft, RulesChannel,
     ServerRules, InviteRules, RulesRevisionSummary,
     InviteRequirements, InviteRequirement, InviteAccountState, invite_identifier,

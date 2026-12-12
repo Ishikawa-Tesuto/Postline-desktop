@@ -93,7 +93,7 @@ fn animate_send(
     ).into_any_element()
 }
 
-actions!(postline_chat, [SubmitChat, CancelEdit, PasteChatAttachment, ReplyToLatest, EditLatest]);
+actions!(postline_chat, [SubmitChat, CancelEdit, PasteChatAttachment, ReplyToLatest, EditLatest, CompleteChatCommand]);
 
 pub(crate) fn init(cx: &mut App) {
     cx.set_global(gpui::InlineTextImages(super::chat_picker::inline_emoji_images));
@@ -111,6 +111,7 @@ pub(crate) fn init(cx: &mut App) {
             Enter { secondary: true },
             Some("PostlineComposer > Input"),
         ),
+        KeyBinding::new("tab", CompleteChatCommand, Some("(PostlineComposer && ChatCommandSuggestions) > Input")),
         KeyBinding::new("ctrl-up", ReplyToLatest, Some("PostlineComposer > Input")),
         KeyBinding::new("ctrl-shift-up", EditLatest, Some("PostlineComposer > Input")),
         KeyBinding::new("escape", CancelEdit, Some("PostlineComposer > Input")),
@@ -222,6 +223,9 @@ impl Workspace {
         let voice_room = channel.and_then(|channel| self.voice_room_for_chat(&channel.id));
         div()
             .id("channel-toolbar")
+            .when(crate::appearance::wallpaper::enabled(cx), |bar| {
+                bar.bg(crate::appearance::wallpaper::Region::Toolbar.surface(cx))
+            })
             .flex()
             .items_center()
             .justify_between()
@@ -756,9 +760,20 @@ impl Workspace {
         let reply_channel = channel.to_owned();
         let limit = super::MESSAGE_LIMIT;
         let over_limit = count > limit;
+        let preview_available = !editing && self.plugins.message_preview_enabled();
+        let can_preview = preview_available && self.has_message_preview(channel, &content);
+        let preview_open = can_preview && self.message_preview_open(surface, channel);
+        let preview_channel = channel.to_owned();
+        let suggest_commands = !editing && super::chat_commands::has_suggestions(&content);
+        let mut key_context = composer_key_context(cx);
+        if suggest_commands { key_context.add("ChatCommandSuggestions"); }
         div()
             .id("chat-composer")
-            .key_context(composer_key_context(cx))
+            .key_context(key_context)
+            .on_action(cx.listener(move |view, _: &CompleteChatCommand, window, cx| {
+                view.complete_chat_command(surface, window, cx);
+                cx.stop_propagation();
+            }))
             // Capture the standard input action before gpui-component consumes
             // it. This keeps keyboard and dispatched paste actions on one path.
             .capture_action(cx.listener(move |view, _: &Paste, window, cx| {
@@ -861,8 +876,14 @@ impl Workspace {
             })
             .when(!editing, |composer| {
                 composer
-                    .child(self.attachment_strip(channel, cx))
+                    .when(!preview_open, |composer| composer.child(self.attachment_strip(channel, cx)))
                     .child(self.embed_draft_strip(surface, channel, cx))
+                    .when(preview_open, |composer| {
+                        composer.child(self.message_preview_panel(surface, channel, &content, cx))
+                    })
+            })
+            .when(suggest_commands, |composer| {
+                composer.child(self.command_suggestions(surface, channel, &content, cx))
             })
             .child(
                 div()
@@ -873,9 +894,13 @@ impl Workspace {
                     .px_2()
                     .py_1()
                     .rounded(Theme::global(cx).radius)
-                    .bg(colors.muted)
-                    .border_1()
-                    .border_color(colors.border.opacity(0.65))
+                    .map(|bar| {
+                        let design = crate::appearance::themes::ConversationDesign::current(cx);
+                        let fill = crate::appearance::wallpaper::Region::Composer.tint(
+                            design.glossy_fill(colors.muted, 0.16), cx,
+                        );
+                        design.composer(bar.bg(fill), colors.primary, colors.border.opacity(0.65), 1.)
+                    })
                     .when(!editing, |row| {
                         row.child(
                             super::controls::icon_action(
@@ -908,6 +933,18 @@ impl Workspace {
                                     view.open_chat_picker(surface, None, super::controls::menu_position(event), window, cx);
                                 })),
                         ),
+                    ))
+                    .when(preview_available, |row| row.child(
+                        super::controls::icon_action(
+                            "toggle-message-preview",
+                            tr("messages.preview"),
+                            crate::server_icons::EYE,
+                        )
+                        .size(px(30.)).min_w(px(30.)).mb(px(4.))
+                        .disabled(!can_preview).selected(preview_open)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.toggle_message_preview(surface, &preview_channel, window, cx);
+                        })),
                     ))
                     .when(editing, |row| {
                         row.child(
@@ -1313,7 +1350,7 @@ impl Workspace {
     fn submit_composer(&mut self, surface: Surface, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing_on(surface).is_some() {
             self.save_message_edit(surface, window, cx);
-        } else {
+        } else if !self.prepare_chat_command(surface, window, cx) {
             self.send_message(surface, window, cx);
         }
     }
@@ -1759,8 +1796,12 @@ fn message_row(
 ) -> AnyElement {
     let theme = Theme::global(cx);
     let colors = theme.colors;
-    let bubbles = !cx.global::<crate::appearance::themes::ThemeLibrary>()
-        .effective_ref().geometry.message_style.is_inline();
+    use crate::appearance::themes::ConversationDesign;
+    let geometry = &cx.global::<crate::appearance::themes::ThemeLibrary>().effective_ref().geometry;
+    let design = geometry.design;
+    let bubbles = !geometry.message_style.is_inline();
+    let clock = !bubbles && design.time_column();
+    let compact = clock && chat_width.is_some_and(|width| width < px(320.));
     let bubble_surface = bubbles && message.sticker_id.is_none();
     let main = surface == Surface::History;
     let history_view = if main { HistoryView::Main } else { HistoryView::VoiceChat };
@@ -1787,7 +1828,9 @@ fn message_row(
     let own_bubble = bubbles && workspace.display_user()
         .is_some_and(|user| user.id == message.author_id);
     let bubble_on_right = own_bubble && right_align_outgoing(chat_width);
-    let show_avatar = if bubbles { !bubble_on_right && !group_continues } else { !grouped };
+    let avatar_at_end = bubbles && design != ConversationDesign::Prism;
+    let show_avatar = !bubble_on_right && if avatar_at_end { !group_continues } else { !grouped };
+    let joined = !bubbles && matches!(design, ConversationDesign::Atelier | ConversationDesign::Timeline | ConversationDesign::Notebook);
     let new_day = time.is_some_and(|time| {
         previous.and_then(message_time).is_none_or(|previous| previous.date_naive() != time.date_naive())
     });
@@ -1818,9 +1861,7 @@ fn message_row(
             });
         return div().relative().w_full().min_w(px(0.)).flex().flex_col()
             .when_some(day_label, |wrapper, label| {
-                wrapper.child(div().w_full().flex().justify_center().py_2().child(
-                    div().px_2().py_1().text_xs().rounded(theme.radius)
-                        .bg(colors.muted).text_color(colors.muted_foreground).child(label)))
+                wrapper.child(design.day(label,colors.muted,colors.primary,colors.muted_foreground,theme.radius, |badge| badge))
             })
             .child(div().id(("system-message", id)).w_full().min_w(px(0.)).flex().items_center().justify_center()
                 .when_some(drag_zones, |row, zones| zones.protect(row))
@@ -1997,14 +2038,19 @@ fn message_row(
         .group("message-row")
         .relative()
         .flex()
-        .items_start()
+        .when(!joined, |row| row.items_start())
         .gap_2()
         .w_full()
         .pl_4()
         .pr(px(if bubbles { BUBBLE_EDGE } else { 54. }))
-        .when(bubbles, |row| row.pl(px(BUBBLE_EDGE)).gap(px(BUBBLE_AVATAR_GAP)).items_end())
-        .pt(px(if grouped { 2.0 } else { 10.0 }))
-        .pb(px(3.0))
+        .when(bubbles, |row| row.pl(px(BUBBLE_EDGE)).gap(px(BUBBLE_AVATAR_GAP)))
+        .when(avatar_at_end, |row| row.items_end())
+        .when(clock, |row| row.pl_2().gap_1())
+        .when(clock && design == ConversationDesign::Ledger && index % 2 == 1, |row| row.bg(colors.muted.opacity(0.32)))
+        .pt(px(if clock || grouped { 2. } else { 10. }))
+        .pb(px(if clock { 1. } else { 3. }))
+        .when(joined && grouped, |row| row.pt_0())
+        .when(joined && group_continues, |row| row.pb_0())
         .when(active, |row| row.bg(colors.accent))
         .when(!bubbles, |row| row.hover(|row| row.bg(colors.list_hover)))
         .when(!local, |row| row.on_mouse_down(MouseButton::Right, move |event, window, cx| {
@@ -2022,7 +2068,12 @@ fn message_row(
                 });
             })
         })
-        .when(!bubble_on_right, |row| row.child(
+        .when(clock, |row| row.child(
+            div().w(px(if compact { 32. } else { design.clock_width() })).flex_shrink_0().pt(px(3.)).text_right()
+                .text_size(px(if compact { 10. } else { 11. })).text_color(colors.muted_foreground)
+                .children(time.map(|t| t.format(if compact { "%H:%M" } else { design.time_format() }).to_string()))
+        ))
+        .when(!bubble_on_right && !clock, |row| row.child(
             div()
                 .id("message-avatar-profile")
                 .w(px(32.))
@@ -2057,10 +2108,14 @@ fn message_row(
             div()
                 .flex_1()
                 .min_w(px(0.0))
+                .when(joined && group_continues, |body| body.pb(px(5.)))
+                .when(!bubbles, |body| design.decorate_body(body, 1., colors.border, colors.primary, !grouped, !group_continues))
                 .when(!bubbles && !grouped, |body| {
-                    body.child(div().relative().flex().items_center().gap_2().child(author_button())
+                    body.child(div().relative().flex().items_center().gap_2()
+                        .when(design == ConversationDesign::Console, |header| header.child(div().text_color(colors.primary).child(">")))
+                        .child(author_button())
                         .when_some(drag_zones, |header, zones| zones.protect(header))
-                        .children(timestamp.map(|time| {
+                        .children(timestamp.filter(|_| !clock).map(|time| {
                             div().flex_shrink_0().text_xs().text_color(colors.muted_foreground).child(time)
                         })))
                 })
@@ -2089,7 +2144,7 @@ fn message_row(
                                 .when_some(bubble_media_width, |body, width| body.w(width))
                         })
                         .when(bubble_surface, |body| {
-                            body.bg(if own_bubble { colors.list_active } else { colors.muted })
+                            design.bubble_card(body, if own_bubble { colors.list_active } else { colors.muted }, colors.primary, own_bubble)
                                 .rounded(theme.radius).overflow_hidden().px(bubble_padding).py_2()
                                 .when(grouped, |body| {
                                     if bubble_on_right { body.rounded_tr(theme.radius * 0.4) }
@@ -2247,10 +2302,8 @@ fn message_row(
         .w_full()
         .min_w(px(0.0))
         .when_some(day_label, |wrapper, label| {
-            wrapper.child(div().w_full().flex().justify_center().py_2().child(
-                div().relative().px_2().py_1().text_xs().rounded(theme.radius)
-                    .when_some(drag_zones, |badge, zones| zones.protect(badge))
-                    .bg(colors.muted).text_color(colors.muted_foreground).child(label)))
+            wrapper.child(design.day(label,colors.muted,colors.primary,colors.muted_foreground,theme.radius,
+                |badge| badge.when_some(drag_zones, |badge, zones| zones.protect(badge))))
         })
         .when(is_first_unread, |wrapper| {
             wrapper.child(

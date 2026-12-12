@@ -25,16 +25,8 @@ pub(crate) fn row(
         .border_color(gpui::transparent_black())
         .hover(move |row| row.bg(colors.list_hover))
         .when(selected, |row| {
-            row.bg(colors.list_active).child(
-                div()
-                    .absolute()
-                    .left(px(-1.0))
-                    .right(px(-1.0))
-                    .top(px(-1.0))
-                    .bottom(px(-1.0))
-                    .rounded(radius)
-                    .border_l_1()
-                    .border_color(colors.list_active_border),
+            crate::appearance::themes::ConversationDesign::current(cx).selection(
+                row, colors.list_active, colors.list_active_border, 1.,
             )
         })
         .when_some(focus, |row, focus| {
@@ -96,6 +88,18 @@ pub(crate) fn hover_actions(group: SharedString) -> Stateful<Div> {
         .group_hover(group, |actions| actions.visible())
 }
 
+/// A single background for a primary action and its trailing controls.
+pub(crate) fn action_group(id: impl Into<gpui::ElementId>, cx: &App) -> Stateful<Div> {
+    let colors = Theme::global(cx).colors;
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .background_transition(super::controls::microinteraction_ms(cx))
+        .hover(move |group| group.bg(colors.list_hover))
+        .active(move |group| group.bg(colors.list_active))
+}
+
 /// A scrollable strip of compact conversation tabs.
 pub(crate) fn tab_strip(id: &'static str, cx: &App) -> Stateful<Div> {
     div()
@@ -117,11 +121,8 @@ pub(crate) fn tab(
     cx: &App,
 ) -> Stateful<Div> {
     let colors = Theme::global(cx).colors;
-    div()
-        .id(id)
-        .flex()
+    action_group(id, cx)
         .flex_none()
-        .items_center()
         .h(px(36.))
         .min_w(px(112.))
         .max_w(px(280.))
@@ -129,15 +130,12 @@ pub(crate) fn tab(
         .rounded(px(11.))
         .border_1()
         .border_color(gpui::transparent_black())
-        .background_transition(super::controls::microinteraction_ms(cx))
         .when(selected, |tab| {
             tab.bg(colors.list_active).border_color(colors.list_active_border)
         })
-        .when(!selected, |tab| {
-            tab.hover(move |tab| tab.bg(colors.list_hover))
-        })
         .child(
             label
+                .grouped()
                 .focus_ring(!selected)
                 .flex_1()
                 .min_w(px(0.))

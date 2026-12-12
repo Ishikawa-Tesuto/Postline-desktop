@@ -1,3 +1,4 @@
+use crate::appearance::wallpaper::{self, Region};
 use crate::locale::tr;
 use crate::ui::controls::Button;
 use gpui::prelude::*;
@@ -34,7 +35,7 @@ impl Render for Workspace {
         self.sync_account_popup(window, cx);
         self.sync_folder_popup(window, cx);
         let colors = Theme::global(cx).colors;
-        // Only the opaque base is cached. Fading overlays remain outside this
+        // Only the workspace content is cached. Fading overlays remain outside this
         // boundary so reused paint cannot retain an earlier animation alpha.
         let body = gpui::AnyView::from(self.base_surface.clone())
             .cached(div().size_full().style().clone());
@@ -52,6 +53,7 @@ impl Render for Workspace {
                     cx.notify();
                 }
             }))
+            .children(wallpaper::layer("client-wallpaper", cx))
             .child(body)
             .children(self.chat_picker_layer(window, cx))
             .children(self.direct_call_banner(cx).map(|banner| deferred(banner).with_priority(2)))
@@ -278,7 +280,7 @@ impl Workspace {
     /// Show the locally selected account's last workspace as a read-only
     /// preview when the live workspace is still being restored.
     fn pending_workspace(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
-        use crate::appearance::themes::{FrameTarget, Side, Surface, ThemeLibrary, surface};
+        use crate::appearance::themes::{FrameTarget, Side, ThemeLibrary};
         let theme = Theme::global(cx);
         let colors = theme.colors;
         let positions = ThemeLibrary::layout(cx).positions;
@@ -293,7 +295,7 @@ impl Workspace {
         let nav = div().flex().flex_shrink_0().min_h(px(0.))
             .w(px(RAIL_WIDTH + layout.left))
             .rounded(FrameTarget::Navigation.current(cx))
-            .overflow_hidden().bg(surface(Surface::Panel, cx))
+            .overflow_hidden().bg(Region::Navigation.surface(cx))
             .when(positions.navigation == Side::Right, |row| row.flex_row_reverse())
             .child(div().w(px(RAIL_WIDTH)).flex_shrink_0().h_full().flex().flex_col().items_center()
                 .border_color(colors.border)
@@ -311,12 +313,12 @@ impl Workspace {
                     .filter_map(|dm| dm.name.as_ref().or(dm.recipient_display_name.as_ref()).or(dm.recipient_username.as_ref()))
                     .map(|name| div().py_1().text_sm().truncate().child(name.clone()))));
         let divider = || div().w(px(7.)).h_full().flex_shrink_0()
-            .flex().items_center().justify_center().bg(colors.background)
+            .flex().items_center().justify_center().bg(Region::Navigation.tint(colors.background, cx))
             .child(div().w(px(1.)).h_full().bg(colors.border));
         let member_panel = || div().w(px(layout.right)).flex_shrink_0()
             .min_h(px(0.)).rounded(FrameTarget::Members.current(cx))
-            .bg(surface(Surface::Panel, cx));
-        let chat = div().flex_1().min_w(px(0.)).min_h(px(0.)).p_4().overflow_hidden()
+            .bg(Region::Members.surface(cx));
+        let chat = div().bg(Region::Canvas.surface(cx)).flex_1().min_w(px(0.)).min_h(px(0.)).p_4().overflow_hidden()
             .flex().flex_col().gap_3()
             .when(cached.is_none(), |chat| {
                 chat.justify_end().children([168., 220., 124.].map(|width| {
@@ -348,8 +350,7 @@ impl Workspace {
             content.child(chat).child(divider()).child(member_panel())
         } else { content.child(chat) };
         let conversation = div().flex().flex_col().flex_1().min_w(px(0.)).min_h(px(0.))
-            .bg(surface(Surface::Canvas, cx))
-            .child(div().h(px(44.)).flex_shrink_0().border_b_1().border_color(colors.border)
+            .child(div().bg(Region::Canvas.surface(cx)).h(px(44.)).flex_shrink_0().border_b_1().border_color(colors.border)
                 .flex().items_center().px_4().min_w(px(0.))
                 .children(cached_chat.map(|chat| div().truncate().child(chat.channel_name.clone()))))
             .child(content);
@@ -808,6 +809,7 @@ impl Workspace {
                     // The handle belongs to the same clipped, sliding slot.
                     Column::MembersHandle => None,
                     Column::Center => Some(div()
+                        .when(wallpaper::enabled(cx), |area| area.bg(Region::Canvas.surface(cx)))
                         .flex()
                         .flex_col()
                         .flex_1()
@@ -828,9 +830,7 @@ impl Workspace {
             .flex_1()
             .min_w(px(0.))
             .min_h(px(0.))
-            .bg(crate::appearance::themes::surface(
-                crate::appearance::themes::Surface::Canvas, cx,
-            ))
+            .when(!wallpaper::enabled(cx), |area| area.bg(Region::Canvas.surface(cx)))
             .child(header)
             .child(content);
         let row = div().flex().flex_1().min_h(px(0.)).min_w(px(0.));
@@ -857,7 +857,7 @@ impl Workspace {
                 .into_any_element()
         } else {
             div().w(px(HANDLE_WIDTH)).h_full().flex_shrink_0().flex()
-                .justify_center().bg(colors.background)
+                .justify_center().bg(Region::Navigation.tint(colors.background, cx))
                 .child(div().w(px(1.)).h_full().bg(colors.border)).into_any_element()
         };
         // Keep the content at its final width: slide the clipped strip instead
@@ -897,10 +897,7 @@ impl Workspace {
             .rounded(radius)
             .p(px(inset))
             .overflow_hidden()
-            .bg(crate::appearance::themes::surface(
-                crate::appearance::themes::Surface::Panel,
-                cx,
-            ))
+            .when(!wallpaper::enabled(cx), |nav| nav.bg(Region::Navigation.surface(cx)))
             .child(
                 div()
                     .flex()
@@ -916,7 +913,8 @@ impl Workspace {
             )
             .when(!on_right && self.layout_editor.account_is_default(), |nav| {
                 let (_, dock_height) = self.account_dock_size(window);
-                nav.child(div().h(px(dock_height + MARGIN)).flex_shrink_0())
+                nav.child(div().h(px(dock_height + MARGIN)).flex_shrink_0()
+                    .when(wallpaper::enabled(cx), |spacer| spacer.bg(Region::Navigation.surface(cx))))
             })
     }
 
@@ -948,7 +946,7 @@ impl Workspace {
                             .rounded(radius)
                             .border_1()
                             .border_color(colors.border)
-                            .bg(colors.background)
+                            .bg(Region::Dock.tint(colors.background, cx))
                             .shadow_lg()
                             .overflow_hidden()
                             .occlude()
@@ -1170,7 +1168,7 @@ impl Workspace {
                     .size(px(30.0))
                     .flex_shrink_0()
                     .p_0()
-                    .child(action_icon(SETTINGS).size(px(18.0)))
+                    .child(workspace_icon(SETTINGS, 18., cx))
                     // Avoid stale native tooltip when this button opens a modal.
                     .on_click(cx.listener(|view, _, window, cx| view.show_settings(window, cx))),
             )
@@ -1247,7 +1245,7 @@ impl Workspace {
     fn bookmarks_rail_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let trigger = self.inbox.bookmarks_trigger.clone();
         div().relative().flex_shrink_0()
-            .child(rail_action("rail-bookmarks", tr("chat_tools.bookmarks"), crate::server_icons::BOOKMARK)
+            .child(rail_action("rail-bookmarks", tr("chat_tools.bookmarks"), crate::server_icons::BOOKMARK, cx)
                 .selected(self.inbox.is_open() && self.inbox.tab.bookmarks())
                 .on_click(cx.listener(|view, _, window, cx| view.toggle_bookmarks(window, cx))))
             .child(gpui::canvas(move |bounds, _, _| {
@@ -1268,17 +1266,14 @@ impl Workspace {
             .overflow_y_scroll()
             .py_2()
             .gap_1()
-            .bg(crate::appearance::themes::surface(
-                crate::appearance::themes::Surface::Panel,
-                cx,
-            ))
+            .bg(Region::Rail.surface(cx))
             .border_r_1()
             .border_color(colors.border)
             .child(
                 Button::new("home")
                     .size(px(38.0))
                     .p_0()
-                    .child(action_icon(MAIL).size(px(19.0)))
+                    .child(workspace_icon(MAIL, 19., cx))
                     .when(self.server.is_some(), |button| {
                         button.tooltip(tr("app.home"))
                     })
@@ -1352,7 +1347,7 @@ impl Workspace {
             );
         }
         rail = rail.child(
-            rail_action("rail-add-server", tr("app.add_server"), ADD)
+            rail_action("rail-add-server", tr("app.add_server"), ADD, cx)
                 .disabled(self.server_action_pending)
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.open_server_chooser(window, cx);
@@ -1370,18 +1365,22 @@ impl Workspace {
             .child(self.vertical_wheel_mask(VerticalRegion::ServerRail, cx))
     }
 
-    fn invite_feedback(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn invite_feedback(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         div().when_some(self.invite_result.as_ref(), |panel, result| {
-            let panel = panel.p_3().border_b_1().border_color(colors.border);
-            match result {
-                Ok(code) => panel.child(
-                    div()
-                        .text_xs()
-                        .child(crate::locale::tf!("invitations.link_copied", link = code)),
-                ),
-                Err(error) => panel.child(notice(error.clone(), colors.danger)),
-            }
+            let message = match result {
+                Ok(link) => div().text_xs()
+                    .child(crate::locale::tf!("invitations.link_copied", link = link))
+                    .into_any_element(),
+                Err(error) => notice(error.clone(), colors.danger).into_any_element(),
+            };
+            panel.p_2().flex().items_center().gap_2().border_b_1().border_color(colors.border)
+                .child(div().flex_1().min_w(px(0.)).child(message))
+                .child(icon_button("dismiss-invite", crate::locale::tr("common.close"), crate::server_icons::CLOSE)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.invite_result = None;
+                        cx.notify();
+                    })))
         })
     }
 
@@ -1395,11 +1394,16 @@ pub(super) fn icon_button(
     super::controls::icon_action(id, tooltip, icon)
 }
 
-fn rail_action(id: &'static str, tooltip: &'static str, icon: &'static str) -> Button {
+fn workspace_icon(icon: &'static str, size:f32, cx:&gpui::App) -> gpui::AnyElement {
+    use crate::appearance::themes::{aero,ConversationDesign};
+    aero::icon(ConversationDesign::current(cx) == ConversationDesign::Glass,icon,px(size))
+}
+
+fn rail_action(id: &'static str, tooltip: &'static str, icon: &'static str, cx:&gpui::App) -> Button {
     Button::new(id)
         .size(px(38.0))
         .p_0()
-        .child(action_icon(icon).size(px(20.0)))
+        .child(workspace_icon(icon, 20., cx))
         .tooltip(tooltip)
 }
 
@@ -1420,7 +1424,7 @@ pub(super) fn sidebar(
         .overflow_y_scroll()
         .gap_1()
         .p_2()
-        .bg(colors.sidebar)
+        .when(!wallpaper::enabled(cx), |panel| panel.bg(colors.sidebar))
         .child(
             div()
                 .px_2()

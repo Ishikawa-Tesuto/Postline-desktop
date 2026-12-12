@@ -1,7 +1,7 @@
 //! Data-only miniatures of the actual workspace structure. Never mount a live
 //! server/chat or change the global theme to draw a gallery card.
 use super::{themes, tr, Document};
-use crate::server_icons::{action_icon, HEADPHONES, MIC, SETTINGS};
+use crate::server_icons::{HEADPHONES, MIC, SETTINGS};
 use gpui::{div, prelude::*, px, Div, FontWeight, Pixels};
 use themes::{FrameTarget, Side, Surface};
 
@@ -55,7 +55,7 @@ impl Scene<'_> {
     }
     fn icon(&self, icon: &'static str) -> Div {
         div().flex_shrink_0().size(self.u(20.)).flex().items_center().justify_center()
-            .child(action_icon(icon).size(self.u(15.)))
+            .child(themes::aero::icon(self.doc.geometry.design == themes::ConversationDesign::Glass, icon, self.u(15.)))
     }
     fn account(&self, voice: bool) -> Div {
         self.frame(FrameTarget::Dock, 36.).flex().flex_col().gap(self.u(4.))
@@ -71,9 +71,9 @@ impl Scene<'_> {
                 .child(self.icon(SETTINGS)))
     }
     fn channel_row(&self, label: &'static str, active: bool) -> Div {
-        div().min_w(px(0.)).h(self.u(28.)).flex().items_center().px(self.u(5.))
+        div().min_w(px(0.)).h(self.u(28.)).flex().items_center().px(self.u(8.))
             .rounded(self.shape(28.))
-            .when(active, |row| row.bg(self.color("selection")))
+            .when(active, |row| self.doc.geometry.design.selection(row.relative(), self.color("selection"), self.color("accent"), self.scale))
             .child(self.label(label, 12.).flex_1().text_color(self.color(if active { "text" } else { "muted" })))
     }
     fn navigation(&self, direct: bool) -> Div {
@@ -97,19 +97,27 @@ impl Scene<'_> {
             .child(self.account(false))
     }
     fn message(&self, name: &'static str, key: &'static str, outgoing: bool) -> Div {
+        let design = self.doc.geometry.design;
+        let accent = self.color("primary");
         if self.doc.geometry.message_style.is_inline() {
             return div().flex().items_start().min_w(px(0.)).gap(self.u(6.))
-                .child(self.avatar(name, 26., false))
+                .when(outgoing && design == themes::ConversationDesign::Ledger, |row| row.bg(self.color("panel")))
+                .child(if design.time_column() {
+                    self.label(if design == themes::ConversationDesign::Console { "12:04:03" } else { "12:04" }, 11.)
+                        .w(self.u(design.clock_width())).flex_shrink_0().text_color(self.color("muted"))
+                } else { self.avatar(name, 26., false) })
                 .child(div().flex_1().min_w(px(0.)).flex().flex_col().items_start().gap(self.u(1.))
-                    .child(self.label(name, 12.).w_full().font_weight(FontWeight::SEMIBOLD))
+                    .map(|body| design.decorate_body(body, self.scale, self.color("border"), accent, true, true))
+                    .child(self.label(if design == themes::ConversationDesign::Console { format!("> {name}") } else { name.to_owned() }, 12.).w_full().font_weight(FontWeight::SEMIBOLD))
                     .child(self.label(tr(key), f32::from(self.doc.geometry.font_size))));
         }
 
         div().flex().items_end().min_w(px(0.)).gap(self.u(6.))
+            .when(design == themes::ConversationDesign::Prism, |row| row.items_start())
             .when(outgoing, |row| row.justify_end())
             .when(!outgoing, |row| row.child(self.avatar(name, 26., false)))
             .child(div().min_w(px(0.)).max_w_full().flex().flex_col()
-                .bg(self.color(if outgoing { "highlight" } else { "panel" }))
+                .map(|card| design.bubble_card(card, self.color(if outgoing { "highlight" } else { "panel" }), accent, outgoing))
                 .rounded(self.shape(24.)).px(self.u(7.)).py(self.u(4.))
                 .when(!outgoing, |bubble| bubble.child(
                     self.label(name, 11.).font_weight(FontWeight::SEMIBOLD)))
@@ -125,7 +133,8 @@ impl Scene<'_> {
         let background = color.background.as_deref().and_then(themes::parse_hex).unwrap_or(self.color("panel"));
         let border = color.border.as_deref().and_then(themes::parse_hex).unwrap_or(self.color("border"));
         div().w_full().min_w(px(0.)).h(self.u(f32::from(controls.height))).flex_shrink_0()
-            .rounded(radius).border_1().border_color(border).bg(background)
+            .rounded(radius).bg(self.doc.geometry.design.glossy_fill(background, 0.16))
+            .map(|bar| self.doc.geometry.design.composer(bar, self.color("primary"), border, self.scale))
             .flex().items_center().gap(self.u(6.)).px(self.u(6.).max(px(corner_inset(f32::from(radius)))))
             .child(self.label("+", 16.))
             .child(self.label(tr("themes.ux.message_placeholder"), 12.).text_color(self.color("muted")))
@@ -172,6 +181,13 @@ impl Scene<'_> {
 
 /// Shared miniature for both the catalog and editor. It uses the same theme
 /// surface and frame resolvers as the workspace, but never real account data.
+fn aero_poster() -> std::sync::Arc<gpui::Image> {
+    static POSTER: std::sync::OnceLock<std::sync::Arc<gpui::Image>> = std::sync::OnceLock::new();
+    POSTER.get_or_init(|| std::sync::Arc::new(gpui::Image::from_bytes(
+        gpui::ImageFormat::Jpeg, include_bytes!("../../../assets/themes/aero.jpg").to_vec()
+    ))).clone()
+}
+
 fn workspace_scale(width: f32, preferred_scale: f32) -> f32 {
     (width / 400.).min(preferred_scale).max(0.01)
 }
@@ -186,6 +202,10 @@ pub(super) fn workspace_scene(document: &Document, dark: bool, width: f32, prefe
         .rounded(radius).overflow_hidden().border_1().border_color(scene.color("border"))
         .text_color(scene.color("text"))
         .bg(themes::surface_for(Surface::Canvas, document, dark))
+        .when(document.id == "frutiger-aero", |frame| frame.relative().child(
+            gpui::img(aero_poster()).absolute().inset_0().size_full().rounded(radius)
+                .object_fit(gpui::ObjectFit::Cover).opacity(0.55)
+        ))
         .when(document.geometry.shadows && scale >= 0.7, |frame| frame.shadow_lg())
         .child(div().h(scene.u(27.)).flex_shrink_0().flex().items_center().justify_between()
             .rounded(scene.shape(27.)).px(scene.u(6.).max(px(corner_inset(f32::from(scene.shape(27.))))))

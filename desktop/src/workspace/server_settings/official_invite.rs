@@ -61,7 +61,7 @@ impl Workspace {
         if !self.owns_selected_server() { return; }
         let (Some(session), Some(modal)) = (self.session.clone(), self.modal.as_mut()) else { return; };
         let ModalContent::ServerSettings(settings) = &mut modal.content else { return; };
-        if !settings.onboarding_tab || settings.official_loading || settings.official_busy { return; }
+        if settings.page != super::SettingsPage::Invitations || !settings.has_unsaved_official_invite(cx) || settings.official_loading || settings.official_busy { return; }
         let slug = settings.official_slug.read(cx).value().trim().to_owned();
         if slug.is_empty() { settings.official_error = Some(tr("invitations.slug_required").into()); cx.notify(); return; }
         let channel_id = settings.official_channel_id.clone();
@@ -150,7 +150,7 @@ impl Workspace {
             .child(tr("invitations.address")))
         .child(Input::new(&settings.official_slug).disabled(busy))
         .child(div().text_xs().text_color(colors.muted_foreground)
-            .child(if slug.is_empty() { "/invite/…".to_owned() } else { format!("/invite/{slug}") }))
+            .child(if slug.is_empty() { "postline://invite/…".to_owned() } else { format!("postline://invite/{slug}") }))
         .child(div().text_sm().font_weight(gpui::FontWeight::MEDIUM)
             .child(tr("invitations.destination")))
         .child(super::super::controls::labelled_action("official-channel-select", chosen_channel)
@@ -186,7 +186,7 @@ impl Workspace {
         })
         .when(settings.official_loading, |section| section.child(
             div().text_sm().text_color(colors.muted_foreground)
-                .child(tr("onboarding.loading"))))
+                .child(tr("common.loading"))))
         .children(settings.official_error.iter().cloned().map(|error|
             div().text_sm().text_color(colors.danger).child(error)))
         .when(!settings.official_loaded && !settings.official_loading, |section| section.child(
@@ -198,7 +198,7 @@ impl Workspace {
         .child(div().flex().flex_wrap().gap_2()
             .when(saved.is_some(), |actions| actions.child(
                 super::super::controls::labelled_action("official-invite-copy", tr("invitations.copy_link"))
-                    .disabled(busy)
+                    .disabled(busy || settings.has_unsaved_official_invite(cx))
                     .on_click(cx.listener(|view, _, _, cx| {
                         if let Some(ModalContent::ServerSettings(settings)) =
                             view.modal.as_ref().map(|modal| &modal.content)
@@ -213,7 +213,7 @@ impl Workspace {
                 super::super::controls::labelled_action("official-invite-delete",
                     if settings.official_confirm_delete { tr("invitations.confirm_delete") }
                     else { tr("invitations.delete_link") })
-                    .disabled(busy)
+                    .disabled(busy || settings.has_unsaved_official_invite(cx))
                     .on_click(cx.listener(|view, _, window, cx| {
                         let confirmed = if let Some(ModalContent::ServerSettings(settings)) =
                             view.modal.as_mut().map(|modal| &mut modal.content)
@@ -224,8 +224,18 @@ impl Workspace {
                         if confirmed { view.delete_official_invite(window, cx); }
                     }))
             ))
-            .child(super::super::controls::labelled_action("official-invite-reload", tr("onboarding.reload"))
-                .disabled(busy)
+            .when(settings.official_confirm_delete, |actions| actions.child(
+                super::super::controls::labelled_action("official-invite-cancel-delete", tr("common.cancel"))
+                    .disabled(busy)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        if let Some(ModalContent::ServerSettings(settings)) = view.modal.as_mut().map(|m| &mut m.content) {
+                            settings.official_confirm_delete = false;
+                            cx.notify();
+                        }
+                    }))
+            ))
+            .child(super::super::controls::labelled_action("official-invite-reload", tr("common.refresh"))
+                .disabled(busy || settings.has_unsaved_official_invite(cx))
                 .on_click(cx.listener(|view, _, window, cx| {
                     if let Some(ModalContent::ServerSettings(settings)) =
                         view.modal.as_mut().map(|modal| &mut modal.content)

@@ -3,6 +3,14 @@
 use super::*;
 use gpui::{Div, FontWeight};
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GalleryTab {
+    #[default]
+    All,
+    Personal,
+    Background,
+}
+
 fn columns(width: f32) -> usize {
     if width >= 1120. { 3 } else if width >= 760. { 2 } else { 1 }
 }
@@ -110,25 +118,12 @@ impl Workspace {
     }
 
     pub(super) fn theme_gallery_art(&self, document: &Document, dark: bool, width: f32, _cx: &gpui::App) -> Div {
-        let palette = document.palette(dark);
-        // Card chrome follows the active theme; banner, miniature and avatar
-        // depict the candidate. Keep children inside its rounded boundary.
         let radius = px(f32::from(document.geometry.large_radius));
-        let inset = px(super::preview_scene::corner_inset(f32::from(radius))).max(px(8.));
-        let avatar_size = px(42.);
-        let avatar_radius = if document.geometry.round_avatars { avatar_size / 2. } else { px(0.) };
-        let glyph: String = document.name.split_whitespace().take(2)
-            .filter_map(|word| word.chars().next()).flat_map(char::to_uppercase).collect();
-        let miniature_width = (width - 2. * f32::from(inset) - 42. - 12.).clamp(0., 320.);
-        div().w(px(width)).min_w(px(0.)).flex_shrink_0().flex().items_center().justify_between().gap(px(12.))
-            .p(inset).rounded(radius).overflow_hidden()
+        let inset = super::preview_scene::corner_inset(f32::from(radius)).max(6.);
+        let available = (width - 2. * inset).max(0.);
+        div().w(px(width)).min_w(px(0.)).flex_shrink_0().p(px(inset)).rounded(radius).overflow_hidden()
             .bg(themes::surface_for(themes::Surface::Canvas, document, dark))
-            .child(div().flex_shrink_0().size(avatar_size).rounded(avatar_radius)
-                .bg(palette.color("primary")).text_color(palette.color("primaryText"))
-                .border_1().border_color(palette.color("border")).flex().items_center().justify_center()
-                .text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child(glyph))
-            .when(miniature_width >= 80., |banner| banner.child(div().w(px(miniature_width)).flex_shrink_0()
-                .child(super::preview_scene::workspace_scene(document, dark, miniature_width, 0.46))))
+            .child(super::preview_scene::workspace_scene(document, dark, available, 0.65))
     }
 
     fn theme_gallery_card(&self, document: &Document, saved: bool, active: bool, width: f32, rem: f32, cx: &mut Context<Self>) -> Div {
@@ -163,20 +158,34 @@ impl Workspace {
         let busy = self.workshop_busy(cx);
         let library = cx.global::<ThemeLibrary>();
         let active = library.catalog.active.clone();
-        let mut groups = vec![
-            ("themes.gallery.builtin", themes::builtins().to_vec(), true),
-            ("themes.gallery.custom", library.catalog.themes.clone(), true),
-        ];
+        let active_name = library.effective_ref().name.clone();
+        let tab = self.theme_workshop.gallery_tab;
+        let mut groups = Vec::new();
         let mut drafts: Vec<_> = self.theme_workshop.editors.iter()
             .filter(|(id, _)| library.catalog.get(id).is_none())
             .map(|(_, editor)| parameters::preview_document(editor.document(cx), &editor.preview_document)).collect();
         drafts.sort_by(|a, b| a.id.cmp(&b.id));
         groups.push(("themes.gallery.drafts", drafts, false));
+        let mut personal = library.catalog.themes.clone();
+        personal.sort_by_key(|theme| theme.id != active);
+        groups.push(("themes.gallery.custom", personal, true));
+        if tab == GalleryTab::All {
+            let mut presets = themes::builtins().to_vec();
+            presets.sort_by_key(|theme| theme.id != active);
+            groups.push(("themes.gallery.builtin", presets, true));
+            groups.sort_by_key(|(_, docs, _)| !docs.iter().any(|doc| doc.id == active));
+        }
         let rem = f32::from(window.rem_size());
         let width = (super::studio_layout::available_width(window) - rem * 0.5).max(0.);
         let count = columns(width);
         let card_width = ((width - rem * 0.75 * (count - 1) as f32) / count as f32).max(0.);
         let mut grid = div().w(px(width)).min_w(px(width)).flex_shrink_0().flex().flex_col().gap_4();
+        if tab == GalleryTab::Background {
+            grid = grid.child(self.wallpaper_card(cx));
+            groups.clear();
+        } else if groups.iter().all(|(_, docs, _)| docs.is_empty()) {
+            grid = grid.child(div().py_4().text_sm().text_color(colors.muted_foreground).child(tr("wallpaper.empty_library")));
+        }
         for (heading, documents, saved) in groups {
             if documents.is_empty() { continue; }
             grid = grid.child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(tr(heading)));
@@ -190,19 +199,28 @@ impl Workspace {
         }
         div().size_full().min_w(px(0.)).min_h(px(0.)).flex().flex_col().gap_3()
             .child(div().flex().flex_wrap().items_center().justify_between().gap_2()
-                .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap_1()
-                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(tr("themes.library_heading")))
-                    .child(div().text_sm().text_color(colors.muted_foreground).child(tr("themes.gallery.subtitle"))))
-                .child(controls::labelled_action("gallery-import", tr("themes.import")).disabled(busy)
-                    .on_click(cx.listener(|view, _, window, cx| view.import_workshop_theme(window, cx))))
-                .child(controls::labelled_action("gallery-create", tr("themes.gallery.create")).primary().disabled(busy)
-                    .on_click(cx.listener(|view, _, window, cx| view.create_gallery_theme(window, cx)))))
-            .child(controls::segmented_control("gallery-mode", [(tr("themes.light_palette"), !self.theme_workshop.gallery_dark), (tr("themes.dark_palette"), self.theme_workshop.gallery_dark)], cx,
-                |index, button| button.disabled(busy).on_click(cx.listener(move |view, _, _, cx| {
-                    view.theme_workshop.gallery_dark = index == 1;
+                .child(controls::segmented_control("gallery-tabs", [
+                    (tr("themes.library_heading"), tab == GalleryTab::All),
+                    (tr("wallpaper.personal"), tab == GalleryTab::Personal),
+                    (tr("wallpaper.title"), tab == GalleryTab::Background),
+                ], cx, |index, button| button.disabled(busy).on_click(cx.listener(move |view, _, _, cx| {
+                    view.theme_workshop.gallery_tab = [GalleryTab::All, GalleryTab::Personal, GalleryTab::Background][index];
                     cx.notify();
                 }))))
-            .child(div().id("theme-gallery-scroll").flex_1().min_h(px(0.)).min_w(px(0.)).overflow_y_scroll().overflow_x_hidden().pr_2().child(grid))
+                .when(tab != GalleryTab::Background, |header| header.child(div().flex().flex_wrap().gap_2()
+                    .child(controls::labelled_action("gallery-import", tr("themes.import")).disabled(busy)
+                        .on_click(cx.listener(|view, _, window, cx| view.import_workshop_theme(window, cx))))
+                    .child(controls::labelled_action("gallery-create", tr("themes.gallery.create")).primary().disabled(busy)
+                        .on_click(cx.listener(|view, _, window, cx| view.create_gallery_theme(window, cx)))))))
+            .when(tab != GalleryTab::Background, |page| page.child(div().flex().flex_wrap().items_center().gap_2()
+                .child(div().text_sm().text_color(colors.muted_foreground).child(tr("themes.studio.preview_palette")))
+                .child(controls::segmented_control("gallery-mode", [(tr("themes.light_palette"), !self.theme_workshop.gallery_dark), (tr("themes.dark_palette"), self.theme_workshop.gallery_dark)], cx,
+                    |index, button| button.disabled(busy).on_click(cx.listener(move |view, _, _, cx| {
+                        view.theme_workshop.gallery_dark = index == 1;
+                        cx.notify();
+                    }))))
+                .child(div().flex_1().min_w(px(0.)).truncate().text_sm().child(format!("{} · {}", tr("themes.currently_active"), active_name)))))
+            .child(div().id(("theme-gallery-scroll", tab as usize)).flex_1().min_h(px(0.)).min_w(px(0.)).overflow_y_scroll().overflow_x_hidden().pr_2().child(grid))
             .children(self.theme_workshop.error.iter().chain(cx.global::<ThemeLibrary>().load_error.iter()).map(|error| div().text_sm().text_color(colors.danger).child(error.clone())))
             .children(self.theme_workshop.feedback.iter().map(|message| div().text_sm().text_color(colors.muted_foreground).child(message.clone())))
     }

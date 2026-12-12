@@ -90,7 +90,7 @@ impl Workspace {
         let ModalContent::ServerSettings(settings) = &mut modal.content else {
             return;
         };
-        if settings.pending || !settings.onboarding_tab {
+        if settings.pending || settings.page != super::SettingsPage::Onboarding {
             return;
         }
         let (Some(original), Some(edited)) = (
@@ -174,7 +174,7 @@ impl Workspace {
                         if let Some(ModalContent::ServerSettings(settings)) =
                             view.modal.as_mut().map(|modal| &mut modal.content)
                         {
-                            if !settings.pending && settings.onboarding_tab {
+                            if !settings.pending && settings.page == super::SettingsPage::Onboarding {
                                 if let Some(edited) = settings.onboarding_edit.as_mut() {
                                     match key {
                                         "joinEvents" => edited.join_events = *value,
@@ -303,7 +303,7 @@ impl Workspace {
                 .child(self.onboarding_switch_row("leaveEvents", tr("onboarding.leave_events"),
                     edited.leave_events, pending, cx))
                 .child(self.onboarding_switch_row("groupJoinEvents", tr("onboarding.group_join_events"),
-                    edited.group_join_events, pending, cx))
+                    edited.group_join_events, pending || !edited.join_events, cx))
                 .child(div().flex().flex_col().gap_2().pt_2()
                     .child(div().text_sm().child(tr("onboarding.channel_title")))
                     .child(div().text_xs().text_color(colors.muted_foreground)
@@ -328,9 +328,6 @@ impl Workspace {
                     edited.questionnaire_enabled, true, cx))
                 .child(div().text_xs().text_color(colors.muted_foreground)
                     .child(tr("onboarding.unavailable"))))
-            .when(self.owns_selected_server(), |page| page.child(
-                self.official_invite_settings_body(settings, cx)
-            ))
             .children(settings.onboarding_error.as_ref().map(|error| {
                 div().text_sm().text_color(colors.danger).child(error.clone())
             }))
