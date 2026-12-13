@@ -228,6 +228,25 @@ fn copper() -> Document {
     doc
 }
 
+fn bash() -> Document {
+    let mut doc = preset("bash", "Bash", [
+        "#ffffff", "#f5f5f5", "#111111", "#52575b", "#bac0c4", "#e7e9eb", "#dce0e3", "#293138",
+        "#293138", "#ffffff", "#357b19", "#865500", "#a61d35", "#666c70", "#ffffff", "#a61d35",
+    ], [
+        "#000000", "#060606", "#eeeeee", "#a5a9ac", "#293138", "#111111", "#222629", "#d5d9dc",
+        "#d9dcde", "#000000", "#4eaa25", "#d3b878", "#ff8188", "#83888c", "#000000", "#ff8188",
+    ], geometry(0, 0, 0, 0, false, false, false));
+    doc.geometry.design = ConversationDesign::Bash;
+    doc.geometry.font_size = 14;
+    doc.components.controls.height = 28;
+    doc.components.controls.row_height = 32;
+    doc.components.controls.padding = 6;
+    doc.components.menu.row_height = 28;
+    doc.components.menu.padding = 4;
+    doc.components.motion.duration_percent = 50;
+    doc
+}
+
 pub(super) fn all() -> Vec<Document> {
-    vec![discord(), observatory(), sakura(), terminal(), crystal(), graphite(), copper()]
+    vec![discord(), observatory(), sakura(), terminal(), crystal(), graphite(), copper(), bash()]
 }

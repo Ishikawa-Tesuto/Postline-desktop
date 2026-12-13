@@ -70,7 +70,134 @@ fn stage_grid(width: f32, count: usize) -> (usize, f32) {
     (columns, tile_width)
 }
 
+// Prefer the largest equal-sized tiles that fit the actual stage, including
+// the last row. For crowded rooms keep readable tiles and scroll vertically.
+fn fitted_grid(width: f32, height: f32, count: usize) -> (usize, f32) {
+    if height <= 0. || count == 0 {
+        return stage_grid(width, count);
+    }
+    let available = (width - 2. * STAGE_PADDING).max(1.);
+    let vertical = (height - 2. * STAGE_PADDING).max(1.);
+    let max_columns = (((available + TILE_GAP) / (MIN_TILE_WIDTH + TILE_GAP)).floor() as usize)
+        .clamp(1, count);
+    let mut best = (1, 0.);
+    for columns in 1..=max_columns {
+        let rows = count.div_ceil(columns);
+        let horizontal_limit = (available - TILE_GAP * (columns - 1) as f32) / columns as f32;
+        let vertical_limit = (vertical - TILE_GAP * (rows - 1) as f32) / rows as f32 * 16. / 9.;
+        let tile = horizontal_limit.min(vertical_limit);
+        if tile > best.1 {
+            best = (columns, tile);
+        }
+    }
+    if best.1 >= MIN_TILE_WIDTH.min(available) || count == 1 {
+        return (best.0, best.1.floor().max(1.));
+    }
+    let tile = (available - TILE_GAP * (max_columns - 1) as f32) / max_columns as f32;
+    (max_columns, tile.min((vertical * 16. / 9.).max(MIN_TILE_WIDTH)).floor().max(1.))
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Pin {
+    Person(String),
+    Screen(String),
+}
+
+#[derive(Default)]
+pub(super) struct MiniVideo {
+    pub(super) stream: Option<String>,
+    position: Option<Point<Pixels>>,
+    drag_offset: Option<Point<Pixels>>,
+}
+
 impl Workspace {
+    fn tile_actions(&self, pin: Pin, stream: Option<&str>, cx: &Context<Self>) -> impl IntoElement {
+        let theme = Theme::global(cx);
+        let pinned = self.voice.pins.contains(&pin);
+        div().absolute().top_2().right_2().flex().gap_1()
+            .rounded(theme.radius).bg(theme.colors.background.opacity(0.9))
+            .when(!pinned, |bar| bar.invisible().group_hover("voice-tile", |bar| bar.visible()))
+            .when_some(stream, |bar, id| {
+                let stream = id.to_owned();
+                let active = self.voice.mini.stream.as_deref() == Some(id);
+                bar.child(icon_action("voice-mini", tr(if active { "voice.close_mini" } else { "voice.mini" }), crate::server_icons::MONITOR)
+                    .size(px(28.)).p_0().selected(active)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        cx.stop_propagation();
+                        view.voice.mini = MiniVideo { stream: (!active).then(|| stream.clone()), ..Default::default() };
+                        cx.notify();
+                    })))
+            })
+            .child(icon_action("voice-pin", tr(if pinned { "voice.unpin" } else { "voice.pin" }), crate::server_icons::PIN)
+                .size(px(28.)).p_0().selected(pinned)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    cx.stop_propagation();
+                    if !view.voice.pins.remove(&pin) {
+                        view.voice.pins.insert(pin.clone());
+                        view.voice.stage_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                    }
+                    cx.notify();
+                })))
+    }
+
+    pub(in crate::workspace) fn mini_video(&self, window: &Window, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let mini = &self.voice.mini;
+        let feed = self.voice.video_feeds.get(mini.stream.as_ref()?)?;
+        if !self.stage_feed_visible(self.voice.channel_id.as_deref()?, feed, cx) { return None; }
+        let info = &feed.read(cx).info;
+        let name = self.authors.get(&info.owner_id)
+            .or_else(|| self.voice.people.iter().find(|p| p.id == info.owner_id).map(|p| &p.name))
+            .unwrap_or(&info.name).clone();
+        let size = window.viewport_size();
+        let width = px(320.).min(size.width - px(16.)).min((size.height - px(90.)) * (16. / 9.)).max(px(1.));
+        let height = width * (9. / 16.) + px(34.);
+        let max_x = (size.width - width - px(8.)).max(px(8.));
+        let max_y = (size.height - height - px(8.)).max(px(40.));
+        let mut pos = mini.position.unwrap_or_else(|| gpui::point(max_x, px(84.)));
+        pos.x = pos.x.clamp(px(8.), max_x);
+        pos.y = pos.y.clamp(px(40.), max_y);
+        let colors = Theme::global(cx).colors;
+        let panel = div().id("mini-video").absolute().left(pos.x).top(pos.y)
+            .w(width).h(height).flex().flex_col().occlude().shadow_lg()
+            .rounded(Theme::global(cx).radius).overflow_hidden().bg(colors.background)
+            .border_1().border_color(colors.border)
+            .child(div().flex().items_center().h(px(32.)).flex_shrink_0().pl_2()
+                .child(div().id("mini-grip").flex_1().min_w(px(0.)).text_sm().truncate()
+                    .cursor_grab().child(name)
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                        view.voice.mini.drag_offset = Some(event.position - pos);
+                        cx.stop_propagation();
+                        cx.notify();
+                    })))
+                .child(icon_action("close-mini", tr("voice.close_mini"), crate::server_icons::CLOSE)
+                    .size(px(28.)).p_0()
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.voice.mini = Default::default();
+                        cx.notify();
+                    }))))
+            .child(div().flex_1().min_h(px(0.)).child(feed.clone()));
+        Some(div().absolute().inset_0().child(panel)
+            .when_some(mini.drag_offset, |root, offset| root.child(
+                div().id("mini-drag").absolute().inset_0().occlude().cursor_grab()
+                    .on_mouse_move(cx.listener(move |view, event: &gpui::MouseMoveEvent, _, cx| {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            view.voice.mini.position = Some(event.position - offset);
+                        } else {
+                            view.voice.mini.drag_offset = None;
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                        view.voice.mini.drag_offset = None;
+                        cx.notify();
+                    }))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                        view.voice.mini.drag_offset = None;
+                        cx.notify();
+                    }))
+            )).into_any_element())
+    }
+
     fn stage_feed_visible(&self, channel: &str, feed: &gpui::Entity<video::Feed>, cx: &App) -> bool {
         if self.voice.phase != Phase::Connected || self.voice.channel_id.as_deref() != Some(channel) {
             return false;
@@ -241,7 +368,7 @@ impl Workspace {
         };
         icon_action("voice-stage-fullscreen", label, FIT)
             .selected(fullscreen)
-            .on_click(cx.listener(|workspace, _, window, cx| {
+            .on_click(cx.listener(|workspace, _, window, _| {
                 workspace.voice.stream_fullscreen_restore_until = None;
                 window.toggle_fullscreen();
             }))
@@ -261,7 +388,8 @@ impl Workspace {
             }
         }
         let colors = Theme::global(cx).colors;
-        let active = self.voice.channel_id.as_deref() == Some(room.id.as_str());
+        let active = self.voice.phase != Phase::Disconnected
+            && self.voice.channel_id.as_deref() == Some(room.id.as_str());
         let connected = active && self.voice.phase == Phase::Connected;
         let connecting = active && self.voice.phase == Phase::Connecting;
         let unavailable = self.voice.unavailable_channel_id.as_deref() == Some(room.id.as_str());
@@ -287,12 +415,24 @@ impl Workspace {
                 }
             }
         }
-        let (columns, tile_width) = stage_grid(width, tiles.len());
+        if !self.voice.pins.is_empty() {
+            tiles.sort_by_cached_key(|tile| !self.voice.pins.contains(&match tile {
+                StageTile::Person(person) => Pin::Person(person.id.clone()),
+                StageTile::Screen((id, _)) => Pin::Screen((*id).to_owned()),
+            }));
+        }
+        let measured = self.voice.stage_scroll.clone();
+        let viewport = measured.bounds().size;
+        let (columns, tile_width) = fitted_grid(width, f32::from(viewport.height), tiles.len());
+        let observer = cx.weak_entity();
+        let roster = self.voice.participants(&room.id);
+        let cancel = connecting && !unavailable;
         let join_room = room.clone();
 
         let stage_content = div()
             .id("voice-stage-scroll")
             .size_full()
+            .overflow_x_hidden()
             .overflow_y_scroll()
             .track_scroll(&self.voice.stage_scroll)
             .p(px(STAGE_PADDING))
@@ -316,7 +456,7 @@ impl Workspace {
                                 StageTile::Screen((id, feed)) => self.voice_stream_tile(id, feed, px(tile_width), cx).into_any_element(),
                             }))
                     }))
-                    .when(people.is_empty() && !connected, |grid| {
+                    .when(tiles.is_empty(), |grid| {
                         grid.child(
                             div()
                                 .w_full()
@@ -328,14 +468,36 @@ impl Workspace {
                                 .text_center()
                                 .text_sm()
                                 .text_color(colors.muted_foreground)
+                                .child(div().max_w_full().truncate().font_weight(FontWeight::SEMIBOLD)
+                                    .text_lg().text_color(colors.foreground).child(room.name.clone()))
+                                .when(!roster.is_empty(), |empty| {
+                                    let names = roster.iter().take(4)
+                                        .map(|p| self.authors.get(&p.id).unwrap_or(&p.name).as_str())
+                                        .collect::<Vec<_>>().join(", ");
+                                    let extra = roster.len().saturating_sub(4);
+                                    empty.child(div().flex().items_center().gap_1()
+                                        .children(roster.iter().take(4).map(|p| {
+                                            let name = self.authors.get(&p.id).unwrap_or(&p.name);
+                                            self.person_avatar(name, self.author_avatar_source(&p.id, None), px(32.), cx.weak_entity())
+                                        })))
+                                        .child(div().max_w_full().truncate().child(if extra == 0 {
+                                            names
+                                        } else { format!("{names} +{extra}") }))
+                                })
                                 .child(if unavailable {
                                     tr("voice.temporarily_unavailable")
                                 } else if connecting {
                                     tr("voice.connecting")
+                                } else if connected {
+                                    tr("voice.connected")
                                 } else {
                                     tr("voice.stage_empty")
                                 })
-                                .when(!connecting && !unavailable, |empty| {
+                                .when(cancel, |empty| empty.child(
+                                    Button::new("voice-stage-cancel").label(tr("common.cancel"))
+                                        .on_click(cx.listener(|view, _, _, cx| view.leave_voice(cx)))
+                                ))
+                                .when(!active && !unavailable, |empty| {
                                     empty.child(
                                         Button::new("voice-stage-connect")
                                             .primary()
@@ -353,15 +515,33 @@ impl Workspace {
                     }),
             )
             .child(div().flex_1().min_h(px(0.)));
-        div()
+        let grid = div()
             .id("voice-stage")
             .relative()
             .flex_1()
             .min_h(px(0.))
             .min_w(px(0.))
             .child(stage_content)
-            .vertical_scrollbar(&self.voice.stage_scroll)
-            .into_any_element()
+            // Measure after layout: tabs, title bar and notices can all change height.
+            .child(gpui::canvas(|_, _, _| {}, move |_, _, window, cx| {
+                if (measured.bounds().size.height - viewport.height).abs() >= px(1.) {
+                    let observer = observer.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ = observer.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            }).absolute().inset_0())
+            .vertical_scrollbar(&self.voice.stage_scroll);
+        div().group("stage-controls").flex_1().min_h(px(0.)).min_w(px(0.)).flex().flex_col()
+            .child(grid)
+            .when(connected && width >= 286., |stage| {
+                stage.child(div().flex().justify_center().flex_shrink_0().pb_2()
+                    .child(div().id("stage-call-bar").invisible().group_hover("stage-controls", |bar| bar.visible())
+                        .w(px(width.min(396.) - 16.)).p(px(5.))
+                        .rounded(Theme::global(cx).radius_lg).shadow_md()
+                        .bg(colors.background.opacity(0.96)).border_1().border_color(colors.border)
+                        .child(self.call_controls(true, cx))))
+            }).into_any_element()
     }
 
     fn voice_tile(
@@ -401,7 +581,7 @@ impl Workspace {
                 "voice-stage-person-{}",
                 person.id
             )))
-            .relative()
+            .group("voice-tile").relative()
             .min_w(px(0.))
             .w(width)
             .h(height)
@@ -467,6 +647,7 @@ impl Workspace {
                         }),
                 ),
             )
+            .child(self.tile_actions(Pin::Person(user.clone()), camera_stream.as_deref(), cx))
             .on_click(cx.listener(move |view, event, window, cx| {
                 if let Some(stream) = &camera_stream {
                     view.open_stream_view(stream, window, cx);
@@ -501,7 +682,7 @@ impl Workspace {
         let owner = info.owner_id.clone();
         let menu_channel = self.voice.channel_id.clone();
         div().id(SharedString::from(format!("voice-stage-stream-{id}")))
-            .relative().min_w(px(0.)).w(width).h(width * (9. / 16.))
+            .group("voice-tile").relative().min_w(px(0.)).w(width).h(width * (9. / 16.))
             .flex_none().rounded(radius).overflow_hidden()
             .bg(colors.sidebar).border_2().border_color(colors.border)
             .cursor_pointer()
@@ -520,6 +701,7 @@ impl Workspace {
                     .child(div().min_w(px(0.)).truncate().child(name.clone()))
                     .child(video::live_badge(cx)),
             ))
+            .child(self.tile_actions(Pin::Screen(id.to_owned()), Some(id), cx))
     }
 
     pub(super) fn prefetch_voice_banners(&mut self, cx: &mut Context<Self>) {
@@ -653,7 +835,14 @@ impl Workspace {
             let target = ProfileTarget::new(user.clone(), server.as_deref());
             let workspace = workspace.clone();
             let channel = channel.clone();
-            Item::new(label).on_click(move |_, window, cx: &mut App| {
+            let icon = match action {
+                ParticipantAction::Profile => crate::server_icons::PEOPLE,
+                ParticipantAction::ToggleMicrophone => crate::server_icons::MIC,
+                ParticipantAction::ToggleSound | ParticipantAction::ToggleParticipantSound => crate::server_icons::HEADPHONES,
+                ParticipantAction::Disconnect => crate::server_icons::CALL_END,
+                ParticipantAction::CopyId => crate::server_icons::ID,
+            };
+            Item::new(label).symbol(icon).on_click(move |_, window, cx: &mut App| {
                 let target = target.clone();
                 let channel = channel.clone();
                 let workspace = workspace.clone();
@@ -754,10 +943,10 @@ impl Workspace {
                 )
             })
             .when_some(volume_slider, |menu, slider| {
-                menu.item(Item::slider(tr("voice.participant_volume_label"), slider))
+                menu.item(Item::slider(tr("voice.participant_volume_label"), slider).symbol(crate::server_icons::MIC))
             })
             .when_some(screen_slider, |menu, slider| {
-                menu.item(Item::slider(tr("voice.screen_volume_label"), slider))
+                menu.item(Item::slider(tr("voice.screen_volume_label"), slider).symbol(crate::server_icons::MONITOR))
             })
             .separator()
             .item(item(
@@ -864,6 +1053,19 @@ fn crop_stage_banner(image: Arc<RenderImage>) -> Option<Arc<RenderImage>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_respects_short_windows_and_balances_rows() {
+        for (width, height, count) in [(1600., 500., 1), (1024., 700., 3), (810., 450., 4), (400., 600., 2)] {
+            let (cols, tile) = fitted_grid(width, height, count);
+            let rows = count.div_ceil(cols);
+            assert!(tile * cols as f32 + TILE_GAP * (cols - 1) as f32 <= width - 2. * STAGE_PADDING);
+            assert!(tile * 9. / 16. * rows as f32 + TILE_GAP * (rows - 1) as f32 <= height - 2. * STAGE_PADDING);
+        }
+        assert_eq!(fitted_grid(1024., 700., 3).0, 2);
+        assert!(fitted_grid(810., 450., 80).1 >= MIN_TILE_WIDTH);
+        assert_eq!(fitted_grid(710., 0., 2), stage_grid(710., 2));
+    }
 
     #[test]
     fn two_participants_use_the_available_stage_width() {

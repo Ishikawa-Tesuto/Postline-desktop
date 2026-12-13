@@ -1061,7 +1061,7 @@ impl Workspace {
                                 canvas.rounded(radius)
                                     .bg(themes::surface_for(themes::Surface::Canvas, preview_document, preview_dark))
                                     .text_color(preview_style.color("text"))
-                                    .p(px(8.).max(px(preview_scene::corner_inset(f32::from(radius)))))
+                                    .p(px(8.).max(px(crate::ui::corner_inset(f32::from(radius)))))
                             })
                             .child(sample),
                     ),

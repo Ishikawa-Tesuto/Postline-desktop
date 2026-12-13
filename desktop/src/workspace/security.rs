@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{div, px, AppContext, Context, IntoElement, SharedString, Window};
 use gpui_component::{
-    button::ButtonVariants, input::InputState, tooltip::Tooltip, Disableable, Icon, IconName, Theme,
+    button::ButtonVariants, input::InputState, Disableable, Icon, IconName, Theme,
 };
 use postline_core::{auth_error_code, is_unauthorized, Server, Session, SessionDetails};
 
@@ -1336,7 +1336,7 @@ impl Workspace {
             .child(
                 div()
                     .id(SharedString::from(format!("session-details-{id}")))
-                    .tooltip(move |window, cx| Tooltip::new(times.clone()).build(window, cx))
+                    .tooltip(move |window, cx| crate::ui::popup::tooltip(times.clone(), window, cx))
                     .flex_1()
                     .min_w(px(0.))
                     .flex()

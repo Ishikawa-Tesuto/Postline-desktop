@@ -74,6 +74,7 @@ pub(super) enum ModalContent {
     RulesChannel,
     Search,
     EmbedEditor,
+    CameraPreview(super::voice::video::CameraPreview),
     ScreenPicker(super::voice::video::ScreenPicker),
     ThemeWorkshop,
     ServerSettings(ServerSettings),
@@ -309,6 +310,8 @@ pub(super) fn settings_card(
         .min_w(px(0.))
         .flex()
         .flex_col()
+        .flex_shrink_0()
+        .overflow_hidden()
         .gap_3()
         .p_4()
         .rounded(crate::appearance::themes::ThemeLibrary::frame_radius(cx, theme.radius))
@@ -339,6 +342,13 @@ pub(super) fn settings_card(
 /// The result is a definite logical-pixel width for scrollable content.
 pub(super) fn modal_inner_width(window: &Window, nominal_width: f32) -> f32 {
     modal_inner_width_for(f32::from(window.viewport_size().width), f32::from(window.rem_size()), nominal_width)
+}
+
+// The workshop changes the active rem size while it is open. Measure its
+// frame and its contents in the same logical pixels across theme switches.
+pub(super) const WORKSHOP_WIDTH: f32 = 1280.;
+pub(super) fn workshop_inner_width(window: &Window) -> f32 {
+    modal_inner_width_for(f32::from(window.viewport_size().width), 16., WORKSHOP_WIDTH)
 }
 
 fn modal_inner_width_for(viewport: f32, rem: f32, nominal: f32) -> f32 {
@@ -661,6 +671,7 @@ impl Workspace {
             ModalContent::EmbedEditor => self
                 .embed_editor_body(modal_inner_width(window, 940.), window, cx)
                 .into_any_element(),
+            ModalContent::CameraPreview(preview) => self.camera_preview_body(preview, cx).into_any_element(),
             ModalContent::ScreenPicker(picker) => self.screen_picker_body(picker, cx).into_any_element(),
             ModalContent::ServerAction => self.server_action_body(cx).into_any_element(),
             ModalContent::RulesChannel => self.rules_channel_body(cx).into_any_element(),
@@ -702,6 +713,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let modal = self.modal.as_ref()?;
+        let workshop = self.artwork.is_none() && matches!(modal.content, ModalContent::ThemeWorkshop);
         let framed = self.artwork.is_none()
             && match &modal.content {
                 ModalContent::Layout(dialog) => dialog.editing_existing(),
@@ -710,6 +722,7 @@ impl Workspace {
                 | ModalContent::Search
                 | ModalContent::Settings(_)
                 | ModalContent::EmbedEditor
+                | ModalContent::CameraPreview(_)
                 | ModalContent::ScreenPicker(_)
                 | ModalContent::ThemeWorkshop
                 | ModalContent::Proxy
@@ -730,8 +743,9 @@ impl Workspace {
             (tr("settings.image_editor"), 500.0, 510.0)
         } else {
             match &modal.content {
-                ModalContent::ThemeWorkshop => (tr(if self.theme_workshop_editing() { "themes.gallery.editor_title" } else { "settings.theme_workshop" }), 1280.0, 820.0),
+                ModalContent::ThemeWorkshop => (tr(if self.theme_workshop_editing() { "themes.gallery.editor_title" } else { "settings.theme_workshop" }), WORKSHOP_WIDTH, 820.0),
                 ModalContent::EmbedEditor => ("Embed", 940.0, 680.0),
+                ModalContent::CameraPreview(_) => (tr("voice.preview"), 600., 490.),
                 ModalContent::ScreenPicker(_) => (tr("voice.screen_picker.title"), 600.0, if cfg!(any(target_os = "linux", target_os = "windows")) { 560.0 } else { 460.0 }),
                 ModalContent::Search => (tr("common.advanced_search"), 940.0, 690.0),
                 ModalContent::ServerAction => match self.server_action {
@@ -806,6 +820,7 @@ impl Workspace {
             .items_center()
             .justify_center()
             .p_4()
+            .when(workshop, |layer| layer.p(px(16.)))
             .key_context(MODAL_CONTEXT)
             .track_focus(&focus)
             .tab_group()
@@ -833,7 +848,7 @@ impl Workspace {
                     // The chooser has no default action. Do not send a message
                     // or submit a stale server form behind the modal.
                     cx.stop_propagation();
-                } else if matches!(view.modal.as_ref().map(|modal| &modal.content), Some(ModalContent::ScreenPicker(_))) {
+                } else if matches!(view.modal.as_ref().map(|modal| &modal.content), Some(ModalContent::CameraPreview(_) | ModalContent::ScreenPicker(_))) {
                     // A source must be explicitly confirmed, never start capture on a global Enter.
                     cx.stop_propagation();
                 } else if matches!(view.modal.as_ref().map(|modal| &modal.content), Some(ModalContent::ServerRemoval(_))) {
@@ -884,6 +899,7 @@ impl Workspace {
             .id("modal-frame")
             .w(rems(width / 16.0))
             .when(!fit_server_content, |panel| panel.h(rems(height / 16.0)))
+            .when(workshop, |panel| panel.w(px(width)).h(px(height)))
             .when(fit_server_content, |panel| panel.flex().flex_col())
             .text_base()
             .relative()
@@ -891,7 +907,7 @@ impl Workspace {
             .overflow_hidden()
             .bg(crate::appearance::wallpaper::Region::Dialog.tint(colors.background, cx))
             .map(|mut frame| {
-                let stroke = Some(rems(1.0 / 16.0).into());
+                let stroke = Some(if workshop { px(1.).into() } else { rems(1.0 / 16.0).into() });
                 let edges = &mut frame.style().border_widths;
                 edges.top = stroke;
                 edges.right = stroke;
@@ -969,6 +985,7 @@ impl Workspace {
                             .min_h(px(0.0))
                             .when(!framed, |content| content.overflow_y_scroll())
                             .p_4()
+                            .when(workshop, |content| content.p(px(16.)).overflow_hidden())
                             .children(self.artwork_error.iter().map(|error| {
                                 div()
                                     .mb_2()
@@ -976,7 +993,7 @@ impl Workspace {
                                     .text_color(colors.danger)
                                     .child(error.clone())
                             }))
-                            .child(div().w(px(modal_inner_width(window, width)))
+                            .child(div().w(px(if workshop { workshop_inner_width(window) } else { modal_inner_width(window, width) }))
                                 .min_w(px(0.))
                                 .when(framed, |content| content.flex_1().min_h(px(0.)).flex().flex_col())
                                 .when(!framed, |content| content.flex_shrink_0())
@@ -1989,8 +2006,7 @@ impl Render for ProfileCard {
                                     .left(px(8.))
                                     .bottom(px(8.))
                                     .tooltip(move |window, cx| {
-                                        gpui_component::tooltip::Tooltip::new(label)
-                                            .build(window, cx)
+                                        crate::ui::popup::tooltip(label, window, cx)
                                     })
                             })),
                     ),
@@ -2086,7 +2102,7 @@ impl Render for ProfileCard {
                                     .text_sm().when_some(font, |node, font| node.text_size(font * 0.875))
                                     .child(if badge.icon.is_empty() { "✦".to_owned() } else { badge.icon.clone() })
                                     .tooltip(move |window, cx| {
-                                        gpui_component::tooltip::Tooltip::new(title.clone()).build(window, cx)
+                                        crate::ui::popup::tooltip(title.clone(), window, cx)
                                     })
                             }))
                     })),

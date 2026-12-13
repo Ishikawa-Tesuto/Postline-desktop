@@ -1,4 +1,5 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::VecDeque, future::Future, sync::Arc, time::Duration};
+use tokio::{runtime::Handle, task::JoinHandle};
 
 use postline_core::Media;
 
@@ -50,28 +51,39 @@ async fn play(bytes: Arc<Vec<u8>>) -> bool {
     finished
 }
 
-impl Workspace {
-    pub(super) fn play_voice_cue(&mut self, cue: Cue) {
-        if let Some(queue) = &self.voice.cue_playback {
-            match queue.try_send(cue) {
-                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => return,
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(cue)) => self.start_voice_cues(cue),
+// Each libmpv worker has its own output stream. Keep handles only for sounds
+// already playing, never a backlog of events to replay after a busy call.
+const MAX_ACTIVE_CUES: usize = 6;
+
+#[derive(Default)]
+pub(super) struct CuePlayback {
+    active: VecDeque<JoinHandle<bool>>,
+}
+
+impl CuePlayback {
+    fn start(&mut self, runtime: &Handle, sound: impl Future<Output = bool> + Send + 'static) {
+        self.active.retain(|task| !task.is_finished());
+        if self.active.len() == MAX_ACTIVE_CUES {
+            if let Some(oldest) = self.active.pop_front() {
+                oldest.abort();
             }
-        } else {
-            self.start_voice_cues(cue);
+        }
+        self.active.push_back(runtime.spawn(sound));
+    }
+}
+
+impl Drop for CuePlayback {
+    fn drop(&mut self) {
+        for task in &self.active {
+            task.abort();
         }
     }
+}
 
-    fn start_voice_cues(&mut self, first: Cue) {
-        let (sender, mut receiver) = tokio::sync::mpsc::channel::<Cue>(4);
-        self.voice.cue_playback = Some(sender);
-        self.runtime.spawn(async move {
-            let mut cue = first;
-            loop {
-                if !play(Arc::new(cue.bytes().to_vec())).await { break; }
-                let Some(next) = receiver.recv().await else { break; };
-                cue = next;
-            }
+impl Workspace {
+    pub(super) fn play_voice_cue(&mut self, cue: Cue) {
+        self.voice.cue_playback.start(&self.runtime, async move {
+            play(Arc::new(cue.bytes().to_vec())).await
         });
     }
 
@@ -93,5 +105,51 @@ impl Workspace {
                 tokio::time::sleep(Duration::from_millis(1_200)).await;
             }
         }).abort_handle());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_cues_start_while_previous_sounds_are_still_playing() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let mut playback = CuePlayback::default();
+            let mut playing = Vec::new();
+            for _ in 0..=MAX_ACTIVE_CUES {
+                let (started, ready) = tokio::sync::oneshot::channel();
+                playback.start(runtime.handle(), async move {
+                    let _ = started.send(());
+                    std::future::pending().await
+                });
+                tokio::time::timeout(Duration::from_secs(1), ready).await.unwrap().unwrap();
+                playing.push(playback.active.back().unwrap().abort_handle());
+            }
+            tokio::task::yield_now().await;
+            assert_eq!(playback.active.len(), MAX_ACTIVE_CUES);
+            assert!(playing[0].is_finished());
+            assert!(playing[1..].iter().all(|task| !task.is_finished()));
+            drop(playback);
+            tokio::task::yield_now().await;
+            assert!(playing.iter().all(|task| task.is_finished()));
+        });
+    }
+
+    #[test]
+    #[ignore = "requires libmpv; uses the timed null output"]
+    fn overlapping_wav_cues_reach_eof() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let mut playback = CuePlayback::default();
+            for cue in [Cue::Join, Cue::Mute, Cue::Unmute] {
+                playback.start(runtime.handle(), play(Arc::new(cue.bytes().to_vec())));
+            }
+            assert_eq!(playback.active.len(), 3);
+            while let Some(task) = playback.active.pop_front() {
+                assert!(task.await.unwrap());
+            }
+        });
     }
 }

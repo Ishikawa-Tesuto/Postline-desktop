@@ -175,7 +175,9 @@ impl Workspace {
                     .py_2()
                     .text_xs()
                     .text_color(colors.muted_foreground)
-                    .child(if detail.is_none() {
+                    .child(if detail.is_none() && crate::appearance::themes::bash::active(cx) {
+                        format!("$ who  [{count}]")
+                    } else if detail.is_none() {
                         crate::locale::tf!(
                             "app.members_2",
                             count = crate::locale::number(count as u64)
@@ -279,6 +281,7 @@ fn member_row(
     avatar: super::people::PersonAvatar,
     cx: &App,
 ) -> gpui::Stateful<gpui::Div> {
+    let bash = crate::appearance::themes::bash::active(cx);
     let menu_view = view.clone();
     let menu_target = target.clone();
     div().id(SharedString::from(format!("member-menu-{}", target.user))).w_full().on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
@@ -298,14 +301,16 @@ fn member_row(
                 .gap_2()
                 .w_full()
                 .min_w(px(0.0))
-                .child(
+                .child(if bash {
+                    crate::appearance::themes::bash::presence(status, cx)
+                } else {
                     div().relative().flex_shrink_0().child(avatar).child(
                         super::people::presence_indicator(status, px(10.), cx)
                             .absolute()
                             .bottom_0()
                             .left_0(),
-                    ),
-                )
+                    )
+                })
                 .child(
                     div()
                         .min_w(px(0.0))
@@ -314,7 +319,8 @@ fn member_row(
                         .child(name.to_owned()),
                 )
                 .when(owner, |row| {
-                    row.child(div().flex_shrink_0().child(super::people::owner_badge(cx)))
+                    if bash { row.child(div().text_color(Theme::global(cx).colors.primary).child("[*]")) }
+                    else { row.child(div().flex_shrink_0().child(super::people::owner_badge(cx))) }
                 }),
         )
         .tooltip(name.to_owned())
@@ -343,7 +349,7 @@ impl Workspace {
         let id = target.user.clone();
         let action = |label, run: fn(&mut Workspace, super::profiles::ProfileTarget, &mut Window, &mut Context<Workspace>)| {
             let weak = weak.clone(); let target = target.clone();
-            Item::new(label).on_click(move |_, window, cx| {
+            Item::new(label).symbol(crate::server_icons::CHAT).on_click(move |_, window, cx| {
                 let weak = weak.clone(); let target = target.clone();
                 window.defer(cx, move |window, cx| {
                     let _ = weak.update(cx, |view, cx| {

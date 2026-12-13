@@ -186,6 +186,7 @@ fn preview_frame(
         .child(match preview {
             Some(preview) => img(preview.image.clone())
                 .size_full()
+                .rounded(Theme::global(cx).radius)
                 .object_fit(ObjectFit::Contain)
                 .into_any_element(),
             None => div()
@@ -1000,6 +1001,7 @@ impl Workspace {
                 .border_1()
                 .border_color(if active { colors.ring } else { colors.border })
                 .rounded(Theme::global(cx).radius)
+                .overflow_hidden()
                 .child(preview_frame(preview, px(106.), cx))
                 .child(div().truncate().child(title))
                 .child(

@@ -826,6 +826,7 @@ impl RenderOnce for EmbedCard {
             .min_w(px(0.))
             .p_3()
             .border_l_4()
+            .overflow_hidden()
             .rounded(Theme::global(cx).radius)
             .map(|mut d| {
                 d.style().border_color = Some(rgb(card.color.unwrap_or(0x9c859b)).into());

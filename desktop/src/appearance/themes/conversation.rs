@@ -15,10 +15,11 @@ pub(crate) enum ConversationDesign {
     Prism,
     Ledger,
     Atelier,
+    Bash,
 }
 
 impl ConversationDesign {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Classic,
         Self::Notebook,
         Self::Glass,
@@ -28,10 +29,12 @@ impl ConversationDesign {
         Self::Prism,
         Self::Ledger,
         Self::Atelier,
+        Self::Bash,
     ];
 
     pub fn label(self) -> &'static str {
         tr(match self {
+            Self::Bash => "themes.design.bash",
             Self::Classic => "themes.design.classic",
             Self::Notebook => "themes.design.notebook",
             Self::Glass => "themes.design.glass",
@@ -49,11 +52,13 @@ impl ConversationDesign {
     }
 
     pub fn time_column(self) -> bool {
-        matches!(self, Self::Console | Self::Ledger)
+        matches!(self, Self::Console | Self::Ledger | Self::Bash)
     }
 
     pub fn clock_width(self) -> f32 {
-        if self == Self::Console {
+        if self == Self::Bash {
+            72.
+        } else if self == Self::Console {
             58.
         } else {
             42.
@@ -61,7 +66,9 @@ impl ConversationDesign {
     }
 
     pub fn time_format(self) -> &'static str {
-        if self == Self::Console {
+        if self == Self::Bash {
+            "[%H:%M:%S]"
+        } else if self == Self::Console {
             "%H:%M:%S"
         } else {
             "%H:%M"
@@ -108,6 +115,7 @@ impl ConversationDesign {
                 .bg(accent.opacity(0.38))
         };
         match self {
+            Self::Bash => row.child(badge.text_color(accent).child(format!("---[ {label} ]---"))),
             Self::Console => row
                 .justify_start()
                 .child(badge.text_color(accent).child(format!("[ {label} ]")))
@@ -231,6 +239,13 @@ impl ConversationDesign {
     pub fn composer(self, bar: Div, accent: Hsla, border: Hsla, scale: f32) -> Div {
         match self {
             Self::Notebook => bar.border_b_2().border_color(accent),
+            Self::Bash => bar.border_1().border_color(border).child(
+                div()
+                    .flex_shrink_0()
+                    .line_height(px(30. * scale))
+                    .text_color(accent)
+                    .child("$_"),
+            ),
             Self::Console => bar.border_l_2().border_color(accent).child(
                 div()
                     .text_color(accent)
@@ -287,7 +302,7 @@ impl ConversationDesign {
                 .right(gpui::relative(0.08))
                 .bottom(px(scale))
                 .h(px(scale.max(1.))),
-            Self::Glass => return row,
+            Self::Glass | Self::Bash => return row,
             Self::Prism => marker
                 .left(gpui::relative(0.1))
                 .right(gpui::relative(0.1))

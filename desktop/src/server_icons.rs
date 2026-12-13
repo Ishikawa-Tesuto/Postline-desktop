@@ -217,6 +217,12 @@ pub(crate) const FIT: &str = "rail/fit.svg";
 pub(crate) const REPLY: &str = "rail/reply.svg";
 pub(crate) const ID: &str = "rail/id.svg";
 pub(crate) const EYE: &str = "rail/eye.svg";
+pub(crate) const STICKER: &str = "rail/sticker.svg";
+pub(crate) const EMOJI: &str = "rail/emoji.svg";
+pub(crate) const PLUGIN: &str = "rail/plugin.svg";
+pub(crate) const MUTE: &str = "rail/mute.svg";
+pub(crate) const CLOCK: &str = "rail/clock.svg";
+pub(crate) const FOLDER: &str = "rail/folder.svg";
 pub(crate) const CROWN: &str = "rail/crown.svg";
 
 pub(crate) const CAMERA: &str = "rail/camera.svg";
@@ -233,6 +239,8 @@ pub(crate) struct RailAssets;
 impl AssetSource for RailAssets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         let asset = match path {
+            "icons/chevron-up.svg" => include_bytes!("rail/chevron-up.svg").as_slice(),
+            "icons/chevron-down.svg" => include_bytes!("rail/chevron-down.svg").as_slice(),
             MORE => include_bytes!("rail/more.svg").as_slice(),
             EDIT => include_bytes!("rail/edit.svg").as_slice(),
             EMBED => include_bytes!("rail/embed.svg").as_slice(),
@@ -278,6 +286,12 @@ impl AssetSource for RailAssets {
             REPLY => include_bytes!("rail/reply.svg").as_slice(),
             ID => include_bytes!("rail/id.svg").as_slice(),
             EYE => include_bytes!("rail/eye.svg").as_slice(),
+            STICKER => include_bytes!("rail/sticker.svg").as_slice(),
+            EMOJI => include_bytes!("rail/emoji.svg").as_slice(),
+            PLUGIN => include_bytes!("rail/plugin.svg").as_slice(),
+            MUTE => include_bytes!("rail/mute.svg").as_slice(),
+            CLOCK => include_bytes!("rail/clock.svg").as_slice(),
+            FOLDER => include_bytes!("rail/folder.svg").as_slice(),
             CROWN => include_bytes!("rail/crown.svg").as_slice(),
             CAMERA => include_bytes!("rail/camera.svg").as_slice(),
             MONITOR => include_bytes!("rail/monitor.svg").as_slice(),
@@ -320,6 +334,12 @@ impl AssetSource for RailAssets {
             REPLY,
             ID,
             EYE,
+            STICKER,
+            EMOJI,
+            PLUGIN,
+            MUTE,
+            CLOCK,
+            FOLDER,
             CROWN,
             TRASH,
             PAPERCLIP,

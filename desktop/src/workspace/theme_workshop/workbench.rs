@@ -115,7 +115,7 @@ impl Workspace {
             });
         };
         let child = Menu::build(window, cx, |menu, _, _| {
-            menu.inline().item(Item::new(tr("themes.sample_action")).on_click(action))
+            menu.inline().item(Item::new(tr("themes.sample_action")).symbol(crate::server_icons::CHAT).on_click(action))
         });
         let weak = cx.weak_entity();
         let menu = Menu::build(window, cx, |menu, _, _| {
@@ -130,8 +130,8 @@ impl Workspace {
                             });
                         }),
                 )
-                .item(Item::new(tr("themes.checked_item")).checked(true))
-                .item(Item::new(tr("themes.unavailable")).disabled(true))
+                .item(Item::new(tr("themes.checked_item")).symbol(crate::server_icons::EYE).checked(true))
+                .item(Item::new(tr("themes.unavailable")).symbol(crate::server_icons::SHIELD).disabled(true))
                 .item(Item::submenu(tr("themes.more"), child))
                 .separator()
                 .item(Item::new(tr("common.delete_2")).danger(true))
@@ -247,7 +247,9 @@ impl Workspace {
                 .child(div().text_xs().text_color(style.color("muted")).child(crate::locale::tf!("themes.clicks", count = crate::locale::number(count as u64)))))
             .child(ui::toggle_with_style("bench-toggle",tr("themes.a_switch_with_a_long_label_text_wraps_and_the_entire_row_stays_clickable"),bench.checked,cx,Some(style))
                 .preview(state).debug_selector(||"bench-toggle".into()).on_click(cx.listener(|view,_,_,cx|{view.theme_workshop.bench.checked=!view.theme_workshop.bench.checked;cx.notify();})))
-            .child(div().flex().flex_wrap().gap_1().p_1().bg(style.color("panel")).rounded(style.radius())
+            .child(div().flex().flex_wrap().gap_1().overflow_hidden()
+                .p(px(4.).max(px(crate::ui::corner_inset(f32::from(style.radius())))))
+                .bg(style.color("panel")).rounded(style.radius())
                 .children([tr("themes.overview"),tr("common.members"),tr("common.permissions_2")].into_iter().enumerate().map(|(index, label)|
                     ui::Button::new(("bench-tabs", index)).preview_style(style).label(label).ghost().selected(bench.tab == index)
                         .on_click(cx.listener(move |view,_,_,cx| { view.theme_workshop.bench.tab=index; cx.notify(); })))))

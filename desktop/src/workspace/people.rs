@@ -478,7 +478,6 @@ pub(super) fn presence_indicator_with_style(status: &str, size: Pixels, style: c
 /// Shared owner marker for members and the theme workbench.
 pub(super) fn owner_badge(cx: &gpui::App) -> impl gpui::IntoElement {
     use gpui::prelude::*;
-    use gpui_component::tooltip::Tooltip;
     let theme = gpui_component::Theme::global(cx);
     let background = theme.colors.sidebar;
     let accent = crate::appearance::owner_accent(background.into());
@@ -495,7 +494,7 @@ pub(super) fn owner_badge(cx: &gpui::App) -> impl gpui::IntoElement {
                 .size(gpui::px(18.))
                 .text_color(accent),
         )
-        .tooltip(|window, cx| Tooltip::new(crate::locale::tr("members.owner")).build(window, cx))
+        .tooltip(|window, cx| crate::ui::popup::tooltip(crate::locale::tr("members.owner"), window, cx))
 }
 
 #[cfg(test)]

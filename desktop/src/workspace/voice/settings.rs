@@ -7,6 +7,7 @@ use std::{
 
 use gpui::{div, prelude::*, px, Context, Entity, Pixels, Point, Window};
 use gpui_component::slider::{Slider, SliderEvent, SliderState, SliderValue};
+use gpui_component::button::ButtonVariants;
 use gpui_component::{Disableable, Icon, IconName, Selectable, Theme};
 use livekit::webrtc::audio_source::AudioSourceOptions;
 use livekit::rtc_engine::lk_runtime::LkRuntime;
@@ -702,6 +703,20 @@ pub(super) struct VoiceSettings {
 }
 
 impl VoiceSettings {
+    pub(super) fn quality_label(&self) -> &'static str {
+        if self.reconnecting {
+            tr("voice.connection_reconnecting")
+        } else {
+            tr(match self.connection_quality {
+                Some(ConnectionQuality::Excellent) => "voice.connection_excellent",
+                Some(ConnectionQuality::Good) => "voice.connection_good",
+                Some(ConnectionQuality::Poor) => "voice.connection_poor",
+                Some(ConnectionQuality::Lost) => "voice.connection_lost",
+                None => "voice.connection_unavailable",
+            })
+        }
+    }
+
     fn busy(&self, phase: Phase) -> bool {
         self.switching || self.applying_processing || self.microphone_test.active() || phase == Phase::Connecting
     }
@@ -997,6 +1012,32 @@ impl Workspace {
         }
     }
 
+    pub(super) fn device_arrow(&self, input: bool, cx: &Context<Self>) -> impl IntoElement {
+        let (id, label, direction) = if input {
+            ("mic-route", tr("voice.input_device"), Direction::Input)
+        } else {
+            ("output-route", tr("voice.output_device"), Direction::Output)
+        };
+        let state = &self.voice.settings;
+        let route = if input { &state.routes.input } else { &state.routes.output };
+        let current = route.as_ref().map(|device| device.name.clone())
+            .unwrap_or_else(|| state.devices.system_label(direction));
+        let index = usize::from(!input);
+        let warning = state.error.as_deref().or(state.warnings[index].as_deref())
+            .or_else(|| state.deferred_default[index].then(|| tr("voice.default_after_reconnect")));
+        let mut hint = format!("{label} · {current}");
+        if let Some(message) = warning { hint.push_str(&format!(" · {message}")); }
+        crate::ui::controls::Button::new(id).ghost().compact().p_0()
+            .w(px(20.)).h(px(32.)).flex_shrink_0()
+            .tooltip(hint)
+            .when(warning.is_some(), |button| button.text_color(Theme::global(cx).colors.danger))
+            .disabled(self.voice.phase != Phase::Connected || self.voice.settings.busy(self.voice.phase))
+            .child(Icon::new(IconName::ChevronUp).size(px(14.)))
+            .on_click(cx.listener(move |view, event, window, cx| {
+                view.show_voice_device_menu(direction, controls::menu_position(event), window, cx);
+            }))
+    }
+
     fn show_voice_device_menu(
         &mut self,
         direction: Direction,
@@ -1004,11 +1045,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(modal) = &self.modal else { return; };
-        if !matches!(&modal.content, ModalContent::Settings(SettingsTab::VoiceVideo)) {
-            return;
-        }
-        let sequence = modal.sequence;
+        let sequence = match &self.modal {
+            Some(modal) if matches!(modal.content, ModalContent::Settings(SettingsTab::VoiceVideo)) => Some(modal.sequence),
+            None if self.voice.phase == Phase::Connected => None,
+            _ => return,
+        };
+        let generation = self.voice.generation;
         let state = &self.voice.settings;
         let (devices, saved) = match direction {
             Direction::Input => (&state.devices.input, &state.preferences.input),
@@ -1019,7 +1061,7 @@ impl Workspace {
             .chain(devices.iter().filter(|device| !device.system_default()).cloned().map(Some));
         let weak = cx.weak_entity();
         let menu = Menu::build(window, cx, |menu, _, _| {
-            options.fold(menu.min_w(px(240.)), |menu, device| {
+            let menu = options.fold(menu.min_w(px(240.)), |menu, device| {
                 let selected = match device.as_ref() {
                     None => saved.is_none(),
                     Some(device) => resolved_saved == Some(device),
@@ -1032,15 +1074,22 @@ impl Workspace {
                     } else { device.name.clone() },
                 );
                 let weak = weak.clone();
-                menu.item(Item::new(name).checked(selected).disabled(ambiguous).on_click(move |_, window, cx| {
+                menu.item(Item::new(name).symbol(match direction {
+                    Direction::Input => crate::server_icons::MIC,
+                    Direction::Output => crate::server_icons::HEADPHONES,
+                }).checked(selected).disabled(ambiguous).on_click(move |_, window, cx| {
                     let weak = weak.clone();
                     let change = DeviceChange { direction, device: device.clone() };
                     window.defer(cx, move |window, cx| {
                         let _ = weak.update(cx, |view, cx| {
-                            let still_open = view.modal.as_ref().is_some_and(|modal| {
-                                modal.sequence == sequence
-                                    && matches!(&modal.content, ModalContent::Settings(SettingsTab::VoiceVideo))
-                            });
+                            let still_open = match sequence {
+                                Some(sequence) => view.modal.as_ref().is_some_and(|modal| {
+                                    modal.sequence == sequence && !modal.is_closing()
+                                        && matches!(modal.content, ModalContent::Settings(SettingsTab::VoiceVideo))
+                                }),
+                                None => view.modal.is_none() && view.voice.phase == Phase::Connected
+                                    && view.voice.generation == generation,
+                            };
                             if still_open {
                                 view.dismiss_context_menu_now(window, cx);
                                 view.set_voice_device(change, cx);
@@ -1048,7 +1097,20 @@ impl Workspace {
                         });
                     });
                 }))
-            })
+            });
+            if sequence.is_some() { return menu; }
+            menu.separator().item(Item::new(tr("common.refresh")).disabled(state.refreshing)
+                .on_click(move |_, window, cx| {
+                    let weak = weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            if view.voice.generation == generation && view.voice.phase == Phase::Connected {
+                                view.dismiss_context_menu_now(window, cx);
+                                view.refresh_voice_devices(cx);
+                            }
+                        });
+                    });
+                }))
         });
         self.show_context_menu(MenuKind::VoiceDevices { input: matches!(direction, Direction::Input) }, menu, position, window, cx);
     }
@@ -1074,6 +1136,7 @@ impl Workspace {
         div().flex().flex_col().flex_grow().flex_shrink().flex_basis(px(220.)).min_w(px(0.)).gap_1()
             .child(div().text_xs().text_color(colors.muted_foreground).child(title))
             .child(controls::row_button(key)
+                .tooltip(selected_name.clone())
                 .w_full()
                 .justify_start()
                 .border_1()
@@ -1104,16 +1167,9 @@ impl Workspace {
         let level = if self.voice.phase == Phase::Connected && !self.voice.microphone_muted && !state.reconnecting {
             state.input_level
         } else { state.microphone_test.recording_level() };
-        let quality = if state.reconnecting {
-            tr("voice.connection_reconnecting")
-        } else {
-            tr(match state.connection_quality {
-                Some(ConnectionQuality::Excellent) => "voice.connection_excellent",
-                Some(ConnectionQuality::Good) => "voice.connection_good",
-                Some(ConnectionQuality::Poor) => "voice.connection_poor",
-                Some(ConnectionQuality::Lost) => "voice.connection_lost",
-                None => "voice.connection_unavailable",
-            })
+        let quality = match self.voice.network {
+            Some(sample) => format!("{} · {}", state.quality_label(), sample.label()),
+            None => state.quality_label().to_owned(),
         };
         let radius = Theme::global(cx).radius.min(px(5.));
         div().w_full().min_w(px(0.)).flex().flex_col().gap_4()
@@ -1156,7 +1212,7 @@ impl Workspace {
                         .child(div().w(px(48.)).flex_shrink_0().text_sm().text_right()
                             .child(format!("{output_volume}%"))))))
             .child(self.microphone_test_body(cx))
-            .child(settings_card(tr("voice.video"), Some(tr("voice.video_controls_hint")), cx))
+            .child(settings_card(tr("voice.video"), Some(if self.voice.phase == Phase::Connected { tr("voice.video_connected_hint") } else { tr("voice.video_controls_hint") }), cx))
             .child(settings_card(tr("voice.speech_threshold"), Some(tr("voice.speech_threshold_hint")), cx)
                 .child(div().flex().flex_col().gap_1().w_full().min_w(px(0.))
                     .child(div().flex().items_center().justify_between().gap_2().flex_wrap()

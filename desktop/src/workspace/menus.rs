@@ -27,7 +27,7 @@ pub(super) enum MenuKind {
 #[derive(PartialEq, Eq)]
 pub(super) enum PopupTrigger {
     Context(MenuKind),
-    ChatPicker(super::media_player::Surface, Option<u64>),
+    ChatPicker(super::media_player::Surface, Option<u64>, bool),
     Profile(bool),
 }
 
@@ -114,7 +114,7 @@ impl Workspace {
         let account = self.account_revision;
         let server = self.server_revision;
         let channel = self.channel_revision;
-        Item::new(crate::locale::tr("common.profile")).on_click(move |_, window, cx| {
+        Item::new(crate::locale::tr("common.profile")).symbol(crate::server_icons::PEOPLE).on_click(move |_, window, cx| {
             let weak = weak.clone();
             let target = target.clone();
             window.defer(cx, move |window, cx| {
@@ -132,7 +132,7 @@ impl Workspace {
     }
 
     pub(super) fn copy_user_id_context_item(id: String) -> Item {
-        Item::new(crate::locale::tr("account_popup.copy_user_id"))
+        Item::new(crate::locale::tr("account_popup.copy_user_id")).symbol(crate::server_icons::ID)
             .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(id.clone())))
     }
 

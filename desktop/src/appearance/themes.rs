@@ -16,6 +16,7 @@ use std::{
 
 mod presets;
 pub(crate) mod aero;
+pub(crate) mod bash;
 mod conversation;
 pub(crate) use conversation::ConversationDesign;
 
@@ -932,6 +933,10 @@ fn variant(base: &ThemeConfig, document: &Document, dark: bool) -> ThemeConfig {
     config.radius = Some(g.radius.into());
     config.radius_lg = Some(g.large_radius.into());
     config.font_size = Some(g.font_size.into());
+    if g.design == ConversationDesign::Bash {
+        config.font_family = Some(bash::FONT.into());
+        config.mono_font_family = config.font_family.clone();
+    }
     config.shadow = Some(g.shadows);
     let colors = &mut config.colors;
     colors.background = Some(p.get("background").to_owned().into());
@@ -1250,7 +1255,7 @@ mod tests {
     fn all_builtin_ids_are_unique_and_immutable_and_can_be_reactivated() {
         let mut ids = std::collections::HashSet::new();
         let mut catalog = Catalog::default();
-        assert_eq!(builtins().len(), 9);
+        assert_eq!(builtins().len(), ConversationDesign::ALL.len());
         assert_eq!(builtins()[0], paper());
         assert_eq!(builtins()[1], aero());
         for document in builtins() {
@@ -1296,6 +1301,22 @@ mod tests {
         assert_eq!(library.effective_ref(), &custom);
         library.catalog.active = "missing".into();
         assert_eq!(library.effective_ref(), &paper());
+    }
+
+    #[test]
+    fn bash_uses_monospace_in_both_modes_without_changing_other_themes() {
+        let base = ThemeConfig::default();
+        let bash_doc = builtin("bash").unwrap();
+        assert_eq!(bash_doc.dark.get("background"), "#000000");
+        assert_eq!(bash_doc.dark.get("panel"), "#060606");
+        assert_eq!(bash_doc.dark.get("border"), "#293138");
+        let terminal = builtin("amber-terminal").unwrap();
+        for dark in [false, true] {
+            let config = variant(&base, &bash_doc, dark);
+            assert_eq!(config.font_family, Some(bash::FONT.into()));
+            assert_eq!(config.font_family, config.mono_font_family);
+            assert_eq!(variant(&base, &terminal, dark).font_family, base.font_family);
+        }
     }
 
     #[test]

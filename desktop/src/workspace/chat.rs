@@ -15,7 +15,6 @@ use gpui_component::{
     Selectable,
     button::ButtonVariants,
     input::{Enter, Input, InputState, Paste},
-    tooltip::Tooltip,
     Disableable, Theme,
 };
 use postline_core::{Channel, Message};
@@ -43,6 +42,11 @@ const BUBBLE_EDGE: f32 = 16.;
 const BUBBLE_AVATAR_COLUMN: f32 = 32.;
 const BUBBLE_AVATAR_GAP: f32 = 8.;
 const BUBBLE_MEDIA_PADDING: f32 = 12.;
+
+fn composer_text_height(height: f32, preview_open: bool) -> Pixels {
+    let reserved = if preview_open { 240. } else { 0. };
+    px((height * 0.55 - reserved).clamp(64., 510.))
+}
 
 fn bubble_width_limit(chat_width: Pixels, on_right: bool, fraction: f32) -> Pixels {
     let avatar_gutter = if on_right { 0. } else { BUBBLE_AVATAR_COLUMN + BUBBLE_AVATAR_GAP };
@@ -248,15 +252,13 @@ impl Workspace {
                     .gap_3()
                     .flex_1()
                     .min_w(px(0.0))
-                    .child(channel_title(voice_room.unwrap_or(channel)).font_weight(gpui::FontWeight::BOLD))
+                    .child(channel_title(voice_room.unwrap_or(channel), cx).font_weight(gpui::FontWeight::BOLD))
                     .children(channel.topic.as_ref().map(|topic| {
                         let text = topic.clone();
                         div()
                             .id("channel-topic")
                             .tooltip(move |window, cx| {
-                                Tooltip::new(text.clone())
-                                    .max_w(px(420.0))
-                                    .build(window, cx)
+                                crate::ui::popup::tooltip(text.clone(), window, cx)
                             })
                             .min_w(px(0.0))
                             .truncate()
@@ -304,7 +306,7 @@ impl Workspace {
                             )
                             .when_some(self.conversation_profile_target(), |header, target| {
                                 header.cursor_pointer()
-                                    .tooltip(move |window, cx| Tooltip::new(tr("common.profile")).build(window, cx))
+                                    .tooltip(move |window, cx| crate::ui::popup::tooltip(tr("common.profile"), window, cx))
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         if view.modal.is_none() && view.conversation_profile_target().as_ref() == Some(&target) {
                                             view.show_profile(target.clone(), window, cx);
@@ -341,12 +343,21 @@ impl Workspace {
                         ).disabled(self.call_button_disabled())
                             .on_click(cx.listener(|view, _, window, cx| view.start_direct_call(window, cx))))
                     })
+                    .when_some(voice_room, |tools, room| {
+                        let room = room.clone();
+                        tools.child(super::controls::icon_action(
+                            "voice-stage-chat", self.voice_chat_action(&room), crate::server_icons::CHAT,
+                        ).selected(self.voice_chat_open_for(&room))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.toggle_floating_voice_chat(room.clone(), window, cx);
+                            })))
+                    })
                     .when(voice_room.is_some() && !self.stream_view_valid(cx), |tools| tools.child(self.voice_fullscreen_button(window, cx)))
-                    .child(self.conversation_tools(width, window, cx)),
+                    .child(self.conversation_tools(if voice_room.is_some() { width - 44. } else { width }, window, cx)),
             )
     }
 
-    pub(super) fn chat(&self, width: f32, _window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn chat(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let area = div()
             .flex()
@@ -381,6 +392,9 @@ impl Workspace {
         if let Some(room) = voice_room {
             return area
                 .children(self.notice.iter().cloned().map(|text| notice(text, colors.danger)))
+                .when(self.voice.channel_id.as_deref() == Some(&room.id), |area| {
+                    area.children(self.voice.video_error.iter().cloned().map(|text| notice(text, colors.danger)))
+                })
                 .child(self.voice_stage(room, width, cx));
         }
 
@@ -398,7 +412,10 @@ impl Workspace {
                         .child(tr("messages.no_messages_yet")),
                 )
             })
-            .children(self.direct_call_shows_video(&channel.id).then(|| self.voice_video_panel(cx)).flatten())
+            .when(self.direct_call_shows_video(&channel.id), |area| {
+                area.children(self.voice_video_panel(cx))
+                    .children(self.voice.video_error.iter().cloned().map(|text| notice(text, colors.danger)))
+            })
             // The scrim blocks interaction with the history while its paint is
             // reused on frames driven by the modal.
             .child(if self.modal.is_some() {
@@ -422,7 +439,7 @@ impl Workspace {
                     .map(|text| notice(text, colors.danger)),
             )
             .child(self.outgoing_panel(&channel.id, HistoryView::Main, self.live, cx))
-            .child(self.composer(Surface::History, &channel.id, cx))
+            .child(self.composer(Surface::History, &channel.id, width, f32::from(window.viewport_size().height), cx))
     }
 
     /// Local outgoing messages are virtual history rows, not server messages.
@@ -512,10 +529,12 @@ impl Workspace {
         let bottom_state = state.clone();
         let drag_zones = super::history_drag::DragZones::default();
         let row_zones = drag_zones.clone();
-        let scrollbar = Scrollbar::vertical(&super::history::HistoryScrollbar(state.clone()))
+        let overlap = history.composer_overlap;
+        let scrollbar = Scrollbar::vertical(&super::history::HistoryScrollbar(state.clone(), overlap))
             .scrollbar_show(ScrollbarShow::Always);
+        let row_count = state.item_count();
         let timeline = list_with_width(state, move |index, width, _, cx| {
-            row_view.upgrade().and_then(|handle| {
+            let row = row_view.upgrade().and_then(|handle| {
                 let workspace = handle.read(cx);
                 let history = workspace.history(history_view);
                 match history.row(index)? {
@@ -536,7 +555,14 @@ impl Workspace {
                             row_view.clone(), edge_sample.clone(), cx))).into_any_element())
                     }
                 }
-            }).unwrap_or_else(|| div().into_any_element())
+            }).unwrap_or_else(|| div().into_any_element());
+            // GPUI excludes list padding from max_offset_for_scrollbar. Give
+            // the final row the inset so wheel, drag and thumb agree.
+            if index + 1 == row_count && overlap > px(0.) {
+                div().w_full().pb(overlap).child(row).into_any_element()
+            } else {
+                row
+            }
         }).flex_1().w_full();
 
         div().relative().flex().flex_col().flex_1().min_h(px(0.0)).w_full()
@@ -609,7 +635,10 @@ impl Workspace {
             .on_mouse_up_out(MouseButton::Middle, cx.listener(move |view, _, window, cx| {
                 view.finish_history_drag(history_view, window, cx);
             }))
-            .child(timeline)
+            // Extend only the paint area beneath the composer. Matching row
+            // padding keeps the last message and scroll range above the field.
+            .child(div().absolute().top_0().left_0().right_0().bottom(-overlap)
+                .flex().flex_col().child(timeline))
             .child(scrollbar)
             .child(self.history_wheel_mask(history_view, drag_zones, cx))
             .child(canvas(|_, _, _| {}, move |_, _, window, cx| {
@@ -737,9 +766,32 @@ impl Workspace {
         &self,
         surface: Surface,
         channel: &str,
+        width: f32,
+        height: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
+        let bash = crate::appearance::themes::bash::active(cx);
+        let add_attachment = |cx: &mut Context<Self>| super::controls::icon_action(
+                "compose-add",
+                tr("attachments.add"),
+                crate::server_icons::ADD,
+            )
+            .debug_selector(|| "compose-add".into())
+            .size(px(30.))
+            .min_w(px(30.))
+            .mt(px(3.))
+            .on_click(cx.listener(
+                move |view, event, window, cx| {
+                    view.open_composer_menu(
+                        surface,
+                        super::controls::menu_position(event),
+                        window,
+                        cx,
+                    )
+                },
+            ));
+
         let edit = self.editing_on(surface);
         let editing = edit.is_some();
         let pending = edit.is_some_and(|edit| edit.pending);
@@ -764,7 +816,21 @@ impl Workspace {
         let can_preview = preview_available && self.has_message_preview(channel, &content);
         let preview_open = can_preview && self.message_preview_open(surface, channel);
         let preview_channel = channel.to_owned();
+        let limit_height = composer_text_height(height, preview_open);
+        let prompt_color = crate::appearance::themes::bash::prompt_color(Theme::global(cx).mode.is_dark());
         let suggest_commands = !editing && super::chat_commands::has_suggestions(&content);
+        let attachments = !editing && !preview_open && self.attachment_count(channel) > 0;
+        let embeds = !editing && self.embed_drafts.contains_key(channel);
+        let radius = Theme::global(cx).radius;
+        let corner = px(crate::ui::corner_inset(f32::from(radius)));
+        let extra_controls = editing || reply.is_some() || attachments || embeds;
+        let shared_backing = extra_controls || preview_open || bash || count >= 1800;
+        let history_view = if surface == Surface::VoiceChat { HistoryView::VoiceChat } else { HistoryView::Main };
+        let has_notice = if surface == Surface::VoiceChat { self.voice_chat.error.is_some() } else { self.notice.is_some() };
+        let separate_panel = has_notice || (self.history_outgoing(history_view, cx).is_empty()
+            && self.outbox.get(channel).is_some_and(|entries| !entries.is_empty()));
+        let previous_overlap = self.history(history_view).composer_overlap;
+        let workspace = cx.weak_entity();
         let mut key_context = composer_key_context(cx);
         if suggest_commands { key_context.add("ChatCommandSuggestions"); }
         div()
@@ -802,9 +868,31 @@ impl Workspace {
             })
             .flex()
             .flex_col()
+            .relative()
+            .flex_shrink_0()
             .gap_2()
-            .px_4()
-            .py_3()
+            .mx_4()
+            .mt(px(8.))
+            .mb_3()
+            .occlude()
+            // Keep the command menu and input as separate rounded surfaces.
+            // Plain text controls (reply, edit, counter) need a common backing.
+            .when(shared_backing, |panel| panel.bg(colors.background).rounded(radius))
+            .overflow_hidden()
+            .when(extra_controls, |panel| panel.pt(corner))
+            .when(count >= 1800, |panel| panel.pb(corner))
+            .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| {
+                let overlap = if separate_panel { px(0.) } else { bounds.size.height + px(8.) };
+                if overlap != previous_overlap {
+                    let workspace = workspace.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ = workspace.update(cx, |view, cx| {
+                            view.history_mut(history_view).composer_overlap = overlap;
+                            cx.notify();
+                        });
+                    });
+                }
+            }).absolute().inset_0())
             .when(editing, |composer| {
                 composer.child(
                     div()
@@ -876,8 +964,8 @@ impl Workspace {
             })
             .when(!editing, |composer| {
                 composer
-                    .when(!preview_open, |composer| composer.child(self.attachment_strip(channel, cx)))
-                    .child(self.embed_draft_strip(surface, channel, cx))
+                    .when(attachments, |composer| composer.child(self.attachment_strip(channel, cx)))
+                    .when(embeds, |composer| composer.child(self.embed_draft_strip(surface, channel, cx)))
                     .when(preview_open, |composer| {
                         composer.child(self.message_preview_panel(surface, channel, &content, cx))
                     })
@@ -885,12 +973,22 @@ impl Workspace {
             .when(suggest_commands, |composer| {
                 composer.child(self.command_suggestions(surface, channel, &content, cx))
             })
+            .when(bash, |composer| {
+                let user = self.display_user().map_or("user", |u| u.username.as_str());
+                let path = self.channel.as_ref().filter(|c| c.id == channel)
+                    .or_else(|| self.channels.iter().find(|c| c.id == channel))
+                    .map_or("voice", |c| c.name.as_str());
+                composer.gap_1().border_t_1().border_color(colors.border)
+                    .child(crate::appearance::themes::bash::prompt(user, path, colors.foreground, colors.link, 1.))
+            })
             .child(
                 div()
                     .flex()
-                    .items_end()
-                    .gap_2()
+                    .items_start()
+                    .gap_1()
+                    .min_w(px(0.))
                     .min_h(px(46.))
+                    .overflow_hidden()
                     .px_2()
                     .py_1()
                     .rounded(Theme::global(cx).radius)
@@ -899,48 +997,48 @@ impl Workspace {
                         let fill = crate::appearance::wallpaper::Region::Composer.tint(
                             design.glossy_fill(colors.muted, 0.16), cx,
                         );
-                        design.composer(bar.bg(fill), colors.primary, colors.border.opacity(0.65), 1.)
+                        let bar = bar.bg(fill).when(!editing, |row| row.child(add_attachment(cx)));
+                        design.composer(bar, if bash { prompt_color } else { colors.primary }, colors.border.opacity(0.65), 1.)
                     })
-                    .when(!editing, |row| {
-                        row.child(
-                            super::controls::icon_action(
-                                "compose-add",
-                                tr("attachments.add"),
-                                crate::server_icons::ADD,
-                            )
-                            .debug_selector(|| "compose-add".into())
-                            .size(px(30.))
-                            .min_w(px(30.))
-                            .mb(px(4.))
-                            .on_click(cx.listener(
-                                move |view, event, window, cx| {
-                                    view.open_composer_menu(
-                                        surface,
-                                        super::controls::menu_position(event),
-                                        window,
-                                        cx,
-                                    )
-                                },
-                            )),
-                        )
-                    })
-                    .child(div().flex_1().min_w(px(0.)).child(
-                        Input::new(input).appearance(false).focus_bordered(false).disabled(pending).suffix(
-                            Button::new("compose-picker").ghost().compact().size(px(26.))
-                                .disabled(pending)
-                                .label("☺").tooltip(tr("picker.open"))
-                                .on_click(cx.listener(move |view, event, window, cx| {
-                                    view.open_chat_picker(surface, None, super::controls::menu_position(event), window, cx);
-                                })),
-                        ),
+                    .child(
+                        // Let GPUI wrap the draft at the actual column width. The editor
+                        // fills this bounded box and owns the only live scroll position.
+                        div().relative().flex_1().min_w(px(0.)).min_h(px(36.)).max_h(limit_height)
+                            .overflow_hidden()
+                            .child(div().invisible().w_full().whitespace_normal()
+                                .text_size(gpui::rems(1.)).line_height(gpui::rems(1.25))
+                                .py(px(8.)).pl(px(4.)).pr(px(14.))
+                                .child(if content.ends_with('\n') { format!("{content} ").into() } else { content.clone() }))
+                            .child(div().absolute().inset_0().child(
+                                Input::new(input).appearance(false).focus_bordered(false).disabled(pending)
+                                    .h(gpui::relative(1.)).px(px(4.)).py(px(8.)).text_size(gpui::rems(1.))
+                            ))
+                    )
+                    .when(!editing && width >= 340., |row| row.child(
+                        Button::new("compose-stickers").ghost().compact().size(px(28.)).p_0().mt(px(4.))
+                            .disabled(pending)
+                            .child(super::controls::ActionGlyph(crate::server_icons::STICKER))
+                            .tooltip(tr("picker.stickers"))
+                            .on_click(cx.listener(move |view, event, window, cx| {
+                                view.open_picker_tab(surface, None, true, super::controls::menu_position(event), window, cx);
+                            })),
                     ))
+                    .child(
+                        Button::new("compose-picker").ghost().compact().size(px(28.)).p_0().mt(px(4.))
+                            .disabled(pending)
+                            .child(super::controls::ActionGlyph(crate::server_icons::EMOJI))
+                            .tooltip(tr("picker.open"))
+                            .on_click(cx.listener(move |view, event, window, cx| {
+                                view.open_chat_picker(surface, None, super::controls::menu_position(event), window, cx);
+                            })),
+                    )
                     .when(preview_available, |row| row.child(
                         super::controls::icon_action(
                             "toggle-message-preview",
                             tr("messages.preview"),
                             crate::server_icons::EYE,
                         )
-                        .size(px(30.)).min_w(px(30.)).mb(px(4.))
+                        .size(px(30.)).min_w(px(30.)).mt(px(3.))
                         .disabled(!can_preview).selected(preview_open)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.toggle_message_preview(surface, &preview_channel, window, cx);
@@ -960,6 +1058,9 @@ impl Workspace {
                                     view.save_message_edit(surface, window, cx);
                                 })),
                         )
+                    })
+                    .when(!shared_backing, |bar| {
+                        div().rounded(radius).bg(colors.background).child(bar)
                     }),
             )
             .when(count >= 1800, |composer| {
@@ -1115,11 +1216,11 @@ impl Workspace {
         let channel = message.channel_id.clone();
         let view = cx.entity().downgrade();
         let item =
-            |label: &'static str,
+            |label: &'static str, icon,
              action: fn(&mut Workspace, u64, &mut Window, &mut Context<Self>)| {
                 let view = view.clone();
                 let channel = channel.clone();
-                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                PopupMenuItem::new(label).symbol(icon).on_click(move |_, window, cx| {
                     let view = view.clone();
                     let channel = channel.clone();
                     window.defer(cx, move |window, cx| {
@@ -1139,7 +1240,7 @@ impl Workspace {
             };
 
         let popup = PopupMenu::build(window, cx, |menu, _, _| {
-            menu.min_w(px(208.0))
+            menu.min_w(px(256.0))
                 .when_some(image, |menu, image| {
                     super::image_viewer::image_items(
                         menu,
@@ -1151,7 +1252,7 @@ impl Workspace {
                 })
                 .when(has_selection, |menu| {
                     menu.item(
-                        item(tr("messages.copy_selection"), match history_view {
+                        item(tr("messages.copy_selection"), crate::server_icons::COPY, match history_view {
                             HistoryView::Main => |view, _, _, cx| {
                                 view.copy_selection(HistoryView::Main, cx)
                             },
@@ -1163,14 +1264,14 @@ impl Workspace {
                     )
                 })
                 .when(!content.is_empty(), |menu| {
-                    menu.item(PopupMenuItem::new(tr("messages.copy_text")).on_click(
+                    menu.item(PopupMenuItem::new(tr("messages.copy_text")).symbol(crate::server_icons::COPY).on_click(
                         move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
                         },
                     ))
                 })
                 .item(
-                    PopupMenuItem::new(tr("messages.copy_id")).on_click(move |_, _, cx| {
+                    PopupMenuItem::new(tr("messages.copy_id")).symbol(crate::server_icons::ID).on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(id.to_string()));
                     }),
                 )
@@ -1180,24 +1281,24 @@ impl Workspace {
                     } else {
                         tr("chat_tools.save_message")
                     };
-                    menu.item(item(label, if main {
+                    menu.item(item(label, crate::server_icons::BOOKMARK, if main {
                         |view, id, _, cx| view.toggle_saved_message(Surface::History, id, cx)
                     } else {
                         |view, id, _, cx| view.toggle_saved_message(Surface::VoiceChat, id, cx)
                     }))
                 })
                 .when(!message.is_system_membership(), |menu| {
-                    menu.item(item(tr("messages.add_reaction"), if main {
+                    menu.item(item(tr("messages.add_reaction"), crate::server_icons::EMOJI, if main {
                         Self::react_to_main_message
                     } else {
                         Self::react_to_voice_message
                     }).disabled(!self.chat_live(surface)))
                 })
                 .when(main && own && has_embeds && can_write && can_embed, |menu| {
-                    menu.item(item(tr("messages.edit_embeds"), Self::edit_message_embeds))
+                    menu.item(item(tr("messages.edit_embeds"), crate::server_icons::EMBED, Self::edit_message_embeds))
                 })
                 .when(!message.is_system_membership(), |menu| {
-                    menu.item(item(tr("messages.reply_2"), if main {
+                    menu.item(item(tr("messages.reply_2"), crate::server_icons::REPLY, if main {
                         Self::start_reply_to_message
                     } else {
                         Self::start_voice_reply
@@ -1207,7 +1308,7 @@ impl Workspace {
                     menu.separator()
                         .when(can_edit, |menu| {
                             menu.item(
-                                item(tr("common.edit"), if main {
+                                item(tr("common.edit"), crate::server_icons::EDIT, if main {
                                     Self::start_main_edit
                                 } else {
                                     Self::start_voice_edit
@@ -1215,7 +1316,7 @@ impl Workspace {
                             )
                         })
                         .when(can_delete, |menu| {
-                            menu.item(item(tr("common.delete"), Self::confirm_delete_message)
+                            menu.item(item(tr("common.delete"), crate::server_icons::TRASH, Self::confirm_delete_message)
                                 .danger(true)
                                 .disabled(!delete_enabled))
                         })
@@ -1305,7 +1406,7 @@ impl Workspace {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(content)
-                .auto_grow(1, 5)
+                .multi_line(true)
         });
         cx.subscribe(
             &input,
@@ -1691,6 +1792,7 @@ fn invitation_card(identifier: String, id: u64, surface: Surface, workspace: &Wo
     let name = entry.and_then(|entry| entry.title.clone()).unwrap_or_else(|| identifier.clone());
     let icon = entry.and_then(|entry| entry.icon.clone());
     div().flex().flex_col().gap_2().p_3().w(px(300.)).max_w_full()
+        .overflow_hidden()
         .rounded(Theme::global(cx).radius).border_1().border_color(colors.border)
         .bg(colors.sidebar)
         .child(div().text_xs().text_color(colors.muted_foreground).child(tr("invitations.card_title")))
@@ -1800,12 +1902,15 @@ fn message_row(
     let geometry = &cx.global::<crate::appearance::themes::ThemeLibrary>().effective_ref().geometry;
     let design = geometry.design;
     let bubbles = !geometry.message_style.is_inline();
+    let bash = design == ConversationDesign::Bash;
     let clock = !bubbles && design.time_column();
+    let compact_actions = outgoing.is_none() && compact_message_actions(chat_width);
     let compact = clock && chat_width.is_some_and(|width| width < px(320.));
     let bubble_surface = bubbles && message.sticker_id.is_none();
     let main = surface == Surface::History;
     let history_view = if main { HistoryView::Main } else { HistoryView::VoiceChat };
     let history = workspace.history(history_view);
+    let overlap = if drag_zones.is_some() { history.composer_overlap } else { px(0.) };
     let items = history.timeline.items();
     let local = outgoing.is_some();
     let reactions_channel = (!local).then(|| message.channel_id.clone());
@@ -1937,6 +2042,10 @@ fn message_row(
     let metadata_in_text = has_text && message.embeds.is_empty();
     let location = |index| super::media_player::Location { surface, message: message.id, index };
     // Keep room for the contents even when the chat is squeezed by side panels.
+    // Reserve a narrow action gutter even before hover so text never reflows.
+    let chat_width = chat_width.map(|width| if bubbles && compact_actions {
+        width - (px(36.) - px(BUBBLE_EDGE))
+    } else { width });
     let bubble_padding = chat_width.filter(|_| bubbles).map_or(px(BUBBLE_MEDIA_PADDING), |width| {
         px(BUBBLE_MEDIA_PADDING).min(bubble_width_limit(width, bubble_on_right, 0.88) * 0.25)
     });
@@ -2042,7 +2151,7 @@ fn message_row(
         .gap_2()
         .w_full()
         .pl_4()
-        .pr(px(if bubbles { BUBBLE_EDGE } else { 54. }))
+        .pr(px(if compact_actions { 36. } else if bubbles { BUBBLE_EDGE } else { 54. }))
         .when(bubbles, |row| row.pl(px(BUBBLE_EDGE)).gap(px(BUBBLE_AVATAR_GAP)))
         .when(avatar_at_end, |row| row.items_end())
         .when(clock, |row| row.pl_2().gap_1())
@@ -2069,9 +2178,9 @@ fn message_row(
             })
         })
         .when(clock, |row| row.child(
-            div().w(px(if compact { 32. } else { design.clock_width() })).flex_shrink_0().pt(px(3.)).text_right()
+            div().w(px(if compact && bash { 44. } else if compact { 32. } else { design.clock_width() })).flex_shrink_0().pt(px(3.)).text_right()
                 .text_size(px(if compact { 10. } else { 11. })).text_color(colors.muted_foreground)
-                .children(time.map(|t| t.format(if compact { "%H:%M" } else { design.time_format() }).to_string()))
+                .children(time.map(|t| t.format(if compact && bash { "[%H:%M]" } else if compact { "%H:%M" } else { design.time_format() }).to_string()))
         ))
         .when(!bubble_on_right && !clock, |row| row.child(
             div()
@@ -2110,7 +2219,16 @@ fn message_row(
                 .min_w(px(0.0))
                 .when(joined && group_continues, |body| body.pb(px(5.)))
                 .when(!bubbles, |body| design.decorate_body(body, 1., colors.border, colors.primary, !grouped, !group_continues))
-                .when(!bubbles && !grouped, |body| {
+                .when(bash && !bubbles, |body| body.flex().items_start().gap_1()
+                    .child(if grouped {
+                        div().flex_shrink_0().text_color(colors.muted_foreground).child("|")
+                    } else {
+                        div().relative().flex().items_center().min_w(px(0.)).max_w(gpui::relative(0.38))
+                            .child(author_button())
+                            .child(div().flex_shrink_0().text_color(colors.primary).child("$"))
+                            .when_some(drag_zones, |prefix, zones| zones.protect(prefix))
+                    }))
+                .when(!bash && !bubbles && !grouped, |body| {
                     body.child(div().relative().flex().items_center().gap_2()
                         .when(design == ConversationDesign::Console, |header| header.child(div().text_color(colors.primary).child(">")))
                         .child(author_button())
@@ -2121,6 +2239,7 @@ fn message_row(
                 })
                 .child(
                     div()
+                        .when(bash && !bubbles, |wrapper| wrapper.flex_1().min_w(px(0.)))
                         .when(bubbles, |wrapper| wrapper.w_full().min_w(px(0.)).flex().items_start()
                             .when(bubble_on_right, |wrapper| wrapper.justify_end()))
                     .child(div()
@@ -2234,9 +2353,10 @@ fn message_row(
                         })),
             ),
         )
-        .when(!local, |row| row.child(message_toolbar(workspace, message, surface, menu_view, drag_zones, cx)))
+        .when(!local, |row| row.child(message_toolbar(workspace, message, surface, menu_view, drag_zones, compact_actions, cx)))
         .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| {
-            let viewport = window.content_mask().bounds;
+            let mut viewport = window.content_mask().bounds;
+            viewport.size.height = (viewport.size.height - overlap).max(px(0.));
             if !local { previews.observe_position(index, bounds, viewport); }
             if let Some(channel) = reactions_channel.as_ref().filter(|_| bounds.intersects(&viewport)) {
                 if let Some(handle) = visibility_view.upgrade() {
@@ -2341,12 +2461,17 @@ pub(super) fn author_name<'a>(
     scoped.or_else(|| workspace.global_author_name(user, cx)).unwrap_or(user)
 }
 
+fn compact_message_actions(width: Option<Pixels>) -> bool {
+    width.is_none_or(|width| width <= px(560.))
+}
+
 fn message_toolbar(
     workspace: &Workspace,
     message: &Message,
     surface: Surface,
     view: gpui::WeakEntity<Workspace>,
     drag_zones: Option<&super::history_drag::DragZones>,
+    compact: bool,
     cx: &App,
 ) -> impl IntoElement {
     use crate::server_icons as icons;
@@ -2354,6 +2479,29 @@ fn message_toolbar(
     let revision = workspace.channel_revision;
     let account_revision = workspace.account_revision;
     let main = surface == Surface::History;
+    let toolbar = div()
+        .id(("message-actions", id))
+        .debug_selector(|| "message-actions".into())
+        .absolute()
+        .when_some(drag_zones, |toolbar, zones| zones.protect(toolbar))
+        .invisible()
+        .group_hover("message-row", |style| style.visible());
+    if compact {
+        return toolbar.right(px(8.)).top_0().child(
+            super::controls::icon_action(("message-more", id), tr("settings.more"), icons::MORE)
+                .size(px(24.)).p_0()
+                .on_click(move |event, window, cx| {
+                    let _ = view.update(cx, |workspace, cx| {
+                        if workspace.account_revision == account_revision
+                            && (!main || workspace.channel_revision == revision)
+                        {
+                            workspace.open_message_menu(id, surface, None,
+                                super::controls::menu_position(event), window, cx);
+                        }
+                    });
+                }),
+        );
+    }
     let own = main && workspace.own_message(id).is_some();
     let writable = workspace.chat_live(surface) && !workspace.edit_pending(surface);
     let can_start_edit = writable && workspace.editing_on(surface).is_none();
@@ -2385,7 +2533,8 @@ fn message_toolbar(
     let reaction_view = view.clone();
     let react = Button::new(("message-react", id)).ghost().compact().size(px(26.))
         .disabled(!workspace.chat_live(surface))
-        .label("☺").tooltip(tr("messages.add_reaction"))
+        .p_0().child(super::controls::ActionGlyph(crate::server_icons::EMOJI))
+        .tooltip(tr("messages.add_reaction"))
         .on_click(move |event, window, cx| {
             let _ = reaction_view.update(cx, |view, cx| {
                 if view.account_revision == account_revision && view.modal.is_none()
@@ -2395,15 +2544,7 @@ fn message_toolbar(
                 }
             });
         });
-    div()
-        .id(("message-actions", id))
-        .debug_selector(|| "message-actions".into())
-        .absolute()
-        .when_some(drag_zones, |toolbar, zones| zones.protect(toolbar))
-        .right_4()
-        .top(px(-10.))
-        .invisible()
-        .group_hover("message-row", |style| style.visible())
+    toolbar.right_4().top(px(-10.))
         .flex()
         .flex_wrap()
         .max_w(gpui::relative(0.85))
@@ -2596,6 +2737,22 @@ mod tests {
             assert!(left + gpui::px(72.) <= chat);
             assert!(right + gpui::px(32.) <= chat);
         }
+    }
+
+    #[test]
+    fn narrow_chats_collapse_actions_before_first_measurement_and_on_resize() {
+        assert!(super::compact_message_actions(None));
+        assert!(super::compact_message_actions(Some(gpui::px(320.))));
+        assert!(super::compact_message_actions(Some(gpui::px(560.))));
+        assert!(!super::compact_message_actions(Some(gpui::px(561.))));
+    }
+
+    #[test]
+    fn composer_leaves_space_for_history_and_preview() {
+        assert_eq!(super::composer_text_height(1200., false), gpui::px(510.));
+        assert_eq!(super::composer_text_height(600., false), gpui::px(330.));
+        assert_eq!(super::composer_text_height(600., true), gpui::px(90.));
+        assert_eq!(super::composer_text_height(320., true), gpui::px(64.));
     }
 
     #[test]

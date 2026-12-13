@@ -28,7 +28,7 @@ impl Workspace {
                         .rounded(theme.radius)
                         .overflow_hidden()
                         .bg(theme.colors.background)
-                        .children(wallpaper::layer("wallpaper-preview", cx))
+                        .children(wallpaper::layer("wallpaper-preview", theme.radius, cx))
                         .child(
                             div()
                                 .absolute()
@@ -43,6 +43,7 @@ impl Workspace {
                                         .items_center()
                                         .justify_center()
                                         .text_xs()
+                                        .rounded_tl(theme.radius).rounded_tr(theme.radius)
                                         .bg(Region::Toolbar.surface(cx))
                                         .child("Postline"),
                                 )
@@ -55,6 +56,7 @@ impl Workspace {
                                             div()
                                                 .w(px(32.))
                                                 .flex_shrink_0()
+                                                .rounded_bl(theme.radius)
                                                 .bg(Region::Rail.surface(cx))
                                                 .flex()
                                                 .flex_col()
@@ -129,6 +131,7 @@ impl Workspace {
                                         .child(
                                             div()
                                                 .w(gpui::relative(0.17))
+                                                .rounded_br(theme.radius)
                                                 .bg(Region::Members.surface(cx))
                                                 .p_2()
                                                 .text_xs()

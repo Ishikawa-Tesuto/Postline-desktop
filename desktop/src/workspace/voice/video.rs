@@ -313,6 +313,46 @@ impl Render for Feed {
     }
 }
 
+// A preview never enters the room feed map. Dropping the modal closes the
+// one-shot channel, so cancellation and losing the window both fail closed.
+#[derive(Debug)]
+pub(super) struct CameraGate {
+    images: watch::Sender<Option<Arc<RenderImage>>>,
+    approval: tokio::sync::oneshot::Receiver<()>,
+}
+
+pub(in crate::workspace) struct CameraPreview {
+    generation: u64,
+    feed: gpui::Entity<Feed>,
+    approve: Option<tokio::sync::oneshot::Sender<()>>,
+    _reader: gpui::Task<()>,
+}
+
+async fn wait_for_camera_approval(
+    mut gate: CameraGate,
+    frames: &mut mpsc::Receiver<I420Buffer>,
+    errors: &mut mpsc::Receiver<anyhow::Error>,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<bool> {
+    let mut ready = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.changed() => return Ok(false),
+            accepted = &mut gate.approval => return Ok(ready && accepted.is_ok()),
+            frame = tokio::time::timeout(Duration::from_secs(30), frames.recv()) => {
+                let Some(mut buffer) = frame.ok().flatten() else {
+                    return Err(errors.try_recv().unwrap_or_else(|_| anyhow::anyhow!(tr("voice.video_no_frames"))));
+                };
+                if let Some(image) = preview_image(&mut buffer, Kind::Camera) {
+                    if gate.images.send(Some(image)).is_err() { return Ok(false); }
+                    ready = true;
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct Publishing {
     stop: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
@@ -337,6 +377,7 @@ impl Drop for Publishing {
 pub(super) fn publish(
     kind: Kind,
     target: Option<ScreenTarget>,
+    gate: Option<CameraGate>,
     participant: LocalParticipant,
     events: mpsc::UnboundedSender<Event>,
 ) -> Publishing {
@@ -344,7 +385,7 @@ pub(super) fn publish(
     let finished = Arc::new(AtomicBool::new(false));
     let task_finished = finished.clone();
     let task = tokio::spawn(async move {
-        let result = publish_until_stopped(kind, target, participant, &mut shutdown, &events).await;
+        let result = publish_until_stopped(kind, target, gate, participant, &mut shutdown, &events).await;
         if let Err(error) = &result {
             eprintln!("Postline voice: {kind:?} capture failed: {error:#}");
         }
@@ -362,6 +403,7 @@ pub(super) fn publish(
 async fn publish_until_stopped(
     kind: Kind,
     target: Option<ScreenTarget>,
+    gate: Option<CameraGate>,
     participant: LocalParticipant,
     stop: &mut watch::Receiver<bool>,
     events: &mpsc::UnboundedSender<Event>,
@@ -393,6 +435,14 @@ async fn publish_until_stopped(
                 }
             });
         }
+    }
+    if kind == Kind::Camera {
+        let gate = gate.context(tr("voice.camera_unavailable"))?;
+        if !wait_for_camera_approval(gate, &mut frames, &mut error, stop).await? {
+            return Ok(());
+        }
+        // Never publish frames queued before confirmation.
+        for _ in 0..frames.len() { let _ = frames.try_recv(); }
     }
     let initial = tokio::select! {
         biased;
@@ -794,6 +844,72 @@ pub(super) fn receive(track: RemoteVideoTrack, kind: Kind) -> watch::Receiver<Op
 }
 
 impl Workspace {
+    fn open_camera_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.voice.phase != Phase::Connected || self.voice.video_pending.contains(&Kind::Camera)
+            || self.voice.video_active.contains(&Kind::Camera) { return; }
+        let (images, mut frames) = watch::channel(None);
+        let (approve, approval) = tokio::sync::oneshot::channel();
+        let command = Command::StartVideo(Kind::Camera, None, Some(CameraGate { images, approval }));
+        if !self.voice.commands.as_ref().is_some_and(|tx| tx.send(command).is_ok()) { return; }
+        self.voice.video_pending.insert(Kind::Camera);
+        self.voice.video_error = None;
+        let feed = cx.new(|cx: &mut Context<Feed>| {
+            cx.on_release(|feed, cx| {
+                if let Some(image) = feed.image.take() { cx.drop_image(image, None); }
+            }).detach();
+            Feed { info: FeedInfo { owner_id: String::new(), name: String::new(), kind: Kind::Camera }, image: None }
+        });
+        let weak = feed.downgrade();
+        let reader = cx.spawn(async move |entity, cx| {
+            while frames.changed().await.is_ok() {
+                let image = frames.borrow_and_update().clone();
+                let Ok(first) = weak.update(cx, |feed, cx| {
+                    let first = feed.image.is_none();
+                    if let Some(old) = std::mem::replace(&mut feed.image, image) {
+                        cx.drop_image(old, None);
+                    }
+                    cx.notify();
+                    first
+                }) else { break };
+                if first { let _ = entity.update(cx, |_, cx| cx.notify()); }
+            }
+        });
+        self.open_modal(ModalContent::CameraPreview(CameraPreview {
+            generation: self.voice.generation, feed, approve: Some(approve), _reader: reader,
+        }), window, cx);
+    }
+
+    pub(in crate::workspace) fn camera_preview_body(&self, preview: &CameraPreview, cx: &Context<Self>) -> impl IntoElement {
+        let connected = self.voice.phase == Phase::Connected && preview.generation == self.voice.generation;
+        let ready = connected && preview.feed.read(cx).image.is_some()
+            && preview.approve.as_ref().is_some_and(|sender| !sender.is_closed());
+        let error = if !connected { Some(tr("voice.disconnected").to_owned()) }
+            else if !self.voice.video_pending.contains(&Kind::Camera) && preview.approve.is_some() {
+                Some(self.voice.video_error.clone().unwrap_or_else(|| tr("voice.camera_unavailable").into()))
+            } else { None };
+        let colors = Theme::global(cx).colors;
+        div().size_full().flex().flex_col().gap_3()
+            .child(div().relative().flex_1().min_h(px(0.)).overflow_hidden()
+                .child(div().absolute().inset_0().child(preview.feed.clone()))
+                .when(!ready && error.is_none(), |area| area.child(div().absolute().inset_0().flex()
+                    .items_center().justify_center().child(tr("common.loading")))))
+            .child(div().text_sm().text_color(if error.is_some() { colors.danger } else { colors.muted_foreground })
+                .child(error.unwrap_or_else(|| tr("voice.preview_private").into())))
+            .child(div().flex().flex_wrap().justify_end().gap_2().flex_shrink_0()
+                .child(controls::labelled_action("camera-cancel", tr("common.cancel"))
+                    .on_click(cx.listener(|view, _, window, cx| view.close_modal(window, cx))))
+                .child(controls::labelled_action("camera-confirm", tr("voice.camera")).primary().disabled(!ready)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        let Some(modal) = view.modal.as_mut() else { return };
+                        if modal.is_closing() { return; }
+                        let ModalContent::CameraPreview(preview) = &mut modal.content else { return };
+                        if preview.generation != view.voice.generation || view.voice.phase != Phase::Connected
+                            || preview.feed.read(cx).image.is_none() { return; }
+                        if let Some(approve) = preview.approve.take() { let _ = approve.send(()); }
+                        view.close_modal(window, cx);
+                    }))))
+    }
+
     pub(super) fn attach_voice_feed(
         &mut self,
         id: String,
@@ -845,6 +961,10 @@ impl Workspace {
 
     pub(super) fn remove_voice_feed(&mut self, stream: &str, cx: &mut Context<Self>) {
         if let Some(feed) = self.voice.video_feeds.remove(stream) {
+            self.voice.pins.remove(&super::stage::Pin::Screen(stream.to_owned()));
+            if self.voice.mini.stream.as_deref() == Some(stream) {
+                self.voice.mini = Default::default();
+            }
             if let Some(image) = feed.update(cx, |feed, _| feed.image.take()) {
                 cx.drop_image(image, None);
             }
@@ -856,10 +976,10 @@ impl Workspace {
             return false;
         }
         let active = self.voice.video_active.contains(&kind);
-        if !active && kind == Kind::Screen && target.is_none() {
+        if !active && (kind == Kind::Camera || target.is_none()) {
             return false;
         }
-        let command = if active { Command::StopVideo(kind) } else { Command::StartVideo(kind, target) };
+        let command = if active { Command::StopVideo(kind) } else { Command::StartVideo(kind, target, None) };
         if self.voice.commands.as_ref().is_some_and(|commands| commands.send(command).is_ok()) {
             self.voice.video_pending.insert(kind);
             self.voice.video_error = None;
@@ -1108,7 +1228,7 @@ impl Workspace {
                 })))
     }
 
-    pub(in crate::workspace) fn screen_picker_body(&self, picker: &ScreenPicker, cx: &mut Context<Self>) -> gpui::Div {
+    pub(in crate::workspace) fn screen_picker_body(&self, picker: &ScreenPicker, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::global(cx).colors;
         let connected = self.voice.phase == Phase::Connected && picker.generation == self.voice.generation;
         if picker.system {
@@ -1123,11 +1243,11 @@ impl Workspace {
             } else {
                 picker.system_error.clone().unwrap_or_else(|| tr("voice.screen_picker.quality_system_hint").to_string())
             };
-            return div().size_full().min_h(px(0.)).min_w(px(0.)).flex().flex_col().gap_3()
-                .child(div().flex_1().min_h(px(0.)).text_sm().child(status))
+            return div().id("screen-picker-scroll").size_full().min_h(px(0.)).min_w(px(0.)).overflow_y_scroll().overflow_x_hidden().flex().flex_col().gap_3()
+                .child(div().flex_grow().flex_shrink_0().text_sm().child(status))
                 .child(self.screen_quality_control(picker, connected && !pending && !active, cx))
                 .when(cfg!(any(target_os = "linux", target_os = "windows")), |body| body.child(self.screen_audio_control(picker, connected && !pending && !active, cx)))
-                .child(div().flex().flex_wrap().justify_end().items_center().gap_2()
+                .child(div().flex().flex_wrap().justify_end().items_center().gap_2().flex_shrink_0()
                     .child(controls::labelled_action("screen-picker-system-close", tr(if active { "common.close" } else { "common.cancel" }))
                         .on_click(cx.listener(|view, _, window, cx| view.close_modal(window, cx))))
                     .child(controls::labelled_action("screen-picker-system-retry", tr(if picker.system_error.is_some() { "common.retry" } else { "voice.screen_picker.choose_system_source" }))
@@ -1140,7 +1260,7 @@ impl Workspace {
         let category = picker.category;
         let category_has_sources = sources.iter().any(|source| source.kind == category);
         let sequence = self.modal.as_ref().map(|modal| modal.sequence);
-        div().size_full().min_h(px(0.)).min_w(px(0.)).flex().flex_col().gap_3()
+        div().id("screen-picker-scroll").size_full().min_h(px(0.)).min_w(px(0.)).overflow_y_scroll().overflow_x_hidden().flex().flex_col().gap_3()
             .child(div().flex_shrink_0().text_sm().text_color(colors.muted_foreground).child(tr("voice.screen_picker.hint")))
             .child(div().flex().flex_wrap().items_center().gap_2().flex_shrink_0()
                 .child(div().flex().gap_1().children([
@@ -1163,7 +1283,7 @@ impl Workspace {
                 .child(controls::labelled_action("screen-picker-refresh", tr("common.refresh"))
                     .disabled(!connected || !ready)
                     .on_click(cx.listener(|view, _, window, cx| view.refresh_screen_picker(window, cx)))))
-            .child(div().id("screen-picker-sources").flex_1().min_h(px(0.)).min_w(px(0.))
+            .child(div().id("screen-picker-sources").flex_1().min_h(px(112.)).min_w(px(0.))
                 .overflow_y_scroll().overflow_x_hidden().flex().flex_col().gap_1()
                 .when(!connected || !ready || !category_has_sources, |list| {
                     list.child(div().p_3().text_sm().text_color(colors.muted_foreground).child(
@@ -1210,8 +1330,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> crate::ui::controls::Button {
         let active = self.voice.video_active.contains(&kind);
-        let label = if active {
-            tr("voice.video_stop")
+        let label = if self.voice.video_pending.contains(&kind) {
+            tr("common.loading")
+        } else if active {
+            match kind {
+                Kind::Camera => tr("voice.camera_stop"),
+                Kind::Screen => tr("voice.screen_stop"),
+            }
         } else {
             kind.label()
         };
@@ -1232,10 +1357,13 @@ impl Workspace {
         .selected(active)
         .disabled(self.voice.phase != Phase::Connected || self.voice.video_pending.contains(&kind))
         .on_click(cx.listener(move |view, _, window, cx| {
-            if kind == Kind::Screen && !view.voice.video_active.contains(&kind) {
-                view.open_screen_picker(window, cx);
-            } else {
+            if view.voice.video_active.contains(&kind) {
                 view.request_video(kind, None, cx);
+            } else {
+                match kind {
+                    Kind::Screen => view.open_screen_picker(window, cx),
+                    Kind::Camera => view.open_camera_preview(window, cx),
+                }
             }
         }))
     }
@@ -1266,6 +1394,33 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_needs_a_preview_frame_and_explicit_approval() {
+        tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+            for (show_frame, approve, disconnect) in [
+                (false, true, false), (true, false, false), (true, true, true), (true, true, false),
+            ] {
+                let (images, mut preview) = watch::channel(None);
+                let (accept, approval) = tokio::sync::oneshot::channel();
+                let (tx, mut frames) = mpsc::channel(2);
+                let (_errors, mut errors) = mpsc::channel(1);
+                let (shutdown, mut stop) = watch::channel(false);
+                let task = tokio::spawn(async move {
+                    wait_for_camera_approval(CameraGate { images, approval }, &mut frames, &mut errors, &mut stop).await
+                });
+                if show_frame {
+                    tx.send(I420Buffer::new(16, 16)).await.unwrap();
+                    tokio::time::timeout(Duration::from_secs(2), preview.changed()).await.unwrap().unwrap();
+                    assert!(preview.borrow().is_some());
+                    assert!(!task.is_finished());
+                }
+                if disconnect { shutdown.send(true).unwrap(); }
+                if approve { accept.send(()).unwrap(); } else { drop(accept); }
+                assert_eq!(task.await.unwrap().unwrap(), show_frame && approve && !disconnect);
+            }
+        });
+    }
 
     #[test]
     fn preview_uses_bounded_bgra_without_changing_capture_dimensions() {

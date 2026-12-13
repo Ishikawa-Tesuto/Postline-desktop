@@ -2,6 +2,7 @@
 //! server/chat or change the global theme to draw a gallery card.
 use super::{themes, tr, Document};
 use crate::server_icons::{HEADPHONES, MIC, SETTINGS};
+use crate::ui::corner_inset;
 use gpui::{div, prelude::*, px, Div, FontWeight, Pixels};
 use themes::{FrameTarget, Side, Surface};
 
@@ -11,10 +12,6 @@ fn fitted_radius(radius: f32, scale: f32, shortest_side: f32) -> f32 {
     (radius * scale).max(0.).min(shortest_side.max(0.) / 2.)
 }
 
-pub(super) fn corner_inset(radius: f32) -> f32 {
-    (radius * (1. - std::f32::consts::FRAC_1_SQRT_2)).ceil()
-}
-
 struct Scene<'a> {
     doc: &'a Document,
     dark: bool,
@@ -22,6 +19,7 @@ struct Scene<'a> {
 }
 
 impl Scene<'_> {
+    fn bash(&self) -> bool { self.doc.geometry.design == themes::ConversationDesign::Bash }
     fn u(&self, n: f32) -> Pixels { px(n * self.scale) }
     fn color(&self, key: &str) -> gpui::Hsla { self.doc.palette(self.dark).color(key) }
     fn radius(&self, value: u8, shortest: f32) -> Pixels {
@@ -41,6 +39,10 @@ impl Scene<'_> {
             .line_height(self.u(size + 4.)).child(label)
     }
     fn avatar(&self, name: &str, size: f32, online: bool) -> Div {
+        if self.bash() {
+            let code = if online { "[+]".to_owned() } else { format!("[{}]", crate::server_icons::initial(name)) };
+            return self.label(code, 11.).text_color(self.color("primary")).flex_shrink_0();
+        }
         let radius = if self.doc.geometry.round_avatars { self.u(size / 2.) } else { px(0.) };
         let indicator = self.radius(self.doc.geometry.presence_radius, size * 0.28);
         div().relative().size(self.u(size)).flex_shrink_0().rounded(radius)
@@ -54,6 +56,9 @@ impl Scene<'_> {
                 .border_1().border_color(self.color("background")).bg(self.color("online"))))
     }
     fn icon(&self, icon: &'static str) -> Div {
+        if self.bash() {
+            if let Some(text) = themes::bash::glyph(icon) { return self.label(text, 11.); }
+        }
         div().flex_shrink_0().size(self.u(20.)).flex().items_center().justify_center()
             .child(themes::aero::icon(self.doc.geometry.design == themes::ConversationDesign::Glass, icon, self.u(15.)))
     }
@@ -74,6 +79,7 @@ impl Scene<'_> {
         div().min_w(px(0.)).h(self.u(28.)).flex().items_center().px(self.u(8.))
             .rounded(self.shape(28.))
             .when(active, |row| self.doc.geometry.design.selection(row.relative(), self.color("selection"), self.color("accent"), self.scale))
+            .when(self.bash(), |row| row.child(self.label(if active { "-> " } else { "|- " }, 11.).text_color(self.color("primary"))))
             .child(self.label(label, 12.).flex_1().text_color(self.color(if active { "text" } else { "muted" })))
     }
     fn navigation(&self, direct: bool) -> Div {
@@ -85,10 +91,11 @@ impl Scene<'_> {
                 .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(self.u(3.))
                     .when(!direct, |column| column
                         .child(self.label("Community", 13.).w_full().font_weight(FontWeight::SEMIBOLD))
-                        .child(self.label(tr("themes.channels"), 10.).w_full().text_color(self.color("muted")))
+                        .when(self.bash(), |column| column.child(themes::bash::banner(self.color("primary"), self.scale * 0.6)))
+                        .child(self.label(if self.bash() { "$ tree" } else { tr("themes.channels") }, 10.).w_full().text_color(self.color("muted")))
                         .child(self.channel_row(tr("themes.ux.channel_general"), true))
                         .child(self.channel_row(tr("themes.studio.sample_media_channel"), false))
-                        .child(self.channel_row(tr("themes.ux.channel_voice"), false)))
+                        .child(self.channel_row(if self.bash() { "[v] voice" } else { tr("themes.ux.channel_voice") }, false)))
                     .when(direct, |column| column
                         .child(self.label(tr("common.direct_messages"), 13.).font_weight(FontWeight::SEMIBOLD))
                         .child(self.channel_row(tr("home.friends"), true))
@@ -99,6 +106,12 @@ impl Scene<'_> {
     fn message(&self, name: &'static str, key: &'static str, outgoing: bool) -> Div {
         let design = self.doc.geometry.design;
         let accent = self.color("primary");
+        if self.bash() && self.doc.geometry.message_style.is_inline() {
+            return div().flex().items_start().min_w(px(0.)).gap(self.u(4.))
+                .child(self.label("[12:04]", 10.).flex_shrink_0().text_color(self.color("muted")))
+                .child(self.label(format!("{name}$"), 11.).flex_shrink_0().text_color(accent))
+                .child(div().min_w(px(0.)).flex_1().max_h(self.u(45.)).overflow_hidden().text_size(self.u(12.)).line_height(self.u(15.)).child(tr(key)));
+        }
         if self.doc.geometry.message_style.is_inline() {
             return div().flex().items_start().min_w(px(0.)).gap(self.u(6.))
                 .when(outgoing && design == themes::ConversationDesign::Ledger, |row| row.bg(self.color("panel")))
@@ -126,6 +139,18 @@ impl Scene<'_> {
                         "12:04", self.color("muted"),
                     ))))
     }
+    fn tabs(&self) -> Div {
+        use crate::server_icons::{CHAT, CLOSE, MAIL};
+        let style = crate::ui::navigation::TabStyle::new(self.doc, self.dark, self.scale);
+        let item = || div().flex().items_center().min_w(px(0.)).px(self.u(9.)).gap(self.u(6.));
+        div().flex().items_center().flex_shrink_0().gap(self.u(4.)).px(self.u(6.))
+            .bg(themes::surface_for(Surface::Toolbar, self.doc, self.dark))
+            .child(style.frame(item(), false).child(self.icon(MAIL))
+                .child(self.label(tr("chat_tools.primary_tab"), 13.)))
+            .child(style.frame(item(), true).child(self.icon(CHAT))
+                .child(self.label("general", 13.)).child(self.icon(CLOSE)))
+    }
+
     fn composer(&self) -> Div {
         let controls = &self.doc.components.controls;
         let radius = self.radius(controls.radius.unwrap_or(self.doc.geometry.radius), f32::from(controls.height));
@@ -134,9 +159,9 @@ impl Scene<'_> {
         let border = color.border.as_deref().and_then(themes::parse_hex).unwrap_or(self.color("border"));
         div().w_full().min_w(px(0.)).h(self.u(f32::from(controls.height))).flex_shrink_0()
             .rounded(radius).bg(self.doc.geometry.design.glossy_fill(background, 0.16))
-            .map(|bar| self.doc.geometry.design.composer(bar, self.color("primary"), border, self.scale))
-            .flex().items_center().gap(self.u(6.)).px(self.u(6.).max(px(corner_inset(f32::from(radius)))))
             .child(self.label("+", 16.))
+            .map(|bar| self.doc.geometry.design.composer(bar, if self.bash() { themes::bash::prompt_color(self.dark) } else { self.color("primary") }, border, self.scale))
+            .flex().items_center().gap(self.u(6.)).px(self.u(6.).max(px(corner_inset(f32::from(radius)))))
             .child(self.label(tr("themes.ux.message_placeholder"), 12.).text_color(self.color("muted")))
     }
     fn conversation(&self, voice: bool) -> Div {
@@ -146,13 +171,14 @@ impl Scene<'_> {
                 .child(self.label(tr(if voice { "themes.ux.channel_voice" } else { "themes.ux.channel_general" }), 14.).font_weight(FontWeight::SEMIBOLD)))
             .child(self.message("Alex", "themes.ux.sample_message_one", false))
             .child(self.message("Postline", "themes.ux.sample_message_two", true))
-            .when(self.scale >= 0.7 && !voice, |chat| chat.child(
+            .when(self.scale >= 0.7 && !voice && !self.bash(), |chat| chat.child(
                 div().flex().items_center().gap(self.u(5.)).min_w(px(0.))
                     .rounded(self.radius(self.doc.geometry.effective_media_radius(), 44.))
                     .bg(self.color("panel")).border_1().border_color(self.color("border"))
                     .p(self.u(8.)).child(self.icon(crate::server_icons::IMAGE))
                     .child(self.label(tr("themes.media_corner_radius"), 11.))))
             .child(div().flex_1())
+            .when(self.bash(), |chat| chat.child(themes::bash::prompt("alex", "general", self.color("text"), self.color("accent"), self.scale)))
             .child(self.composer())
     }
     fn members(&self) -> Div {
@@ -197,9 +223,13 @@ pub(super) fn workspace_scene(document: &Document, dark: bool, width: f32, prefe
     let scene = Scene { doc: document, dark, scale };
     let radius = scene.radius(document.geometry.large_radius, 160.);
     let inset = scene.u(6.).max(px(corner_inset(f32::from(radius))));
-    div().w(px(width)).min_w(px(0.)).h(scene.u(if preferred_scale < 0.7 { 280. } else { 350. }))
+    // A taller tab strip uses space inside the preview instead of moving
+    // the title, description and actions below the preview.
+    let height = if preferred_scale < 0.7 { 324. } else { 394. };
+    div().w(px(width)).min_w(px(0.)).h(scene.u(height))
         .flex_shrink_0().flex().flex_col().gap(scene.u(4.)).p(inset)
         .rounded(radius).overflow_hidden().border_1().border_color(scene.color("border"))
+        .when(scene.bash(), |frame| frame.font_family(themes::bash::FONT))
         .text_color(scene.color("text"))
         .bg(themes::surface_for(Surface::Canvas, document, dark))
         .when(document.id == "frutiger-aero", |frame| frame.relative().child(
@@ -210,8 +240,9 @@ pub(super) fn workspace_scene(document: &Document, dark: bool, width: f32, prefe
         .child(div().h(scene.u(27.)).flex_shrink_0().flex().items_center().justify_between()
             .rounded(scene.shape(27.)).px(scene.u(6.).max(px(corner_inset(f32::from(scene.shape(27.))))))
             .bg(themes::surface_for(Surface::Toolbar, document, dark))
-            .child(scene.label("Postline", 12.).font_weight(FontWeight::SEMIBOLD))
+            .child(scene.label(if scene.bash() { "bash - postline:~/Community" } else { "Postline" }, 12.).font_weight(FontWeight::SEMIBOLD))
             .child(scene.label("−  □  ×", 11.).text_color(scene.color("muted"))))
+        .child(scene.tabs())
         .child(div().flex().flex_1().min_h(px(0.)).min_w(px(0.)).gap(scene.u(6.))
             .when(document.layout.positions.navigation == Side::Right, |row| row.flex_row_reverse())
             .child(scene.navigation(false).w(scene.u(150.)).flex_shrink_0())
@@ -236,6 +267,7 @@ pub(super) fn layout_scenes(document: &Document, dark: bool, viewport_width: f32
             .child(div().w_full().min_w(px(0.)).h(scene.u(255.)).flex().gap(scene.u(4.))
                 .rounded(radius).overflow_hidden().border_1().border_color(scene.color("border"))
                 .p(scene.u(6.).max(px(corner_inset(f32::from(radius)))))
+                .when(scene.bash(), |frame| frame.font_family(themes::bash::FONT))
                 .text_color(scene.color("text")).bg(themes::surface_for(Surface::Canvas, document, dark))
                 .children(themes::columns(document.layout.positions, members).into_iter().filter_map(|column| {
                     Some(match column {

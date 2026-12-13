@@ -471,7 +471,7 @@ fn inline_video_surface(aspect: f32, cx: &App) -> Div {
 type VideoViewport = Rc<Cell<Option<Bounds<Pixels>>>>;
 
 pub(super) fn overlay_inset(radius: Pixels) -> Pixels {
-    px((f32::from(radius).max(0.) * (1. - std::f32::consts::FRAC_1_SQRT_2)).ceil())
+    px(crate::ui::corner_inset(f32::from(radius).max(0.)))
 }
 
 fn video_control_background(
@@ -1041,9 +1041,7 @@ impl Player {
                     .flex()
                     .items_center()
                     .tooltip(|window, cx| {
-                        gpui_component::tooltip::Tooltip::new(tr("media_player.position"))
-                            .rounded(Theme::global(cx).radius)
-                            .build(window, cx)
+                        crate::ui::popup::tooltip(tr("media_player.position"), window, cx)
                     })
                     .child(
                         Slider::new(&self.seek)
@@ -1097,9 +1095,7 @@ impl Player {
                         .flex()
                         .items_center()
                         .tooltip(|window, cx| {
-                            gpui_component::tooltip::Tooltip::new(tr("media_player.volume"))
-                                .rounded(Theme::global(cx).radius)
-                                .build(window, cx)
+                            crate::ui::popup::tooltip(tr("media_player.volume"), window, cx)
                         })
                         .child(
                             Slider::new(&self.volume)

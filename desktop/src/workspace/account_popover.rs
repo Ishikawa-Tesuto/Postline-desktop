@@ -480,10 +480,7 @@ impl Workspace {
                                                             badge.icon.clone()
                                                         })
                                                         .tooltip(move |window, cx| {
-                                                            gpui_component::tooltip::Tooltip::new(
-                                                                tooltip.clone(),
-                                                            )
-                                                            .build(window, cx)
+                                                            crate::ui::popup::tooltip(tooltip.clone(), window, cx)
                                                         })
                                                 }))
                                                 .when(badges.len() > 4, |items| {
@@ -670,6 +667,7 @@ impl Workspace {
                     .selected(selected)
                     .child(
                         div().w_full().flex().items_center().justify_between()
+                            .child(crate::server_icons::action_icon(crate::server_icons::PEOPLE).size(px(16.)))
                             .child(div().min_w(px(0.)).truncate().child(label))
                             .when(selected, |row| row.child("✓")),
                     )
@@ -693,6 +691,7 @@ impl Workspace {
                     .justify_start()
                     .min_h(style.row_height)
                     .custom(style.button(cx))
+                    .child(crate::server_icons::action_icon(crate::server_icons::SETTINGS).size(px(16.)))
                     .label(tr("accounts.manage"))
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.accounts_menu_open = false;

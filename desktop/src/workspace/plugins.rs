@@ -323,9 +323,9 @@ impl Workspace {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
+                                    .min_w(px(0.))
                                     .gap_2()
-                                    .child(
+                                    .child(div().flex_1().min_w(px(0.)).child(
                                         controls::toggle(
                                             ("plugin-enabled", index),
                                             plugin.manifest.name.clone(),
@@ -344,11 +344,12 @@ impl Workspace {
                                                 }
                                             }),
                                         ),
-                                    )
+                                    ))
                                     .child(
-                                        Button::new(("plugin-remove", index))
-                                            .ghost()
-                                            .label(tr("common.delete"))
+                                        super::controls::icon_action(("plugin-remove", index),
+                                            tr("common.delete"), crate::server_icons::TRASH)
+                                            .text_color(colors.danger)
+                                            .flex_shrink_0()
                                             .on_click(cx.listener(move |view, _, _, cx| {
                                                 let mut installed = view.plugins.installed.clone();
                                                 installed
@@ -414,7 +415,7 @@ impl Workspace {
                         let weak = weak.clone();
                         let channel = channel.to_owned();
                         let id = id.clone();
-                        commands = commands.item(Item::new(snippet.label.clone()).on_click(
+                        commands = commands.item(Item::new(snippet.label.clone()).symbol(crate::server_icons::CHAT).on_click(
                             move |_, window, cx| {
                                 let weak = weak.clone();
                                 let channel = channel.clone();
@@ -453,11 +454,11 @@ impl Workspace {
                     }
                     commands
                 });
-                list = list.item(Item::submenu(plugin.manifest.name.clone(), commands));
+                list = list.item(Item::submenu(plugin.manifest.name.clone(), commands).symbol(crate::server_icons::PLUGIN));
             }
             list
         });
-        Some(Item::submenu(tr("plugins.title"), list))
+        Some(Item::submenu(tr("plugins.title"), list).symbol(crate::server_icons::PLUGIN))
     }
 }
 

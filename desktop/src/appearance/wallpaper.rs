@@ -439,7 +439,7 @@ pub(crate) fn enabled(cx: &App) -> bool {
         .is_some_and(|state| state.image.is_some())
 }
 
-pub(crate) fn layer(id: &'static str, cx: &App) -> Option<gpui::Div> {
+pub(crate) fn layer(id: &'static str, radius: gpui::Pixels, cx: &App) -> Option<gpui::Div> {
     let image = cx.global::<Wallpaper>().image.clone()?;
     let options = cx.global::<Wallpaper>().options;
     let fit = if options.wallpaper_fit {
@@ -460,6 +460,7 @@ pub(crate) fn layer(id: &'static str, cx: &App) -> Option<gpui::Div> {
                 _ => img(image)
                     .id(id)
                     .size_full()
+                    .rounded(radius)
                     .object_fit(fit)
                     .into_any_element(),
             }),

@@ -98,6 +98,9 @@ impl Item {
         self.shortcut = Some(label.into());
         self
     }
+    pub fn symbol(self, path: &'static str) -> Self {
+        self.icon(crate::server_icons::action_icon(path))
+    }
     pub fn icon(mut self, icon: Icon) -> Self {
         self.icon = Some(icon);
         self
@@ -147,7 +150,7 @@ impl Menu {
                     parent: None,
                     bounds: Bounds::default(),
                     rows: vec![],
-                    min_width: px(200.),
+                    min_width: px(232.),
                     max_width: px(360.),
                     inline: false,
                     motion: None,
@@ -389,10 +392,6 @@ impl Render for Menu {
             .unwrap_or(1.);
         let closing = self.motion.as_ref().is_some_and(Motion::closing);
         let weak = cx.weak_entity();
-        let has_icons = self
-            .items
-            .iter()
-            .any(|item| item.icon.is_some() || item.checked);
         let mut body = style
             .shell("context-menu")
             .key_context(CONTEXT)
@@ -452,9 +451,13 @@ impl Render for Menu {
             .child(
                 div()
                     .id("context-menu-items")
-                    .max_h((window.viewport_size().height - px(32.)).max(px(0.)))
+                    // Leave the inset outside the scroll mask, so a partially
+                    // visible highlighted row cannot paint over a rounded corner.
+                    .max_h((window.viewport_size().height - px(32.) - style.padding * 2.).max(px(0.)))
+                    .my(style.padding)
+                    .px(style.padding)
+                    .overflow_x_hidden()
                     .overflow_y_scroll()
-                    .p(style.padding)
                     .flex()
                     .flex_col()
                     .gap(px(2.))
@@ -494,6 +497,7 @@ impl Render for Menu {
                                         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                                         .on_click(|_, _, cx| cx.stop_propagation())
                                         .child(div().flex().items_center().gap_2().text_sm()
+                                            .children(item.icon.map(|icon| icon.size(px(16.))))
                                             .child(div().flex_1().min_w(px(0.)).child(item.label))
                                             .child(div().flex_shrink_0().text_xs().text_color(muted).child(format!("{percent}%"))))
                                         // The thumb extends past the track at 0 and 100.
@@ -536,18 +540,16 @@ impl Render for Menu {
                                     .when(!enabled, |row| row.opacity(0.45))
                                     .when(selected, |row| row.bg(style.highlight))
                                     .when(item.danger, |row| row.text_color(danger))
-                                    .when(has_icons, |row| {
-                                        row.child(
-                                            div()
-                                                .w(px(18.))
-                                                .flex_shrink_0()
-                                                .children(item.icon.map(|icon| icon.size(px(16.))))
-                                                .when(item.checked, |row| row.child("✓")),
-                                        )
-                                    })
+                                    .child(div().size(px(18.)).flex_shrink_0().flex().items_center().justify_center()
+                                        .child(item.icon.unwrap_or_else(|| crate::server_icons::action_icon(
+                                            if item.danger { crate::server_icons::TRASH } else { crate::server_icons::MORE }
+                                        )).size(px(16.))))
                                     .child(
                                         div().flex_1().min_w(px(0.)).truncate().child(item.label),
                                     )
+                                    .when(item.checked, |row| row.child(
+                                        crate::server_icons::action_icon(crate::server_icons::CHECK).size(px(15.))
+                                    ))
                                     .children(item.shortcut.map(|text| {
                                         div()
                                             .text_xs()
@@ -601,6 +603,7 @@ impl Render for Menu {
                 .absolute()
                 .inset_0(),
             );
+        // Clip the item viewport only. Submenus extend outside the parent shell.
         if let Some((ix, child)) = self
             .opened
             .and_then(|ix| Some((ix, self.items[ix].submenu.clone()?)))

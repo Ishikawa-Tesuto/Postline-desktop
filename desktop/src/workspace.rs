@@ -485,7 +485,7 @@ impl Workspace {
         let draft = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(tr("common.write_a_message"))
-                .auto_grow(1, 5)
+                .multi_line(true)
         });
         cx.subscribe(
             &draft,

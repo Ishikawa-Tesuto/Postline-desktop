@@ -10,11 +10,11 @@ use super::{selection::Selection, Workspace};
 /// Keep the thumb size independent of rows being measured during paint.
 /// Dragging still maps to GPUI's current scrolling range.
 #[derive(Clone)]
-pub(super) struct HistoryScrollbar(pub(super) ListState);
+pub(super) struct HistoryScrollbar(pub(super) ListState, pub(super) Pixels);
 
 impl HistoryScrollbar {
     fn extent(&self) -> Pixels {
-        let viewport = self.0.viewport_bounds().size.height;
+        let viewport = (self.0.viewport_bounds().size.height - self.1).max(px(0.));
         (px(self.0.item_count() as f32 * 64.) - viewport).max(viewport * 0.25)
     }
 
@@ -44,6 +44,7 @@ impl ScrollbarHandle for HistoryScrollbar {
 
     fn content_size(&self) -> Size<Pixels> {
         let mut size = self.0.viewport_bounds().size;
+        size.height = (size.height - self.1).max(px(0.));
         if self.measured_extent() > px(0.) {
             size.height += self.extent();
         }
@@ -143,6 +144,7 @@ pub(super) struct ChatHistory {
     pub(super) at_bottom: bool,
     pub(super) finding_unread: bool,
     pub(super) unread_divider: Option<u64>,
+    pub(super) composer_overlap: Pixels,
     pub(super) viewport_revision: u64,
     pub(super) selection: Option<Selection>,
     pub(super) drag_scroll: super::history_drag::DragScroll,
@@ -166,6 +168,7 @@ impl ChatHistory {
             at_bottom: true,
             finding_unread: false,
             unread_divider: None,
+            composer_overlap: px(0.),
             viewport_revision: 0,
             selection: None,
             drag_scroll: Default::default(),

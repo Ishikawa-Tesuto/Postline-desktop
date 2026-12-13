@@ -5,6 +5,22 @@ use gpui::prelude::*;
 use gpui::{div, px, App, Div, ElementId, IntoElement, SharedString};
 use gpui_component::{button::ButtonVariants, Theme};
 
+#[derive(IntoElement)]
+pub(super) struct ActionGlyph(pub(super) &'static str);
+
+impl gpui::RenderOnce for ActionGlyph {
+    fn render(self, _: &mut gpui::Window, cx: &mut App) -> impl IntoElement {
+        use crate::appearance::themes::bash;
+        if bash::active(cx) {
+            if let Some(text) = bash::glyph(self.0) {
+                return div().font_family(bash::FONT).text_size(px(if text.len() > 2 {10.} else {13.}))
+                    .line_height(px(18.)).child(text).into_any_element();
+            }
+        }
+        action_icon(self.0).size(px(18.)).into_any_element()
+    }
+}
+
 pub(super) fn icon_action(
     id: impl Into<ElementId>,
     name: impl Into<SharedString>,
@@ -13,7 +29,7 @@ pub(super) fn icon_action(
     Button::new(id)
         .ghost()
         .icon_only()
-        .child(action_icon(icon).size(px(18.)))
+        .child(ActionGlyph(icon))
         .tooltip(name)
 }
 
@@ -49,7 +65,9 @@ pub(super) fn segmented_control(
         .flex_wrap()
         .items_center()
         .gap_1()
-        .p_1()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .p(px(4.).max(px(crate::ui::corner_inset(f32::from(Theme::global(cx).radius)))))
         .bg(colors.sidebar)
         .rounded(Theme::global(cx).radius)
         .children(

@@ -427,7 +427,10 @@ impl Workspace {
             .child(
                 navigation::content()
                     .id(SharedString::from(format!("channel-{}", channel.id)))
-                    .child(channel_title(channel).flex_1().min_w(px(0.0)))
+                    .when(crate::appearance::themes::bash::active(cx), |row| row.child(
+                        div().flex_shrink_0().text_color(accent).child(if selected { "->" } else { "|-" })
+                    ))
+                    .child(channel_title(channel, cx).flex_1().min_w(px(0.0)))
                     .children(navigation::unread_badge(unread_count, cx))
                     .on_mouse_down(gpui::MouseButton::Middle, cx.listener({
                         let channel = channel.clone();
@@ -443,7 +446,7 @@ impl Workspace {
                         .children(self.channel_bookmark_button(channel, cx))
                         .when(has_voice_chat, |actions| {
                             actions.child(
-                                icon_button("voice-row-open-chat", tr("voice.chat_toggle"), CHAT)
+                                icon_button("voice-row-open-chat", self.voice_chat_action(&chat_room), CHAT)
                                     .tab_stop(false)
                                     .size(px(24.0))
                                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -527,7 +530,9 @@ impl Workspace {
                     .min_w(px(0.0))
                     .truncate()
                     .text_xs()
-                    .child(category.name.clone()),
+                    .child(if crate::appearance::themes::bash::active(cx) {
+                        format!("+-- {}/", category.name)
+                    } else { category.name.clone() }),
             )
             .when(self.can_manage_channels(), |row| {
                 row.border_t_1()
@@ -652,10 +657,10 @@ impl Workspace {
         let revision = self.server_revision;
         let account_revision = self.account_revision;
         let weak = cx.weak_entity();
-        let item = |label, run: fn(&mut Workspace, Option<&str>, &mut Window, &mut Context<Workspace>)| {
+        let item = |label, icon, run: fn(&mut Workspace, Option<&str>, &mut Window, &mut Context<Workspace>)| {
             let weak = weak.clone();
             let category = category.clone();
-            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            PopupMenuItem::new(label).symbol(icon).on_click(move |_, window, cx| {
                 let weak = weak.clone();
                 let category = category.clone();
                 window.defer(cx, move |window, cx| {
@@ -669,7 +674,7 @@ impl Workspace {
                 });
             })
         };
-        let mut items = vec![item(tr("channels.hide_muted_channels"), |view, _, _, cx| {
+        let mut items = vec![item(tr("channels.hide_muted_channels"), crate::server_icons::EYE, |view, _, _, cx| {
             if let Some(key) = view.channel_visibility_key() {
                 if !view.hide_muted_channels.remove(&key) {
                     view.hide_muted_channels.insert(key);
@@ -681,7 +686,7 @@ impl Workspace {
             }
         }).checked(self.hide_muted_channels.contains(&key))];
         if self.can_manage_channels() {
-            items.push(item(tr("common.create_channel"), |view, category, window, cx| {
+            items.push(item(tr("common.create_channel"), crate::server_icons::ADD, |view, category, window, cx| {
                 if view.can_manage_channels() {
                     match category {
                         Some(id) => view.create_channel_in(id.to_owned(), window, cx),
@@ -689,14 +694,14 @@ impl Workspace {
                     }
                 }
             }));
-            items.push(item(tr("common.create_category"), |view, _, window, cx| {
+            items.push(item(tr("common.create_category"), crate::server_icons::FOLDER, |view, _, window, cx| {
                 if view.can_manage_channels() {
                     view.create_category_from_menu(window, cx);
                 }
             }));
         }
         if self.can_invite() {
-            items.push(item(tr("servers.copy_invite"), |view, _, _, cx| view.invite(cx))
+            items.push(item(tr("servers.copy_invite"), crate::server_icons::LINK, |view, _, _, cx| view.invite(cx))
                 .disabled(self.invite_pending));
         }
         items
@@ -748,7 +753,15 @@ impl Workspace {
             let action = std::rc::Rc::new(action);
             let weak = weak.clone();
             let item = item.clone();
-            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            let icon = match action.as_ref() {
+                ListAction::Open(_) => crate::server_icons::SETTINGS,
+                ListAction::Rules => crate::server_icons::SHIELD,
+                ListAction::Notifications(_) => crate::server_icons::BELL,
+                ListAction::VoiceChat => crate::server_icons::VOICE,
+                ListAction::CreateIn(_) => crate::server_icons::ADD,
+                ListAction::Move(..) => crate::server_icons::FOLDER,
+            };
+            PopupMenuItem::new(label).symbol(icon).on_click(move |_, window, cx| {
                 let weak = weak.clone();
                 let item = item.clone();
                 let action = action.clone();
@@ -882,7 +895,7 @@ impl Workspace {
                 .into_iter()
                 .fold(menu.min_w(px(200.0)), |menu, option| menu.item(option));
             let menu = if let Some(destinations) = destinations {
-                menu.item(PopupMenuItem::submenu(tr("channels.move_to"), destinations))
+                menu.item(PopupMenuItem::submenu(tr("channels.move_to"), destinations).symbol(crate::server_icons::FOLDER))
             } else {
                 menu
             };

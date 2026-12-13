@@ -66,7 +66,7 @@ impl VoiceChat {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx)
             .placeholder(tr("common.write_a_message"))
-            .auto_grow(1, 5));
+            .multi_line(true));
         cx.subscribe(&input, |view, input, event: &InputEvent, cx| {
             if !matches!(event, InputEvent::Change) || !view.voice_chat.open { return; }
             let Some(id) = view.voice_chat.channel_id.as_ref() else { return; };
@@ -149,9 +149,17 @@ impl VoiceChat {
 }
 
 impl Workspace {
-    /// Invoked by the channel row and the global call controls.
+    pub(super) fn voice_chat_open_for(&self, room: &Channel) -> bool {
+        self.voice_chat.open && room.linked_text_channel_id.as_deref()
+            .is_some_and(|id| !id.is_empty() && self.voice_chat.channel_id.as_deref() == Some(id))
+    }
+
+    pub(super) fn voice_chat_action(&self, room: &Channel) -> &'static str {
+        if self.voice_chat_open_for(room) { tr("voice.close_chat") } else { tr("channels.open_voice_chat") }
+    }
+
     pub(super) fn toggle_floating_voice_chat(&mut self, room: Channel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.voice_chat.open && self.voice_chat.channel_id.as_deref() == room.linked_text_channel_id.as_deref() {
+        if self.voice_chat_open_for(&room) {
             self.close_floating_voice_chat(cx);
         } else {
             self.open_floating_voice_chat(room, None, window, cx);
@@ -492,15 +500,15 @@ impl Workspace {
             .child(div().id("voice-chat-grip").flex().items_center().justify_between()
                 .h(px(HEADER_HEIGHT)).flex_shrink_0().gap_2().px_3()
                 .border_b_1().border_color(colors.border)
-                .child(div().flex_1().min_w(px(0.0)).h_full().flex().items_center().cursor_grab()
+                .child(div().flex_1().min_w(px(0.0)).h_full().overflow_hidden().flex().items_center().cursor_grab()
                     .on_mouse_down(MouseButton::Left, cx.listener(|view, event, window, cx| {
                         view.start_voice_chat_drag(event, None, window, cx);
                     }))
                     .when_some(self.voice_chat.room.as_ref(), |title, room| {
-                        title.child(render::channel_title(room).font_weight(gpui::FontWeight::BOLD))
+                        title.child(render::channel_title(room, cx).font_weight(gpui::FontWeight::BOLD))
                     }))
                 .children(self.older_history_button(HistoryView::VoiceChat, self.voice_chat.live, cx))
-                .child(render::icon_button("close-floating-voice-chat", tr("common.close"), server_icons::CLOSE)
+                .child(render::icon_button("close-floating-voice-chat", tr("voice.close_chat"), server_icons::CLOSE)
                     .on_click(cx.listener(|view, _, _, cx| view.close_floating_voice_chat(cx)))))
             .child(div().id("floating-voice-history").relative().flex_1().min_h(px(0.0)).flex().flex_col()
                 .when(self.voice_chat.live && self.voice_chat.history.timeline.items().is_empty()
@@ -516,7 +524,7 @@ impl Workspace {
             })
             .when_some(self.voice_chat.channel_id.as_deref(), |panel, id| {
                 panel.child(self.outgoing_panel(id, HistoryView::VoiceChat, self.voice_chat.live, cx))
-                    .child(self.composer(Surface::VoiceChat, id, cx))
+                    .child(self.composer(Surface::VoiceChat, id, width, height, cx))
             })
             .children(RESIZE_HANDLES.into_iter().enumerate().map(|(index, edges)| {
                 Self::voice_chat_resize_handle(index, edges, cx)

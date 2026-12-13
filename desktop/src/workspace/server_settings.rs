@@ -275,6 +275,7 @@ impl Workspace {
     pub(super) fn server_header(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let server = self.server.as_ref()?;
         let colors = Theme::global(cx).colors;
+        let bash = crate::appearance::themes::bash::active(cx);
         let banner = self.server_banner.clone();
         let has_banner = server.banner_url.is_some() || banner.is_some();
         let over_art = banner.is_some();
@@ -332,7 +333,11 @@ impl Workspace {
                     header.style().aspect_ratio = Some(SERVER_BANNER_ASPECT_RATIO);
                     header
                 })
-                .when(!has_banner, |header| header.h(px(42.)))
+                .when(!has_banner, |header| header.h(px(if bash { 100. } else { 42. })))
+                .when(bash && !has_banner, |header| header.child(
+                    div().absolute().top(px(42.)).left_0().right_0()
+                        .child(crate::appearance::themes::bash::banner(colors.primary, 1.))
+                ))
                 .rounded_tl(banner_radius)
                 .rounded_tr(banner_radius)
                 .overflow_hidden()
@@ -390,7 +395,8 @@ impl Workspace {
                                         .gap_2()
                                         .min_w(px(0.0))
                                         .text_color(foreground)
-                                        .child(div().flex_shrink_0().child(icon))
+                                        .when(!bash, |row| row.child(div().flex_shrink_0().child(icon)))
+                                        .when(bash, |row| row.child(div().text_color(colors.primary).child("~/")))
                                         .child(
                                             div()
                                                 .truncate()
@@ -399,7 +405,7 @@ impl Workspace {
                                                 .child(server.name.clone()),
                                         )
                                         .child(
-                                            div().flex_shrink_0().text_xs().child(if show_menu {
+                                            div().flex_shrink_0().text_xs().child(if bash { if show_menu { "[-]" } else { "[+]" } } else if show_menu {
                                                 "▴"
                                             } else {
                                                 "▾"
@@ -448,9 +454,9 @@ impl Workspace {
         let account = self.account_revision;
         let revision = self.server_revision;
         let weak = cx.weak_entity();
-        let item = |name, run: fn(&mut Workspace, Server, &mut Window, &mut Context<Workspace>)| {
+        let item = |name, icon, run: fn(&mut Workspace, Server, &mut Window, &mut Context<Workspace>)| {
             let weak = weak.clone(); let server = server.clone();
-            PopupMenuItem::new(name).on_click(move |_, window, cx| {
+            PopupMenuItem::new(name).symbol(icon).on_click(move |_, window, cx| {
                 let weak = weak.clone(); let id = server.id.clone();
                 window.defer(cx, move |window, cx| {
                     let _ = weak.update(cx, |view, cx| {
@@ -469,7 +475,7 @@ impl Workspace {
               ("notifications.8_hours", 28_800_000), ("notifications.until_enabled", -1) ]
                 .into_iter().fold(menu, |menu, (key, duration)| {
                     let weak = weak.clone(); let target = target.clone();
-                    menu.item(PopupMenuItem::new(tr(key)).disabled(mute_disabled).on_click(move |_, window, cx| {
+                    menu.item(PopupMenuItem::new(tr(key)).symbol(crate::server_icons::CLOCK).disabled(mute_disabled).on_click(move |_, window, cx| {
                         let weak = weak.clone(); let target = target.clone();
                         window.defer(cx, move |window, cx| {
                             let _ = weak.update(cx, |view, cx| {
@@ -484,23 +490,23 @@ impl Workspace {
                 })
         }));
         let popup = PopupMenu::build(window, cx, |menu, _, _| {
-            menu.min_w(px(216.))
-                .item(item(tr("inbox.mark_as_read"), |view, server, _, cx| view.mark_server_read(server.id, cx))
+            menu.min_w(px(296.))
+                .item(item(tr("inbox.mark_as_read"), crate::server_icons::CHECK, |view, server, _, cx| view.mark_server_read(server.id, cx))
                     .disabled(self.marking_servers.contains(&id)))
                 .separator()
-                .when(can_invite, |menu| menu.item(item(tr("servers.copy_invite"), |view, server, window, cx| {
+                .when(can_invite, |menu| menu.item(item(tr("servers.copy_invite"), crate::server_icons::LINK, |view, server, window, cx| {
                     view.select_server(server, window, cx);
                     if view.can_invite() { view.invite(cx); }
                 }).disabled(self.invite_pending)).separator())
-                .when_some(mute_menu, |menu, child| menu.item(PopupMenuItem::submenu(tr("servers.mute_server"), child).disabled(mute_disabled)))
-                .when(muted, |menu| menu.item(item(tr("servers.unmute_server"), |view, server, _, cx| {
+                .when_some(mute_menu, |menu, child| menu.item(PopupMenuItem::submenu(tr("servers.mute_server"), child).symbol(crate::server_icons::MUTE).disabled(mute_disabled)))
+                .when(muted, |menu| menu.item(item(tr("servers.unmute_server"), crate::server_icons::BELL, |view, server, _, cx| {
                     view.save_notifications(Some(super::notifications::Target {scope: "servers", id: server.id, label: server.name}),
                         serde_json::json!({"mutedUntil": 0}), cx);
                 }).disabled(mute_disabled)))
-                .item(item(tr("common.notifications"), |view, server, window, cx| {
+                .item(item(tr("common.notifications"), crate::server_icons::BELL, |view, server, window, cx| {
                     view.open_notification_settings(Some(super::notifications::Target {scope: "servers", id: server.id, label: server.name}), window, cx);
                 }))
-                .item(item(tr("channels.hide_muted_channels"), |view, server, _, cx| {
+                .item(item(tr("channels.hide_muted_channels"), crate::server_icons::EYE, |view, server, _, cx| {
                     let Some(session) = view.session.as_ref() else { return; };
                     let key = (session.user.id.clone(), server.id);
                     if !view.hide_muted_channels.remove(&key) { view.hide_muted_channels.insert(key); }
@@ -508,26 +514,27 @@ impl Workspace {
                     cx.notify();
                 }).checked(self.hide_muted_channels.contains(&visibility)))
                 .separator()
-                .when(can_manage, |menu| menu.item(item(tr("common.server_settings"), |view, server, window, cx| {
+                .when(can_manage, |menu| menu.item(item(tr("common.server_settings"), crate::server_icons::SETTINGS, |view, server, window, cx| {
                     view.select_server(server, window, cx);
                     view.show_server_settings(window, cx);
                 })))
-                .item(item(tr("servers.edit_server_profile"), |view, server, window, cx| {
+                .item(item(tr("servers.edit_server_profile"), crate::server_icons::EDIT, |view, server, window, cx| {
                     let Some(user) = view.session.as_ref().map(|session| session.user.id.clone()) else { return; };
                     view.show_profile(super::profiles::ProfileTarget::new(user, Some(&server.id)), window, cx);
                     view.open_profile_editor(window, cx);
                 }))
                 .when(can_channels, |menu| menu.separator()
-                    .item(item(tr("common.create_channel"), |view, server, window, cx| {
+                    .item(item(tr("common.create_channel"), crate::server_icons::ADD, |view, server, window, cx| {
                         view.select_server(server, window, cx);
                         if view.can_manage_channels() { view.create_channel_from_menu(window, cx); }
                     }))
-                    .item(item(tr("common.create_category"), |view, server, window, cx| {
+                    .item(item(tr("common.create_category"), crate::server_icons::FOLDER, |view, server, window, cx| {
                         view.select_server(server, window, cx);
                         if view.can_manage_channels() { view.create_category_from_menu(window, cx); }
                     })))
                 .when(server.id != "postline", |menu| menu.separator()
                     .item(item(tr(if own { "servers.delete_server" } else { "servers.leave_server" }),
+                        if own { crate::server_icons::TRASH } else { crate::server_icons::BACK },
                         |view, server, window, cx| view.confirm_server_removal(server, window, cx)).danger(true)))
                 .separator()
                 .item(PopupMenuItem::new(tr("servers.copy_server_id")).icon(action_icon(COPY))

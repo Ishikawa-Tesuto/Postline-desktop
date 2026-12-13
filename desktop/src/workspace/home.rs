@@ -1556,7 +1556,8 @@ impl Workspace {
                     .h_auto()
                     .rounded(style.radius.min(px(8.)))
                     .h(px(30.0))
-                    .child(format!("+ {}", tr("home.new_folder")))
+                    .child(crate::server_icons::action_icon(crate::server_icons::ADD).size(px(16.)))
+                    .child(tr("home.new_folder"))
                     .disabled(disabled || self.home.folders.len() >= 20)
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.edit_folder(FolderEdit::New, window, cx);
@@ -1595,7 +1596,8 @@ impl Workspace {
                             .rounded(style.radius.min(px(8.)))
                             .h(px(27.0))
                             .selected(selected)
-                            .child(title)
+                            .child(crate::server_icons::action_icon(crate::server_icons::FOLDER).size(px(16.)))
+                            .child(div().min_w(px(0.)).truncate().child(title))
                             .on_click(cx.listener(
                                 move |view, _, _, cx| {
                                     view.home.chat_filter = ChatFilter::Folder(id.clone());
@@ -1629,6 +1631,7 @@ impl Workspace {
                         .h_auto()
                         .rounded(style.radius.min(px(8.)))
                         .h(px(28.0))
+                        .child(crate::server_icons::action_icon(crate::server_icons::EDIT).size(px(16.)))
                         .child(tr("home.rename"))
                         .disabled(disabled)
                         .on_click(cx.listener({
@@ -1649,6 +1652,7 @@ impl Workspace {
                         .h_auto()
                         .rounded(style.radius.min(px(8.)))
                         .h(px(28.0))
+                        .child(crate::server_icons::action_icon(crate::server_icons::TRASH).size(px(16.)))
                         .child(tr("home.delete_folder"))
                         .disabled(disabled)
                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -2158,6 +2162,10 @@ fn home_avatar(
     size: f32,
     cx: &App,
 ) -> gpui::Div {
+    if crate::appearance::themes::bash::active(cx) {
+        return crate::appearance::themes::bash::presence(status, cx)
+            .size(px(size)).flex().items_center().justify_center();
+    }
     div()
         .size(px(size))
         .relative()
@@ -2223,7 +2231,7 @@ impl Workspace {
         let copy_channel = dm.id.clone();
         let read_id = dm.id.clone();
         let read_weak = weak.clone();
-        let mark_read = Item::new(tr("inbox.mark_as_read"))
+        let mark_read = Item::new(tr("inbox.mark_as_read")).symbol(crate::server_icons::CHECK)
             .disabled(dm.unread_count == 0)
             .on_click(move |_, window, cx| {
                 let weak = read_weak.clone();
@@ -2250,7 +2258,7 @@ impl Workspace {
                     tr("home.pin")
                 },
                 json!({"pinned":!dm.pinned,"archived":false}),
-            ))
+            ).symbol(crate::server_icons::PIN))
             .when_some(profile, |menu, item| menu.item(item))
             .item(action(
                 if dm.archived {
@@ -2259,9 +2267,9 @@ impl Workspace {
                     tr("home.archive_2")
                 },
                 json!({"archived":!dm.archived,"pinned":false}),
-            ))
+            ).symbol(crate::server_icons::INBOX))
             .item(
-                Item::new(tr("common.notifications")).on_click(move |_, window, cx| {
+                Item::new(tr("common.notifications")).symbol(crate::server_icons::BELL).on_click(move |_, window, cx| {
                     let weak = weak.clone();
                     let target = target.clone();
                     window.defer(cx, move |window, cx| {
@@ -2277,20 +2285,20 @@ impl Workspace {
             .separator()
             .item(Item::label(tr("home.move_to_folder")))
             .item(
-                action(tr("home.no_folder"), json!({"folderId":null}))
+                action(tr("home.no_folder"), json!({"folderId":null})).symbol(crate::server_icons::FOLDER)
                     .checked(dm.folder_id.is_none()),
             )
             .map(|menu| {
                 self.home.folders.iter().fold(menu, |menu, folder| {
                     menu.item(
-                        action(&folder.name, json!({"folderId":folder.id}))
+                        action(&folder.name, json!({"folderId":folder.id})).symbol(crate::server_icons::FOLDER)
                             .checked(dm.folder_id.as_deref() == Some(folder.id.as_str())),
                     )
                 })
             })
             .separator()
             .when_some(copy_user, |menu, item| menu.item(item))
-            .item(Item::new(tr("home.copy_channel_id")).on_click(move |_, _, cx| {
+            .item(Item::new(tr("home.copy_channel_id")).symbol(crate::server_icons::ID).on_click(move |_, _, cx| {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_channel.clone()));
             }))
         });

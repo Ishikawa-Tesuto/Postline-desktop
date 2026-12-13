@@ -13,7 +13,7 @@ use gpui::{
     div, prelude::*, px, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, Window,
 };
-use gpui_component::{button::ButtonVariants, tooltip::Tooltip, Theme};
+use gpui_component::{button::ButtonVariants, Theme};
 
 use super::{
     modals::{ModalContent, OpenModal},
@@ -367,7 +367,7 @@ impl Workspace {
                     .cursor_col_resize()
                     .rounded(radius)
                     .hover(move |grip| grip.bg(hover_color))
-                    .tooltip(|window, cx| Tooltip::new(tr("layout.resize_hint")).build(window, cx))
+                    .tooltip(|window, cx| crate::ui::popup::tooltip(tr("layout.resize_hint"), window, cx))
                     .child(div().w(px(3.)).h(px(20.)).rounded(radius).bg(grip_color))
                     .on_mouse_down(
                         MouseButton::Left,

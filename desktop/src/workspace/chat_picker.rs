@@ -358,7 +358,7 @@ pub(super) fn render_sticker(id: &str) -> gpui::AnyElement {
     div()
         .id(sticker.id)
         .tooltip(move |window, cx| {
-            gpui_component::tooltip::Tooltip::new(tr(sticker.label)).build(window, cx)
+            crate::ui::popup::tooltip(tr(sticker.label), window, cx)
         })
         .w(px(144.))
         .max_w_full()
@@ -430,6 +430,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_picker_tab(surface, reaction_message, false, anchor, window, cx);
+    }
+
+    pub(super) fn open_picker_tab(
+        &mut self,
+        surface: Surface,
+        reaction_message: Option<u64>,
+        stickers: bool,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(channel) = self.channel_id_on_surface(surface).map(str::to_owned) else {
             return;
         };
@@ -439,14 +451,20 @@ impl Workspace {
         }) {
             return;
         }
-        if self.popup_closed_on_press(super::menus::PopupTrigger::ChatPicker(surface, reaction_message), anchor) {
+        if self.popup_closed_on_press(super::menus::PopupTrigger::ChatPicker(surface, reaction_message, stickers), anchor) {
             return;
         }
         if self.chat_picker.as_ref().is_some_and(|picker| {
             picker.surface == surface && picker.channel == channel
                 && picker.reaction_message == reaction_message && !picker.motion.closing()
         }) {
-            self.close_chat_picker(true, window, cx);
+            if let Some(picker) = self.chat_picker.as_mut().filter(|p| p.stickers != stickers) {
+                picker.stickers = stickers;
+                picker.anchor = anchor;
+                cx.notify();
+            } else {
+                self.close_chat_picker(true, window, cx);
+            }
             return;
         }
         self.emoji_preferences.get_or_insert_with(EmojiPreferences::load);
@@ -469,7 +487,7 @@ impl Workspace {
             channel,
             anchor,
             query,
-            stickers: false,
+            stickers,
             reaction_message,
             filter: String::new(),
             entries: Vec::new(),
@@ -879,11 +897,12 @@ impl Workspace {
                     )
                     .w(width)
                     .h(height)
+                    .overflow_hidden()
                     .p(style.padding)
                     .gap_2()
                     .on_mouse_down_out(cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
                         if let Some(picker) = &view.chat_picker {
-                            view.note_popup_outside_press(super::menus::PopupTrigger::ChatPicker(picker.surface, picker.reaction_message), event.position);
+                            view.note_popup_outside_press(super::menus::PopupTrigger::ChatPicker(picker.surface, picker.reaction_message, picker.stickers), event.position);
                         }
                         view.close_chat_picker(false, window, cx);
                     }))

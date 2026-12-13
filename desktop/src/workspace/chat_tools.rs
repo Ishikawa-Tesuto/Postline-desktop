@@ -7,7 +7,7 @@ use crate::{
     navigation::{
         ConversationTab, SavedMessage, SavedMessagePreview, MAX_SAVED_MESSAGES, MAX_TABS,
     },
-    server_icons::{action_icon, bookmark_icon, CHAT, CLOSE, MAIL, PIN},
+    server_icons::{bookmark_icon, CHAT, CLOSE, MAIL, PIN},
     ui::controls::Button,
 };
 
@@ -199,10 +199,11 @@ impl Workspace {
             return None;
         }
         let current = self.current_chat_tab();
-        use crate::ui::navigation::{tab, tab_label, tab_strip};
-        let primary = Button::new("primary-chat-tab")
+        use crate::ui::navigation::{tab, tab_label, tab_strip, tab_target};
+        let focus_color = Theme::global(cx).colors.primary;
+        let primary = tab_target("primary-chat-tab")
             .child(tab_label(
-                action_icon(MAIL).size(px(16.)),
+                Self::tab_symbol(MAIL, cx),
                 tr("chat_tools.primary_tab"),
             ))
             .on_click(cx.listener(|view, _, window, cx| {
@@ -210,7 +211,6 @@ impl Workspace {
             }));
         Some(
             tab_strip("conversation-tabs", cx)
-                .bg(crate::appearance::wallpaper::Region::Toolbar.tint(Theme::global(cx).colors.sidebar, cx))
                 .child(tab(
                     ("chat-tab", 0usize),
                     self.active_chat_tab == 0,
@@ -231,8 +231,9 @@ impl Workspace {
                             };
                             let label = &shown.label;
                             let pinned = entry.pinned;
-                            let open = Button::new(("switch-chat-tab", index))
-                                .tooltip(label.clone())
+                            let title = label.clone();
+                            let open = tab_target(("switch-chat-tab", index))
+                                .tooltip(move |window, cx| crate::ui::popup::tooltip(title.clone(), window, cx))
                                 .child(tab_label(self.chat_tab_icon(shown, cx), label.clone()))
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.switch_chat_tab(index, window, cx);
@@ -261,15 +262,13 @@ impl Workspace {
                                     ),
                                 )
                                 .child(
-                                    icon_action(
-                                        ("close-chat-tab", index),
-                                        tr("chat_tools.close_tab"),
-                                        CLOSE,
-                                    )
-                                    .grouped()
+                                    tab_target(("close-chat-tab", index))
                                     .size(px(22.))
-                                    .min_w(px(22.))
-                                    .p_0()
+                                    .flex_shrink_0()
+                                    .justify_center()
+                                    .focus(move |close| close.text_color(focus_color))
+                                    .tooltip(|window, cx| crate::ui::popup::tooltip(tr("chat_tools.close_tab"), window, cx))
+                                    .child(super::controls::ActionGlyph(CLOSE))
                                     .on_click(cx.listener(
                                         move |view, _, window, cx| {
                                             view.close_chat_tab(index, window, cx);
@@ -281,9 +280,17 @@ impl Workspace {
         )
     }
 
+    fn tab_symbol(icon: &'static str, cx: &gpui::App) -> gpui::AnyElement {
+        use crate::appearance::themes::{aero, bash, ConversationDesign};
+        if bash::active(cx) {
+            return super::controls::ActionGlyph(icon).into_any_element();
+        }
+        aero::icon(ConversationDesign::current(cx) == ConversationDesign::Glass, icon, px(16.))
+    }
+
     fn chat_tab_icon(&self, tab: &ConversationTab, cx: &Context<Self>) -> gpui::AnyElement {
         if tab.pinned {
-            return action_icon(PIN).size(px(14.)).into_any_element();
+            return Self::tab_symbol(PIN, cx);
         }
         if let Some(server) = tab.server_id.as_ref() {
             if let Some(icon) = self.server_icons.get(server) {
@@ -305,13 +312,7 @@ impl Workspace {
                 )
                 .into_any_element();
         }
-        action_icon(if tab.channel_id.is_empty() {
-            MAIL
-        } else {
-            CHAT
-        })
-        .size(px(16.))
-        .into_any_element()
+        Self::tab_symbol(if tab.channel_id.is_empty() { MAIL } else { CHAT }, cx)
     }
 
     fn open_chat_tab_menu(
@@ -340,7 +341,7 @@ impl Workspace {
                     tr("chat_tools.unpin_tab")
                 } else {
                     tr("chat_tools.pin_tab")
-                })
+                }).symbol(crate::server_icons::PIN)
                 .on_click(move |_, window, cx| {
                     let weak = weak.clone();
                     window.defer(cx, move |window, cx| {

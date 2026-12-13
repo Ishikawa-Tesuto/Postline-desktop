@@ -80,6 +80,8 @@ impl Workspace {
             .flex()
             .flex_col()
             .rounded(radius)
+            .overflow_hidden()
+            .pb(px(crate::ui::corner_inset(f32::from(radius))))
             .border_1()
             .border_color(colors.border)
             .bg(colors.popover)
@@ -117,6 +119,10 @@ impl Workspace {
                     .px_3()
                     .pb_3()
                     .when_some(author, |body, name| {
+                        if design == crate::appearance::themes::ConversationDesign::Bash && !bubbles {
+                            return body.child(div().text_sm().text_color(colors.primary).truncate()
+                                .child(format!("{name}$")));
+                        }
                         body.child(
                             div()
                                 .flex()

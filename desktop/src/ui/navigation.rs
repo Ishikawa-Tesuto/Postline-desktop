@@ -1,4 +1,5 @@
 //! Shared styling and focus for compact navigation rows.
+use crate::appearance::themes::{self, ConversationDesign, Document, ThemeLibrary};
 use gpui::{div, prelude::*, px, App, Div, FocusHandle, SharedString, Stateful};
 use gpui_component::Theme;
 
@@ -26,7 +27,10 @@ pub(crate) fn row(
         .hover(move |row| row.bg(colors.list_hover))
         .when(selected, |row| {
             crate::appearance::themes::ConversationDesign::current(cx).selection(
-                row, colors.list_active, colors.list_active_border, 1.,
+                row,
+                colors.list_active,
+                colors.list_active_border,
+                1.,
             )
         })
         .when_some(focus, |row, focus| {
@@ -111,39 +115,131 @@ pub(crate) fn tab_strip(id: &'static str, cx: &App) -> Stateful<Div> {
         .overflow_x_scroll()
         .px_2()
         .py_1()
-        .bg(Theme::global(cx).colors.sidebar)
+        .bg(crate::appearance::wallpaper::Region::Toolbar.surface(cx))
+}
+
+/// The workshop and live tabs use the same geometry and selection markers.
+pub(crate) struct TabStyle {
+    design: ConversationDesign,
+    pub height: gpui::Pixels,
+    radius: gpui::Pixels,
+    fill: gpui::Hsla,
+    accent: gpui::Hsla,
+    hover: gpui::Hsla,
+    scale: f32,
+}
+
+impl TabStyle {
+    pub fn new(doc: &Document, dark: bool, scale: f32) -> Self {
+        let controls = &doc.components.controls;
+        let palette = doc.palette(dark);
+        let overrides = if dark {
+            &controls.dark
+        } else {
+            &controls.light
+        };
+        let height = f32::from(controls.row_height);
+        let radius = f32::from(controls.radius.unwrap_or(doc.geometry.radius));
+        let hover = overrides
+            .highlight
+            .as_deref()
+            .and_then(themes::parse_hex)
+            .unwrap_or_else(|| palette.color("highlight"));
+        let accent = palette.color("accent");
+        Self {
+            design: doc.geometry.design,
+            height: px(height * scale),
+            radius: px(radius.min(height / 2.) * scale),
+            fill: overrides
+                .pressed
+                .as_deref()
+                .and_then(themes::parse_hex)
+                .unwrap_or_else(|| hover.blend(accent.opacity(0.13))),
+            accent,
+            hover,
+            scale,
+        }
+    }
+
+    pub fn frame<T: Styled + ParentElement>(&self, tab: T, selected: bool) -> T {
+        let tab = tab
+            .relative()
+            .h(self.height)
+            .rounded(self.radius)
+            .border_1()
+            .border_color(gpui::transparent_black());
+        if selected {
+            let frame = self
+                .design
+                .selection(tab, self.fill, self.accent, self.scale);
+            match self.design {
+                ConversationDesign::Classic
+                | ConversationDesign::Glass
+                | ConversationDesign::Bash => frame.border_color(self.accent),
+                _ => frame,
+            }
+        } else if self.design == ConversationDesign::Glass {
+            tab.bg(self.design.glossy_fill(self.hover.opacity(0.58), 0.25))
+                .border_color(self.accent.opacity(0.35))
+        } else {
+            tab
+        }
+    }
+}
+
+/// Native buttons add a second focus ring inside the tab. A focusable
+/// div keeps Enter/Space activation without painting another frame.
+pub(crate) fn tab_target(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .tab_index(0)
+        .cursor_pointer()
+        .on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.prevent_default())
+        .flex()
+        .items_center()
 }
 
 pub(crate) fn tab(
     id: impl Into<gpui::ElementId>,
     selected: bool,
-    label: super::controls::Button,
+    label: Stateful<Div>,
     cx: &App,
 ) -> Stateful<Div> {
-    let colors = Theme::global(cx).colors;
-    action_group(id, cx)
+    let style = TabStyle::new(
+        cx.global::<ThemeLibrary>().effective_ref(),
+        Theme::global(cx).mode.is_dark(),
+        1.,
+    );
+    let hover = style.design.glossy_fill(
+        if selected {
+            style.fill.blend(style.accent.opacity(0.08))
+        } else {
+            style.hover
+        },
+        0.42,
+    );
+    let pressed = style.design.glossy_fill(style.fill, 0.2);
+    let tab = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .background_transition(super::controls::microinteraction_ms(cx))
+        .hover(move |tab| tab.bg(hover))
+        .active(move |tab| tab.bg(pressed))
         .flex_none()
-        .h(px(36.))
         .min_w(px(112.))
         .max_w(px(280.))
-        .pr_1()
-        .rounded(px(11.))
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .when(selected, |tab| {
-            tab.bg(colors.list_active).border_color(colors.list_active_border)
-        })
-        .child(
-            label
-                .grouped()
-                .focus_ring(!selected)
-                .flex_1()
-                .min_w(px(0.))
-                .h(px(34.))
-                .px_2()
-                .text_sm()
-                .justify_start(),
-        )
+        .pr_1();
+    style.frame(tab, selected).child(
+        label
+            .focus(|label| label.underline())
+            .flex_1()
+            .min_w(px(0.))
+            .h(style.height - px(2.))
+            .px_2()
+            .text_sm()
+            .justify_start(),
+    )
 }
 
 pub(crate) fn tab_label(icon: impl IntoElement, title: impl Into<SharedString>) -> Div {
@@ -162,4 +258,43 @@ pub(crate) fn tab_label(icon: impl IntoElement, title: impl Into<SharedString>) 
                 .child(icon),
         )
         .child(div().min_w(px(0.)).truncate().child(title.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_geometry_scales_with_the_theme_without_clipping_the_close_button() {
+        for doc in themes::builtins() {
+            for dark in [false, true] {
+                let live = TabStyle::new(doc, dark, 1.);
+                let preview = TabStyle::new(doc, dark, 0.5);
+                assert_eq!(live.design, doc.geometry.design);
+                assert_eq!(
+                    live.height,
+                    px(f32::from(doc.components.controls.row_height))
+                );
+                assert!(live.height >= px(24.));
+                assert!(live.radius <= live.height / 2.);
+                assert_eq!(preview.height, live.height / 2.);
+                assert_eq!(preview.radius, live.radius / 2.);
+                assert_eq!(preview.fill, live.fill);
+            }
+        }
+    }
+
+    #[test]
+    fn custom_control_overrides_apply_to_the_tab_frame() {
+        let mut doc = themes::builtin("bash").unwrap();
+        let controls = &mut doc.components.controls;
+        controls.radius = Some(30);
+        controls.row_height = 40;
+        controls.dark.highlight = Some("#123456".into());
+        controls.dark.pressed = Some("#654321".into());
+        let tab = TabStyle::new(&doc, true, 1.);
+        assert_eq!(tab.radius, px(20.));
+        assert_eq!(tab.hover, themes::parse_hex("#123456").unwrap());
+        assert_eq!(tab.fill, themes::parse_hex("#654321").unwrap());
+    }
 }

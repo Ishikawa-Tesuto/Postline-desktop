@@ -4,7 +4,7 @@ use std::{collections::{BTreeMap, BTreeSet}, sync::Arc, time::{Duration, Instant
 
 use gpui::{div, px, prelude::*, Context, IntoElement, Window};
 use gpui_component::button::ButtonVariants;
-use gpui_component::{Disableable, Theme};
+use gpui_component::{Disableable, Selectable, Theme};
 use livekit::prelude::*;
 use livekit::webrtc::stats::RtcStats;
 use postline_core::Channel;
@@ -68,7 +68,7 @@ enum VolumeKind {
 #[derive(Debug)]
 enum Command {
     Leave,
-    StartVideo(video::Kind, Option<video::ScreenTarget>),
+    StartVideo(video::Kind, Option<video::ScreenTarget>, Option<video::CameraGate>),
     StopVideo(video::Kind),
     Microphone(bool),
     Deafened(bool),
@@ -85,6 +85,7 @@ enum Command {
 enum Event {
     Connected { people: Vec<Person>, devices: AudioDevices, routes: AudioRoutes, warnings: [Option<String>; 2], encoding: VoiceEncoding },
     InputLevel(Option<u8>),
+    Network(Option<NetworkSample>),
     ConnectionQuality(ConnectionQuality),
     Reconnecting(bool),
     People(Vec<Person>),
@@ -112,7 +113,10 @@ pub(super) struct Voice {
     video_pending: BTreeSet<video::Kind>,
     video_feeds: BTreeMap<String, gpui::Entity<video::Feed>>,
     video_readers: BTreeMap<String, gpui::Task<()>>,
-    video_error: Option<String>,
+    pub(super) video_error: Option<String>,
+    network: Option<NetworkSample>,
+    pins: BTreeSet<stage::Pin>,
+    mini: stage::MiniVideo,
     stage_scroll: gpui::ScrollHandle,
     stream_view: Option<stage::StreamView>,
     stream_fullscreen_restore_until: Option<Instant>,
@@ -132,7 +136,7 @@ pub(super) struct Voice {
     commands: Option<mpsc::UnboundedSender<Command>>,
     settings: VoiceSettings,
     audio_session: Arc<Mutex<()>>,
-    cue_playback: Option<tokio::sync::mpsc::Sender<cues::Cue>>,
+    cue_playback: cues::CuePlayback,
     ring_playback: Option<tokio::task::AbortHandle>,
 }
 
@@ -149,6 +153,9 @@ impl Default for Voice {
             video_feeds: BTreeMap::new(),
             video_readers: BTreeMap::new(),
             video_error: None,
+            network: None,
+            pins: Default::default(),
+            mini: Default::default(),
             stage_scroll: gpui::ScrollHandle::default(),
             stream_view: None,
             stream_fullscreen_restore_until: None,
@@ -166,7 +173,7 @@ impl Default for Voice {
             commands: None,
             settings: VoiceSettings::default(),
             audio_session: Arc::default(),
-            cue_playback: None,
+            cue_playback: cues::CuePlayback::default(),
             ring_playback: None,
         }
     }
@@ -214,6 +221,10 @@ impl Voice {
             person.speaking = self.people.iter().any(|previous|
                 previous.id == person.id && previous.speaking && !person.microphone_muted);
         }
+        self.pins.retain(|pin| match pin {
+            stage::Pin::Person(id) => people.iter().any(|person| &person.id == id),
+            stage::Pin::Screen(_) => true,
+        });
         self.people = people;
     }
 
@@ -268,6 +279,9 @@ impl Voice {
         self.channel_name = None;
         self.channel = None;
         self.people.clear();
+        self.network = None;
+        self.pins.clear();
+        self.mini = Default::default();
         self.video_active.clear();
         self.video_pending.clear();
         self.video_readers.clear();
@@ -364,13 +378,52 @@ fn apply_room_volume(room: &Room, volumes: &BTreeMap<String, u8>, screen_volumes
     }
 }
 
-async fn microphone_level(microphone: &LocalAudioTrack) -> Option<f64> {
-    let reports = tokio::time::timeout(activity::SAMPLE_INTERVAL, microphone.get_stats())
-        .await.ok()?.ok()?;
-    reports.into_iter().find_map(|report| match report {
-        RtcStats::MediaSource(source) if source.source.kind == "audio" => Some(source.audio.audio_level),
-        _ => None,
-    })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NetworkSample {
+    rtt_ms: u32,
+    loss_tenths: u16,
+}
+
+impl NetworkSample {
+    fn new(seconds: f64, fraction: f64, measurements: u64) -> Option<Self> {
+        if measurements == 0 || !seconds.is_finite() || seconds < 0. || !(0. ..=1.).contains(&fraction) {
+            return None;
+        }
+        Some(Self {
+            rtt_ms: (seconds * 1000.).round() as u32,
+            loss_tenths: (fraction * 1000.).round() as u16,
+        })
+    }
+
+    fn label(self) -> String {
+        crate::locale::tf!("voice.network", rtt = self.rtt_ms, loss = format!("{:.1}", self.loss_tenths as f32 / 10.))
+    }
+}
+
+async fn microphone_stats(microphone: &LocalAudioTrack) -> (Option<f64>, Option<NetworkSample>) {
+    let mut level = None;
+    let mut sample = None;
+    if let Ok(Ok(reports)) = tokio::time::timeout(activity::SAMPLE_INTERVAL, microphone.get_stats()).await {
+        for report in reports {
+            match report {
+                RtcStats::MediaSource(source) if source.source.kind == "audio" => level = Some(source.audio.audio_level),
+                RtcStats::RemoteInboundRtp(remote) if remote.stream.kind == "audio" => {
+                    let stats = remote.remote_inbound;
+                    sample = NetworkSample::new(stats.round_trip_time, stats.fraction_lost, stats.round_trip_time_measurements);
+                }
+                _ => {}
+            }
+        }
+    }
+    (level, sample)
+}
+
+#[test]
+fn network_sample_requires_measurements_and_converts_units() {
+    assert_eq!(NetworkSample::new(0.041, 0.023, 1), Some(NetworkSample { rtt_ms: 41, loss_tenths: 23 }));
+    assert_eq!(NetworkSample::new(0., 0., 0), None);
+    assert_eq!(NetworkSample::new(f64::NAN, 0., 1), None);
+    assert_eq!(NetworkSample::new(0.02, 2., 1), None);
 }
 
 fn clear_local_activity(
@@ -536,6 +589,7 @@ async fn run_room(
     meter.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut replacement = None;
     let mut video_tracks = BTreeMap::<video::Kind, video::Publishing>::new();
+    let mut last_network_update = Instant::now();
     let mut last_meter_update = Instant::now();
     // Use existing WebRTC stats polling; do not capture or record a second stream.
     const METER_UI_INTERVAL: Duration = Duration::from_millis(200);
@@ -544,9 +598,9 @@ async fn run_room(
             biased;
             command = commands.recv() => match command {
                 Some(Command::Leave) | None => break,
-                Some(Command::StartVideo(kind, target)) => {
+                Some(Command::StartVideo(kind, target, gate)) => {
                     if !video_tracks.get(&kind).is_some_and(|track| !track.finished()) {
-                        video_tracks.insert(kind, video::publish(kind, target, room.local_participant(), events.clone()));
+                        video_tracks.insert(kind, video::publish(kind, target, gate, room.local_participant(), events.clone()));
                     }
                 }
                 Some(Command::StopVideo(kind)) => {
@@ -712,11 +766,15 @@ async fn run_room(
                 Some(RoomEvent::Disconnected { .. }) | None => break,
                 _ => {},
             },
-            level = async {
+            (level, sample) = async {
                 meter.tick().await;
-                microphone_level(&microphone).await
+                microphone_stats(&microphone).await
             }, if !reconnecting && !microphone.is_muted() => {
                 let now = Instant::now();
+                if now.duration_since(last_network_update) >= Duration::from_secs(2) {
+                    last_network_update = now;
+                    let _ = events.send(Event::Network(sample));
+                }
                 if now.duration_since(last_meter_update) >= METER_UI_INTERVAL {
                     last_meter_update = now;
                     let _ = events.send(Event::InputLevel(input_level_percent(level)));
@@ -929,15 +987,16 @@ impl Workspace {
                                 return;
                             }
                         }
+                        Event::Network(sample) => {
+                            if view.voice.network == sample { return; }
+                            view.voice.network = sample;
+                        }
                         Event::ConnectionQuality(quality) => {
                             if view.voice.settings.connection_quality == Some(quality) { return; }
                             view.voice.settings.connection_quality = Some(quality);
-                            if !matches!(view.modal.as_ref().map(|modal| &modal.content),
-                                Some(super::modals::ModalContent::Settings(super::modals::SettingsTab::VoiceVideo))) {
-                                return;
-                            }
                         }
                         Event::Reconnecting(reconnecting) => {
+                            view.voice.network = None;
                             view.voice.settings.reconnecting = reconnecting;
                             view.voice.settings.input_level = None;
                             view.voice.settings.connection_quality = None;
@@ -1098,6 +1157,7 @@ impl Workspace {
         }
         if self.voice.microphone_muted != muted {
             self.voice.microphone_muted = muted;
+            self.voice.network = None;
             self.play_voice_cue(if muted { Cue::Mute } else { Cue::Unmute });
         }
         if muted {
@@ -1128,11 +1188,111 @@ impl Workspace {
         } else {
             None
         };
+        let quality = crate::locale::tf!("voice.connection_quality", quality = self.voice.settings.quality_label());
+        let mut settings_hint = format!("{} · {}", tr("voice.settings_title"), quality);
+        if let Some(sample) = self.voice.network {
+            settings_hint.push_str(&format!(" · {}", sample.label()));
+        }
+        let chat = self.voice.channel.as_ref().filter(|room| {
+            room.linked_text_channel_id.as_ref().is_some_and(|id| !id.is_empty())
+        });
+        let channel_name = self.voice.channel_name.clone().unwrap_or_default();
+        let name_hint = channel_name.clone();
+        let destination = chat.and_then(|room| {
+            Some(super::title_navigation::Destination::Server {
+                id: room.server_id.clone()?,
+                channel: room.linked_text_channel_id.clone(),
+            })
+        }).filter(|target| *target != self.title_destination());
         let status = match self.voice.phase {
+            Phase::Connected if self.voice.settings.reconnecting => tr("voice.connection_reconnecting"),
             Phase::Connected => tr("voice.connected"),
             Phase::Connecting => tr("app.connecting"),
             Phase::Disconnected => tr("voice.disconnected"),
         };
+        div()
+            .id("voice-dock-section")
+            .w_full()
+            .h(px(VOICE_DOCK_SECTION_HEIGHT))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .p(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        super::controls::icon_action("voice-device-settings", settings_hint, VOICE)
+                            .size(px(28.)).flex_shrink_0().p_0()
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_modal(super::modals::ModalContent::Settings(
+                                    super::modals::SettingsTab::VoiceVideo,
+                                ), window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .when(self.voice.settings.reconnecting, |label| label.text_color(colors.danger))
+                                            .child(status),
+                                    )
+                                    .when_some(elapsed, |row, elapsed| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(colors.muted_foreground)
+                                                .child(elapsed),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("voice-dock-channel")
+                                    .text_sm()
+                                    .truncate()
+                                    .tooltip(move |window, cx| crate::ui::popup::tooltip(name_hint.clone(), window, cx))
+                                    .when_some(destination, |name, target| {
+                                        name.cursor_pointer().hover(|name| name.underline())
+                                            .on_click(cx.listener(move |view, _, window, cx| {
+                                                view.record_title_navigation(target.clone());
+                                                if !view.open_title_destination(target.clone(), window, cx) {
+                                                    view.notice = Some(tr("chat_tools.tab_unavailable").into());
+                                                }
+                                            }))
+                                    })
+                                    .child(channel_name),
+                            ),
+                    )
+                    .child(self.video_button(video::Kind::Camera, cx))
+                    .child(self.video_button(video::Kind::Screen, cx)),
+            )
+            .child(self.call_controls(false, cx))
+    }
+
+    fn call_controls(&self, stage: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let colors = Theme::global(cx).colors;
+        let connected = self.voice.phase == Phase::Connected;
+        let chat = self.voice.channel.as_ref().filter(|room| {
+            room.linked_text_channel_id.as_ref().is_some_and(|id| !id.is_empty())
+        });
         let mic_icon = if self.voice.microphone_muted {
             MIC_OFF
         } else {
@@ -1154,124 +1314,59 @@ impl Workspace {
                 .justify_center()
         };
         div()
-            .id("voice-dock-section")
-            .w_full()
-            .h(px(VOICE_DOCK_SECTION_HEIGHT))
-            .flex_shrink_0()
             .flex()
-            .flex_col()
-            .justify_between()
-            .p_2()
+            .items_center()
+            .gap(px(2.))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .size(px(28.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(theme.radius)
-                            .bg(colors.list_active)
-                            .child(action_icon(VOICE).size(px(18.0))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .text_xs()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .truncate()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child(status),
-                                    )
-                                    .when_some(elapsed, |row, elapsed| {
-                                        row.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_color(colors.muted_foreground)
-                                                .child(elapsed),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .truncate()
-                                    .child(self.voice.video_error.clone().unwrap_or_else(|| self.voice.channel_name.clone().unwrap_or_default())),
-                            ),
-                    )
-                    .child(self.video_button(video::Kind::Camera, cx))
-                    .child(self.video_button(video::Kind::Screen, cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        button("voice-global-microphone")
-                            .disabled(!connected)
-                            .tooltip(if self.voice.microphone_muted {
-                                tr("voice.microphone_off")
-                            } else {
-                                tr("voice.microphone_on")
-                            })
-                            .child(action_icon(mic_icon).size(px(18.0)))
-                            .on_click(
-                                cx.listener(|view, _, _, cx| view.toggle_voice_microphone(cx)),
-                            ),
-                    )
-                    .child(
-                        button("voice-global-sound")
-                            .disabled(!connected)
-                            .tooltip(if self.voice.deafened {
-                                tr("voice.sound_off")
-                            } else {
-                                tr("voice.sound_on")
-                            })
-                            .child(action_icon(audio_icon).size(px(18.0)))
-                            .on_click(cx.listener(|view, _, _, cx| view.toggle_voice_deafen(cx))),
-                    )
-                    .child(
-                        button("voice-global-chat")
-                            .disabled(
-                                !connected
-                                    || self
-                                        .voice
-                                        .channel
-                                        .as_ref()
-                                        .and_then(|channel| channel.linked_text_channel_id.as_ref())
-                                        .is_none(),
-                            )
-                            .tooltip(tr("voice.chat_toggle"))
-                            .child(action_icon(CHAT).size(px(18.0)))
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                if let Some(room) = view.voice.channel.clone() {
-                                    view.toggle_floating_voice_chat(room, window, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        button("voice-global-disconnect")
-                            .disabled(self.voice.phase == Phase::Disconnected)
-                            .tooltip(tr("voice.disconnect"))
-                            .child(action_icon(CALL_END).size(px(18.0)))
-                            .on_click(cx.listener(|view, _, _, cx| view.leave_voice(cx))),
+                button("voice-global-microphone")
+                    .when(self.voice.microphone_muted, |button| button.text_color(colors.danger))
+                    .disabled(!connected)
+                    .tooltip(if self.voice.microphone_muted {
+                        tr("voice.microphone_off")
+                    } else {
+                        tr("voice.microphone_on")
+                    })
+                    .child(super::controls::ActionGlyph(mic_icon))
+                    .on_click(
+                        cx.listener(|view, _, _, cx| view.toggle_voice_microphone(cx)),
                     ),
+            )
+            .child(self.device_arrow(true, cx))
+            .child(
+                button("voice-global-sound")
+                    .when(self.voice.deafened, |button| button.text_color(colors.danger))
+                    .disabled(!connected)
+                    .tooltip(if self.voice.deafened {
+                        tr("voice.sound_off")
+                    } else {
+                        tr("voice.sound_on")
+                    })
+                    .child(super::controls::ActionGlyph(audio_icon))
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_voice_deafen(cx))),
+            )
+            .child(self.device_arrow(false, cx))
+            .when(stage, |row| row
+                .child(self.video_button(video::Kind::Camera, cx))
+                .child(self.video_button(video::Kind::Screen, cx)))
+            .when_some(chat, |row, room| {
+                let room = room.clone();
+                row.child(button("voice-global-chat")
+                    .selected(self.voice_chat_open_for(&room))
+                    .tooltip(self.voice_chat_action(&room))
+                    .child(super::controls::ActionGlyph(CHAT))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.toggle_floating_voice_chat(room.clone(), window, cx);
+                    })))
+            })
+            .child(
+                button("voice-global-disconnect")
+                    .disabled(self.voice.phase == Phase::Disconnected)
+                    .text_color(colors.danger)
+                    .tooltip(if self.voice.phase == Phase::Connecting {
+                        tr("common.cancel")
+                    } else { tr("voice.disconnect") })
+                    .child(super::controls::ActionGlyph(CALL_END))
+                    .on_click(cx.listener(|view, _, _, cx| view.leave_voice(cx))),
             )
     }
 
@@ -1598,7 +1693,14 @@ mod tests {
         voice.channel_id = Some("one".into());
         voice.phase = Phase::Connecting;
         voice.unavailable_channel_id = Some("one".into());
+        voice.pins.insert(stage::Pin::Person("user".into()));
+        voice.pins.insert(stage::Pin::Screen("screen".into()));
+        voice.mini.stream = Some("screen".into());
+        voice.network = NetworkSample::new(0.015, 0.01, 1);
         voice.leave(None);
+        assert!(voice.pins.is_empty());
+        assert!(voice.mini.stream.is_none());
+        assert!(voice.network.is_none());
         assert_eq!(voice.phase, Phase::Disconnected);
         assert_eq!(voice.channel_id, None);
         assert!(voice.unavailable_channel_id.is_none());

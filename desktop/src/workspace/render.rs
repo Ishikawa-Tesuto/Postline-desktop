@@ -1,3 +1,4 @@
+use crate::appearance::themes::bash;
 use crate::appearance::wallpaper::{self, Region};
 use crate::locale::tr;
 use crate::ui::controls::Button;
@@ -53,7 +54,7 @@ impl Render for Workspace {
                     cx.notify();
                 }
             }))
-            .children(wallpaper::layer("client-wallpaper", cx))
+            .children(wallpaper::layer("client-wallpaper", px(0.), cx))
             .child(body)
             .children(self.chat_picker_layer(window, cx))
             .children(self.direct_call_banner(cx).map(|banner| deferred(banner).with_priority(2)))
@@ -65,6 +66,9 @@ impl Render for Workspace {
             })
             .when(self.voice_chat.open && !self.layout_editor.editing(), |root| {
                 root.child(self.floating_voice_chat(window, cx))
+            })
+            .when(!self.layout_editor.editing() && self.modal.is_none(), |root| {
+                root.children(self.mini_video(window, cx))
             })
             .when(self.voice_chat.dragging.is_some(), |root| {
                 root.child(self.voice_chat_drag_capture(cx))
@@ -621,7 +625,10 @@ impl Workspace {
         };
         let title = div().flex().items_center().justify_center().min_w(px(0.)).gap_1()
             .text_sm().font_weight(gpui::FontWeight::SEMIBOLD)
-            .child(icon).child(div().min_w(px(0.)).truncate().child(name));
+            .when(!bash::active(cx), |title| title.child(icon))
+            .child(div().min_w(px(0.)).truncate().child(if bash::active(cx) {
+                format!("bash - postline:~/{name}")
+            } else { name }));
         let navigation = div().flex().items_center().flex_shrink_0()
             .child(icon_button("title-back", tr("common.back"), crate::server_icons::BACK)
                 .size(px(30.)).p_0().disabled(!self.title_history.can_step(false))
@@ -1075,7 +1082,7 @@ impl Workspace {
                                     .w_full()
                                     .min_w(px(0.0))
                                     .gap_2()
-                                    .child(div().relative().flex_shrink_0().child(avatar))
+                                    .when(!bash::active(cx), |row| row.child(div().relative().flex_shrink_0().child(avatar)))
                                     .child(
                                         div()
                                             .flex_1()
@@ -1286,7 +1293,10 @@ impl Workspace {
                     .server
                     .as_ref()
                     .is_some_and(|item| item.id == server.id);
-                let badge = if let Some(icon) = self.server_icons.get(&server.id) {
+                let badge = if bash::active(cx) {
+                    div().text_sm().text_color(if selected { colors.primary } else { colors.foreground })
+                        .child(format!("[{}]", initial(&server.name))).into_any_element()
+                } else if let Some(icon) = self.server_icons.get(&server.id) {
                     img(icon.clone())
                         .size(px(36.0))
                         .rounded(super::people::portrait_radius(px(36.), cx))
@@ -1396,6 +1406,11 @@ pub(super) fn icon_button(
 
 fn workspace_icon(icon: &'static str, size:f32, cx:&gpui::App) -> gpui::AnyElement {
     use crate::appearance::themes::{aero,ConversationDesign};
+    if bash::active(cx) {
+        if let Some(text) = bash::glyph(icon) {
+            return div().font_family(bash::FONT).text_size(px(12.)).child(text).into_any_element();
+        }
+    }
     aero::icon(ConversationDesign::current(cx) == ConversationDesign::Glass,icon,px(size))
 }
 
@@ -1431,7 +1446,7 @@ pub(super) fn sidebar(
                 .py_1()
                 .text_xs()
                 .text_color(colors.muted_foreground)
-                .child(title),
+                .child(if id == "channels" && bash::active(cx) { "$ tree" } else { title }),
         )
 }
 
@@ -1461,7 +1476,13 @@ pub(super) fn navigation(
         .child(label)
 }
 
-pub(super) fn channel_title(channel: &Channel) -> gpui::Div {
+pub(super) fn channel_title(channel: &Channel, cx: &gpui::App) -> gpui::Div {
+    if bash::active(cx) {
+        let kind = if channel.is_rules() { "!" } else if channel.is_voice() { "v" } else { "#" };
+        return div().flex().gap_1().min_w(px(0.))
+            .child(div().flex_shrink_0().text_color(Theme::global(cx).colors.primary).child(format!("[{kind}]")))
+            .child(div().min_w(px(0.)).truncate().child(channel.name.clone()));
+    }
     let icon = channel
         .icon
         .as_deref()

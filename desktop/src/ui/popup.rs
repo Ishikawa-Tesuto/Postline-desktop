@@ -53,10 +53,11 @@ impl Style {
         };
         let palette = if dark { &spec.dark } else { &spec.light };
         let color = |value: &Option<String>, fallback: Hsla| value.as_deref().and_then(parse_hex).unwrap_or(fallback);
+        let radius = spec.radius.map(|v| px(v as f32)).unwrap_or(radius);
         Self {
-            radius: spec.radius.map(|v| px(v as f32)).unwrap_or(radius),
+            radius,
             row_height: px(spec.row_height as f32),
-            padding: px(spec.padding as f32),
+            padding: px(spec.padding as f32).max(px(super::corner_inset(f32::from(radius)))),
             background: color(&palette.background, fallback[0]),
             text: color(&palette.text, fallback[1]),
             highlight: color(&palette.highlight, fallback[2]),
@@ -104,6 +105,46 @@ impl Style {
             .into_any_element()
     }
 }
+/// Tooltips use the popover palette but remain passive, so they never
+/// intercept the pointer or take focus from the control below them.
+pub(crate) fn tooltip(label: impl Into<gpui::SharedString>, window: &mut gpui::Window, cx: &mut App) -> gpui::AnyView {
+    let label = label.into();
+    let max_width = (window.viewport_size().width - px(24.)).clamp(px(1.), px(420.));
+    cx.new(|_| Tooltip { label, max_width }).into()
+}
+
+struct Tooltip {
+    label: gpui::SharedString,
+    max_width: Pixels,
+}
+
+impl gpui::Render for Tooltip {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        let style = Style::get(Kind::Popover, cx);
+        let theme = Theme::global(cx);
+        let design = cx.global::<ThemeLibrary>().effective_ref().geometry.design;
+        let padding = style.padding.clamp(px(4.), px(12.));
+        let radius = style.radius.min(px(14.));
+        div().child(
+            div()
+                .m_3()
+                .max_w(self.max_width)
+                .font_family(theme.font_family.clone())
+                .text_sm()
+                .whitespace_normal()
+                .text_color(style.text)
+                .bg(design.glossy_fill(style.background, 0.22))
+                .border_1()
+                .border_color(style.border)
+                .rounded(radius)
+                .px(padding.max(radius * 0.75))
+                .py(padding * 0.5)
+                .when(style.shadow, |tip| tip.shadow_md())
+                .child(self.label.clone()),
+        )
+    }
+}
+
 /// Anchoring to painted trigger bounds makes placement follow panel moves/resizes.
 pub(crate) fn above_trigger(bounds: Bounds<Pixels>, right: bool) -> (Point<Pixels>, Corner) {
     if right {

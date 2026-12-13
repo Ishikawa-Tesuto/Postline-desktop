@@ -1,7 +1,7 @@
 //! Device-local Theme Studio layout; never serialized into a theme document.
 use super::{tr, Context, Page, Workspace};
 use gpui::{div, prelude::*, px, App, DragMoveEvent, IntoElement, Pixels, Window};
-use gpui_component::{tooltip::Tooltip, Theme};
+use gpui_component::{Theme};
 use std::cell::Cell;
 
 const NAV_MIN: f32 = 156.;
@@ -93,7 +93,7 @@ impl StudioLayout {
 /// The modal is capped at 1280 nominal px, with 16 px outer and inner
 /// padding on each side and a 1 px frame (all rem-scaled in modals.rs).
 pub(super) fn available_width(window: &Window) -> f32 {
-    super::super::modals::modal_inner_width(window, 1280.)
+    super::super::modals::workshop_inner_width(window)
 }
 
 struct ResizeDrag {
@@ -124,7 +124,7 @@ impl Workspace {
             .w(px(GRIP)).h_full().flex_shrink_0().flex().items_center().justify_center()
             .cursor_col_resize().hover(|bar| bar.bg(colors.accent))
             .child(div().w(px(1.)).h_full().bg(colors.border))
-            .tooltip(|window, cx| Tooltip::new(tr("themes.studio.resize_panel")).build(window, cx))
+            .tooltip(|window, cx| crate::ui::popup::tooltip(tr("themes.studio.resize_panel"), window, cx))
             .on_drag(data, |drag, _, window, cx: &mut App| {
                 drag.start_x.set(Some(window.mouse_position().x));
                 cx.new(|_| EmptyDrag)

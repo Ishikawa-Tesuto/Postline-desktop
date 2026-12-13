@@ -756,6 +756,7 @@ impl Workspace {
                                     .gap_1()
                                     .p_2()
                                     .rounded(Theme::global(cx).radius)
+                                    .overflow_hidden()
                                     .border_1()
                                     .border_color(colors.border)
                                     .bg(colors.sidebar)

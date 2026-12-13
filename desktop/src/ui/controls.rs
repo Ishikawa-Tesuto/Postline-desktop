@@ -74,7 +74,6 @@ pub(crate) struct Button {
     selected: bool,
     row: bool,
     icon_only: bool,
-    focus_ring: bool,
     appearance: Option<PreviewStyle>,
 }
 impl Button {
@@ -88,7 +87,6 @@ impl Button {
             selected: false,
             row: false,
             icon_only: false,
-            focus_ring: true,
             appearance: None,
         }
     }
@@ -105,10 +103,6 @@ impl Button {
         self.text()
     }
 
-    pub fn focus_ring(mut self, enabled: bool) -> Self {
-        self.focus_ring = enabled;
-        self
-    }
     pub fn preview_style(mut self, appearance: &PreviewStyle) -> Self {
         self.appearance = Some(appearance.clone());
         self
@@ -125,7 +119,10 @@ impl Button {
         self
     }
     pub fn tooltip(mut self, label: impl Into<SharedString>) -> Self {
-        self.inner = self.inner.tooltip(label);
+        let label = label.into();
+        self.inner.interactivity().tooltip(move |window, cx| {
+            super::popup::tooltip(label.clone(), window, cx)
+        });
         self
     }
     pub fn compact(mut self) -> Self {
@@ -327,9 +324,7 @@ impl RenderOnce for Button {
             })
             .selected(self.selected)
             .disabled(disabled)
-            .when(self.focus_ring, |button| {
-                button.focus(move |style| style.border_1().border_color(focus_color))
-            })
+            .focus(move |style| style.border_1().border_color(focus_color))
             .when(disabled, |button| button.bg(bg).opacity(0.55))
             .when(
                 self.state == State::Focus || self.state == State::Error,
